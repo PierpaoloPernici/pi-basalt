@@ -110,10 +110,10 @@ describe("sync", () => {
     assert.equal(offlineRes?.ok, false);
     assert.ok(offlineRes?.error);
 
-    assert.equal(state.registeredProviders.has("basalt-online"), true);
-    assert.equal(state.registeredProviders.has("basalt-offline"), false);
-    assert.equal(mock.registered.has("basalt-online"), true);
-    assert.equal(mock.registered.has("basalt-offline"), false);
+    assert.equal(state.registeredProviders.has("online"), true);
+    assert.equal(state.registeredProviders.has("offline"), false);
+    assert.equal(mock.registered.has("online"), true);
+    assert.equal(mock.registered.has("offline"), false);
   });
 
   it("refreshes models on subsequent sync and keeps prior registration on transient failure", async () => {
@@ -126,7 +126,7 @@ describe("sync", () => {
     });
     assert.equal(first.ok, true);
     assert.deepEqual(
-      mock.registered.get("basalt-gpu")?.models?.map((m) => m.id),
+      mock.registered.get("gpu")?.models?.map((m) => m.id),
       ["m1"],
     );
 
@@ -135,7 +135,7 @@ describe("sync", () => {
     });
     assert.equal(second.ok, true);
     assert.deepEqual(
-      mock.registered.get("basalt-gpu")?.models?.map((m) => m.id),
+      mock.registered.get("gpu")?.models?.map((m) => m.id),
       ["m1", "m2"],
     );
 
@@ -146,9 +146,9 @@ describe("sync", () => {
     });
     assert.equal(third.ok, false);
     assert.match(third.error ?? "", /connection reset/);
-    assert.equal(state.registeredProviders.has("basalt-gpu"), true);
+    assert.equal(state.registeredProviders.has("gpu"), true);
     assert.deepEqual(
-      mock.registered.get("basalt-gpu")?.models?.map((m) => m.id),
+      mock.registered.get("gpu")?.models?.map((m) => m.id),
       ["m1", "m2"],
     );
   });
@@ -188,12 +188,12 @@ describe("sync", () => {
       fetchImpl,
     });
 
-    assert.deepEqual(Array.from(state.registeredProviders), ["basalt-keep"]);
+    assert.deepEqual(Array.from(state.registeredProviders), ["keep"]);
     assert.equal(state.results.has("disable-me"), false);
     assert.equal(state.results.has("remove-me"), false);
     assert.deepEqual(mock.unregisterCalls.sort(), [
-      "basalt-disable-me",
-      "basalt-remove-me",
+      "disable-me",
+      "remove-me",
     ]);
   });
 
@@ -212,13 +212,13 @@ describe("sync", () => {
       projectPath: tmp.projectPath,
       fetchImpl: async () => jsonResponse({ data: [{ id: "m1" }] }),
     });
-    assert.equal(state.registeredProviders.has("basalt-ephemeral"), true);
+    assert.equal(state.registeredProviders.has("ephemeral"), true);
 
     const removed = removeAndUnregisterServer(mock.pi, "ephemeral", state, tmp.globalPath);
     assert.equal(removed, true);
-    assert.equal(state.registeredProviders.has("basalt-ephemeral"), false);
+    assert.equal(state.registeredProviders.has("ephemeral"), false);
     assert.equal(state.results.has("ephemeral"), false);
-    assert.deepEqual(mock.unregisterCalls, ["basalt-ephemeral"]);
+    assert.deepEqual(mock.unregisterCalls, ["ephemeral"]);
 
     const saved = JSON.parse(fs.readFileSync(tmp.globalPath, "utf8")) as BasaltConfigFile;
     assert.equal(saved.servers.length, 0);

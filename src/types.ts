@@ -122,18 +122,31 @@ export interface PiUiContext {
   select(prompt: string, options: string[]): Promise<string | undefined>;
 }
 
+export interface PiArgumentCompletion {
+  value: string;
+  label: string;
+}
+
+export interface PiModelRegistry {
+  find?(provider: string, modelId: string): unknown;
+  getAll?(): unknown[];
+}
+
 export interface PiCommandContext {
   mode?: string;
   ui: PiUiContext;
+  modelRegistry?: PiModelRegistry;
 }
 
 export interface PiExtensionAPI {
   registerProvider(name: string, config: PiProviderConfigInput): void;
   unregisterProvider(name: string): void;
+  setModel?(model: unknown): Promise<boolean>;
   registerCommand(
     name: string,
     def: {
       description: string;
+      getArgumentCompletions?: (prefix: string) => PiArgumentCompletion[];
       handler: (args: string, ctx: PiCommandContext) => Promise<void> | void;
     },
   ): void;

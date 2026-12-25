@@ -1,5 +1,7 @@
 import { fetchHealth, loadModel, unloadModel } from "./client.ts";
+import { getBasaltArgumentCompletions } from "./completions.ts";
 import { loadConfig, normalizeBaseUrl, upsertServer } from "./config.ts";
+import { formatProviderId } from "./mapper.ts";
 import {
   removeAndUnregisterServer,
   syncAllServers,
@@ -10,11 +12,19 @@ import type {
   BasaltHealthResponse,
   BasaltRuntimeState,
   BasaltServerConfig,
-  MappedBasaltModel,
   PiCommandContext,
   PiExtensionAPI,
   ServerSyncResult,
 } from "./types.ts";
+import type { ModelEntry } from "./ui.ts";
+import {
+  formatModelDetails,
+  formatModelPickerRow,
+  formatServerList,
+  sortModelsForAction,
+} from "./ui.ts";
+
+export { formatServerList } from "./ui.ts";
 
 export interface BasaltCommandOptions {
   globalPath?: string;
@@ -30,9 +40,11 @@ const API_PROTOCOLS: BasaltApiProtocol[] = [
 ];
 
 const MENU_OPTIONS = [
+  "Browse models",
   "List models",
   "Refresh",
   "Add server",
+  "Edit server",
   "Remove server",
   "Load model",
   "Unload model",
@@ -41,8 +53,10 @@ const MENU_OPTIONS = [
 const USAGE_TEXT = [
   "Usage: /basalt [subcommand]",
   "  list | status        Show configured servers and discovered models",
+  "  use [server/model]   Switch the active session model",
   "  refresh              Re-sync all servers and update Pi providers",
   "  add                  Interactive wizard to add a Basalt server",
+  "  edit [name]          Edit an existing Basalt server",
   "  remove [name]        Remove a server and unregister its provider",
   "  load [server/model]  Load a model on a Basalt server",
   "  unload [server/model] Unload a model from a Basalt server",
@@ -66,95 +80,14 @@ function errorMessage(err: unknown): string {
   return String(err);
 }
 
-function formatModelStatus(model: MappedBasaltModel): string {
-  if (model.asleep) {
-    if (model.status && model.status !== "loaded" && model.status !== "asleep") {
-      return `${model.status},asleep`;
-    }
-    return "asleep";
-  }
-  return model.status || "unknown";
-}
-
-function formatModalities(model: MappedBasaltModel): string {
-  const tags: string[] = ["text"];
-  if (model.hasImage) tags.push("img");
-  if (model.hasVideo) tags.push("vid");
-  const base = tags.join(",");
-  if (model.hasVideo && !model.config.input.includes("video")) {
-    return `${base} (video off in Pi)`;
-  }
-  return base;
-}
-
-function formatReasoning(model: MappedBasaltModel): string {
-  const efforts = model.supportedEfforts;
-  if (model.config.reasoning && efforts.length > 0) {
-    return `efforts=[${efforts.join(",")}]`;
-  }
-  return "no-reasoning";
-}
-
-export function formatServerList(state: BasaltRuntimeState): string {
-  if (state.results.size === 0) {
-    return "No Basalt servers configured. Run /basalt add or set BASALT_URL to get started.";
-  }
-
-  const blocks: string[] = [];
-
+function collectModelEntries(state: BasaltRuntimeState): ModelEntry[] {
+  const entries: ModelEntry[] = [];
   for (const result of state.results.values()) {
-    const api = result.server.api ?? "openai-completions";
-    const statusText = result.ok
-      ? "ok"
-      : `error: ${result.error ?? "unknown error"}`;
-    const lines: string[] = [
-      `[${result.server.name}] ${result.server.baseUrl} — ${statusText} (${result.latencyMs}ms, api=${api})`,
-    ];
-
-    if (result.models.length === 0) {
-      if (result.ok) {
-        lines.push("  (no models available)");
-      }
-    } else {
-      for (const model of result.models) {
-        const parts = [
-          model.config.id,
-          formatModelStatus(model),
-          `ctx=${model.config.contextWindow} max=${model.config.maxTokens}`,
-          formatModalities(model),
-          formatReasoning(model),
-        ];
-        if (model.parent) {
-          parts.push(`parent=${model.parent}`);
-        }
-        if (
-          typeof model.raw.running === "number" ||
-          typeof model.raw.queued === "number"
-        ) {
-          parts.push(
-            `running=${model.raw.running ?? 0} queued=${model.raw.queued ?? 0}`,
-          );
-        }
-        lines.push(`  - ${parts.join(" | ")}`);
-      }
+    for (const model of result.models) {
+      entries.push({ server: result.server, model });
     }
-
-    if (result.skippedFailed.length > 0) {
-      const skipped = result.skippedFailed.map((row) => {
-        const err = row.status?.error ? ` (${row.status.error})` : "";
-        return `${row.id}${err}`;
-      });
-      lines.push(`  skipped (failed): ${skipped.join(", ")}`);
-    }
-
-    if (result.hasStarting) {
-      lines.push("  hint: model(s) starting; run /basalt refresh when ready.");
-    }
-
-    blocks.push(lines.join("\n"));
   }
-
-  return blocks.join("\n\n");
+  return entries;
 }
 
 function summarizeRefresh(results: ServerSyncResult[]): {
@@ -322,6 +255,205 @@ async function handleAdd(
   }
 }
 
+async function handleEdit(
+  pi: PiExtensionAPI,
+  state: BasaltRuntimeState,
+  ctx: PiCommandContext,
+  rawName: string,
+  options?: BasaltCommandOptions,
+): Promise<void> {
+  if (ctx.mode && ctx.mode !== "tui") {
+    ctx.ui.notify("Interactive /basalt edit requires TUI mode.", "error");
+    return;
+  }
+
+  const config = loadConfig({
+    globalPath: options?.globalPath,
+    projectPath: options?.projectPath,
+    env: options?.env,
+  });
+
+  let name = rawName.trim();
+  if (!name) {
+    const names = Array.from(
+      new Set([
+        ...config.servers.map((s) => s.name),
+        ...state.results.keys(),
+      ]),
+    );
+    if (names.length === 0) {
+      ctx.ui.notify("No Basalt servers configured to edit.", "info");
+      return;
+    }
+    const picked = await ctx.ui.select("Edit Basalt server", names);
+    if (!picked) {
+      ctx.ui.notify("Edit server canceled.", "info");
+      return;
+    }
+    name = picked;
+  }
+
+  const existing =
+    config.servers.find((s) => s.name === name) ??
+    state.results.get(name)?.server;
+  if (!existing) {
+    ctx.ui.notify(`Basalt server "${name}" was not found.`, "error");
+    return;
+  }
+
+  const rawUrl = await ctx.ui.input("Server URL", existing.baseUrl);
+  if (rawUrl === undefined) {
+    ctx.ui.notify("Edit server canceled.", "info");
+    return;
+  }
+
+  let baseUrl: string;
+  try {
+    baseUrl = normalizeBaseUrl(rawUrl);
+  } catch (err) {
+    ctx.ui.notify(`Invalid server URL: ${errorMessage(err)}`, "error");
+    return;
+  }
+
+  const isRef = Boolean(
+    existing.apiKey &&
+      (existing.apiKey.startsWith("$") || existing.apiKey.startsWith("!")),
+  );
+  const hasLiteralKey = Boolean(existing.apiKey && !isRef);
+
+  let keyPrompt: string;
+  let keyDefault: string;
+  if (isRef) {
+    keyPrompt = "API key (blank = clear, or literal / $ENV_VAR / !command)";
+    keyDefault = existing.apiKey ?? "";
+  } else if (hasLiteralKey) {
+    keyPrompt =
+      "API key (blank = keep current, '-' = clear, or literal / $ENV_VAR / !command)";
+    keyDefault = "";
+  } else {
+    keyPrompt = "API key (optional; literal, $ENV_VAR, or !command)";
+    keyDefault = "";
+  }
+
+  const rawApiKey = await ctx.ui.input(keyPrompt, keyDefault);
+  if (rawApiKey === undefined) {
+    ctx.ui.notify("Edit server canceled.", "info");
+    return;
+  }
+
+  const trimmedKey = rawApiKey.trim();
+  let nextApiKey: string | undefined;
+  if (hasLiteralKey && trimmedKey === "") {
+    nextApiKey = existing.apiKey;
+  } else if (trimmedKey === "-" || trimmedKey === "") {
+    nextApiKey = undefined;
+  } else {
+    nextApiKey = trimmedKey;
+  }
+
+  const currentApi: BasaltApiProtocol =
+    existing.api && isApiProtocol(existing.api)
+      ? existing.api
+      : "openai-completions";
+  const orderedProtocols: BasaltApiProtocol[] = [
+    currentApi,
+    ...API_PROTOCOLS.filter((p) => p !== currentApi),
+  ];
+  const selectedApi = await ctx.ui.select("API protocol", orderedProtocols);
+  if (selectedApi === undefined) {
+    ctx.ui.notify("Edit server canceled.", "info");
+    return;
+  }
+  const api: BasaltApiProtocol = isApiProtocol(selectedApi)
+    ? selectedApi
+    : currentApi;
+
+  const rawMaxTokens = await ctx.ui.input(
+    "Max tokens cap",
+    String(existing.maxTokensCap ?? 32768),
+  );
+  if (rawMaxTokens === undefined) {
+    ctx.ui.notify("Edit server canceled.", "info");
+    return;
+  }
+  const trimmedMaxTokens = rawMaxTokens.trim();
+  const parsedMaxTokens = /^\d+$/.test(trimmedMaxTokens)
+    ? Number(trimmedMaxTokens)
+    : Number.NaN;
+  if (!Number.isSafeInteger(parsedMaxTokens) || parsedMaxTokens <= 0) {
+    ctx.ui.notify(
+      "Invalid max tokens cap: must be a positive integer.",
+      "error",
+    );
+    return;
+  }
+
+  const includeUnloadedChoice = await ctx.ui.select(
+    "Include unloaded models",
+    existing.includeUnloaded === false ? ["No", "Yes"] : ["Yes", "No"],
+  );
+  if (includeUnloadedChoice === undefined) {
+    ctx.ui.notify("Edit server canceled.", "info");
+    return;
+  }
+  const includeUnloaded = includeUnloadedChoice === "Yes";
+
+  const includeVideoChoice = await ctx.ui.select(
+    "Include video modality in Pi input",
+    existing.includeVideoModality === true ? ["Yes", "No"] : ["No", "Yes"],
+  );
+  if (includeVideoChoice === undefined) {
+    ctx.ui.notify("Edit server canceled.", "info");
+    return;
+  }
+  const includeVideoModality = includeVideoChoice === "Yes";
+
+  const updated: BasaltServerConfig = {
+    ...existing,
+    baseUrl,
+    api,
+    maxTokensCap: parsedMaxTokens,
+    includeUnloaded,
+    includeVideoModality,
+  };
+  if (nextApiKey !== undefined) {
+    updated.apiKey = nextApiKey;
+  } else {
+    delete updated.apiKey;
+  }
+
+  const result = await syncServer(pi, updated, state, {
+    env: options?.env,
+    fetchImpl: options?.fetchImpl,
+  });
+
+  if (!result.ok) {
+    let safeError = scrubSecret(result.error ?? "unknown error", nextApiKey);
+    safeError = scrubSecret(safeError, existing.apiKey);
+    const saveAnyway = await ctx.ui.confirm(
+      `Validation failed for "${name}" (${safeError}). Save anyway?`,
+    );
+    if (!saveAnyway) {
+      ctx.ui.notify(`Canceled updating "${name}".`, "info");
+      return;
+    }
+  }
+
+  upsertServer(updated, options?.globalPath);
+
+  if (result.ok) {
+    ctx.ui.notify(
+      `Updated Basalt server "${name}" (${baseUrl}, ${result.registeredCount} model(s) registered).`,
+      "info",
+    );
+  } else {
+    ctx.ui.notify(
+      `Saved changes to Basalt server "${name}" (${baseUrl}) despite validation error.`,
+      "warning",
+    );
+  }
+}
+
 async function handleRemove(
   pi: PiExtensionAPI,
   state: BasaltRuntimeState,
@@ -383,11 +515,66 @@ interface ModelTarget {
   modelId: string;
 }
 
+function isMatchingPiModel(
+  item: unknown,
+  providerId: string,
+  modelId: string,
+): boolean {
+  if (typeof item !== "object" || item === null) return false;
+  const candidate = item as { provider?: unknown; id?: unknown };
+  return candidate.provider === providerId && candidate.id === modelId;
+}
+
+async function activateModel(
+  pi: PiExtensionAPI,
+  state: BasaltRuntimeState,
+  ctx: PiCommandContext,
+  target: ModelTarget,
+): Promise<void> {
+  const providerId = formatProviderId(target.server.name);
+  let found: unknown = ctx.modelRegistry?.find?.(providerId, target.modelId);
+  if ((found === undefined || found === null) && ctx.modelRegistry?.getAll) {
+    found = ctx.modelRegistry
+      .getAll()
+      .find((item) => isMatchingPiModel(item, providerId, target.modelId));
+  }
+
+  if (pi.setModel && found !== undefined && found !== null) {
+    const ok = await pi.setModel(found);
+    if (ok) {
+      const mapped = state.results
+        .get(target.server.name)
+        ?.models.find(
+          (m) => m.config.id === target.modelId || m.raw.id === target.modelId,
+        );
+      const note =
+        mapped && (mapped.status === "unloaded" || mapped.asleep)
+          ? " (will load on first request)"
+          : "";
+      ctx.ui.notify(
+        `Switched to ${providerId}/${target.modelId}${note}.`,
+        "info",
+      );
+      return;
+    }
+    ctx.ui.notify(
+      `Could not switch to "${providerId}/${target.modelId}". Check provider authentication or run /basalt refresh.`,
+      "warning",
+    );
+    return;
+  }
+
+  ctx.ui.notify(
+    `Select "${providerId}/${target.modelId}" via /model.`,
+    "info",
+  );
+}
+
 async function resolveModelTarget(
   state: BasaltRuntimeState,
   ctx: PiCommandContext,
   rawTarget: string,
-  action: "load" | "unload",
+  action: "load" | "unload" | "use",
 ): Promise<ModelTarget | undefined> {
   const target = rawTarget.trim();
 
@@ -402,26 +589,31 @@ async function resolveModelTarget(
       }
     }
 
-    const matches: ModelTarget[] = [];
+    const matches: ModelEntry[] = [];
     for (const result of state.results.values()) {
       const found = result.models.find(
         (m) => m.config.id === target || m.raw.id === target,
       );
       if (found) {
-        matches.push({ server: result.server, modelId: found.config.id });
+        matches.push({ server: result.server, model: found });
       }
     }
 
     if (matches.length === 1) {
-      return matches[0];
+      const only = matches[0];
+      return { server: only.server, modelId: only.model.config.id };
     }
 
     if (matches.length > 1) {
       if (ctx.mode === "tui") {
+        const sorted = sortModelsForAction(matches, action);
         const choiceMap = new Map<string, ModelTarget>();
-        const labels = matches.map((m) => {
-          const label = `${m.server.name}/${m.modelId}`;
-          choiceMap.set(label, m);
+        const labels = sorted.map((entry) => {
+          const label = formatModelPickerRow(entry.server.name, entry.model);
+          choiceMap.set(label, {
+            server: entry.server,
+            modelId: entry.model.config.id,
+          });
           return label;
         });
         const picked = await ctx.ui.select(
@@ -449,26 +641,105 @@ async function resolveModelTarget(
     return undefined;
   }
 
-  const choiceMap = new Map<string, ModelTarget>();
-  const labels: string[] = [];
-  for (const result of state.results.values()) {
-    for (const model of result.models) {
-      const label = `${result.server.name}/${model.config.id}`;
-      choiceMap.set(label, { server: result.server, modelId: model.config.id });
-      labels.push(label);
-    }
-  }
-
-  if (labels.length === 0) {
+  const entries = sortModelsForAction(collectModelEntries(state), action);
+  if (entries.length === 0) {
     ctx.ui.notify("No models available. Run /basalt refresh first.", "info");
     return undefined;
   }
 
-  const picked = await ctx.ui.select(
-    `Select model to ${action}`,
-    labels,
-  );
+  const choiceMap = new Map<string, ModelTarget>();
+  const labels = entries.map((entry) => {
+    const label = formatModelPickerRow(entry.server.name, entry.model);
+    choiceMap.set(label, {
+      server: entry.server,
+      modelId: entry.model.config.id,
+    });
+    return label;
+  });
+
+  const picked = await ctx.ui.select(`Select model to ${action}`, labels);
   return picked ? choiceMap.get(picked) : undefined;
+}
+
+async function handleUse(
+  pi: PiExtensionAPI,
+  state: BasaltRuntimeState,
+  ctx: PiCommandContext,
+  rawTarget: string,
+): Promise<void> {
+  const target = await resolveModelTarget(state, ctx, rawTarget, "use");
+  if (!target) return;
+  await activateModel(pi, state, ctx, target);
+}
+
+async function handleBrowse(
+  pi: PiExtensionAPI,
+  state: BasaltRuntimeState,
+  ctx: PiCommandContext,
+  options?: BasaltCommandOptions,
+): Promise<void> {
+  if (ctx.mode && ctx.mode !== "tui") {
+    ctx.ui.notify(formatServerList(state), "info");
+    return;
+  }
+
+  while (true) {
+    const entries = sortModelsForAction(collectModelEntries(state), "use");
+    if (entries.length === 0) {
+      ctx.ui.notify(
+        "No Basalt models available. Run /basalt refresh or /basalt add.",
+        "info",
+      );
+      return;
+    }
+
+    const choiceMap = new Map<string, ModelEntry>();
+    const labels = entries.map((entry) => {
+      const label = formatModelPickerRow(entry.server.name, entry.model);
+      choiceMap.set(label, entry);
+      return label;
+    });
+
+    const pickedLabel = await ctx.ui.select("Basalt models", labels);
+    if (!pickedLabel) return;
+
+    const entry = choiceMap.get(pickedLabel);
+    if (!entry) return;
+
+    const isLoaded = entry.model.status === "loaded" && !entry.model.asleep;
+    const lifecycleLabel = isLoaded ? "Unload model" : "Load model";
+    const action = await ctx.ui.select(
+      `${entry.server.name}/${entry.model.config.id}`,
+      ["Use this model", lifecycleLabel, "Inspect details", "Back"],
+    );
+    if (!action) return;
+    if (action === "Back") continue;
+
+    if (action === "Use this model") {
+      await activateModel(pi, state, ctx, {
+        server: entry.server,
+        modelId: entry.model.config.id,
+      });
+      return;
+    }
+
+    if (action === "Load model" || action === "Unload model") {
+      await handleModelLifecycle(
+        pi,
+        state,
+        ctx,
+        isLoaded ? "unload" : "load",
+        `${entry.server.name}/${entry.model.config.id}`,
+        options,
+      );
+      continue;
+    }
+
+    if (action === "Inspect details") {
+      ctx.ui.notify(formatModelDetails(entry.server, entry.model), "info");
+      continue;
+    }
+  }
 }
 
 async function handleModelLifecycle(
@@ -537,6 +808,8 @@ export function registerBasaltCommand(
 ): void {
   pi.registerCommand("basalt", {
     description: "Inspect and manage Basalt LLM servers and models",
+    getArgumentCompletions: (prefix) =>
+      getBasaltArgumentCompletions(prefix, state, options),
     handler: async (args: string, ctx: PiCommandContext): Promise<void> => {
       const trimmed = args.trim();
       const firstSpace = trimmed.search(/\s/);
@@ -552,6 +825,9 @@ export function registerBasaltCommand(
             const choice = await ctx.ui.select("Basalt", MENU_OPTIONS);
             if (!choice) return;
             switch (choice) {
+              case "Browse models":
+                await handleBrowse(pi, state, ctx, options);
+                return;
               case "List models":
                 ctx.ui.notify(formatServerList(state), "info");
                 return;
@@ -560,6 +836,9 @@ export function registerBasaltCommand(
                 return;
               case "Add server":
                 await handleAdd(pi, state, ctx, options);
+                return;
+              case "Edit server":
+                await handleEdit(pi, state, ctx, "", options);
                 return;
               case "Remove server":
                 await handleRemove(pi, state, ctx, "", options);
@@ -588,11 +867,17 @@ export function registerBasaltCommand(
         case "status":
           ctx.ui.notify(formatServerList(state), "info");
           return;
+        case "use":
+          await handleUse(pi, state, ctx, rest);
+          return;
         case "refresh":
           await handleRefresh(pi, state, ctx, options);
           return;
         case "add":
           await handleAdd(pi, state, ctx, options);
+          return;
+        case "edit":
+          await handleEdit(pi, state, ctx, rest, options);
           return;
         case "remove":
           await handleRemove(pi, state, ctx, rest, options);

@@ -79,12 +79,18 @@ Resolved API keys are never printed by `/basalt list` or included in error messa
 
 ## `/basalt` Commands
 
+Tab completion (`getArgumentCompletions`) is wired for subcommands, server names (`edit`, `remove`), and status-sorted `server/model` targets (`use`, `load`, `unload`).
+
+Status icons used across lists, pickers, and completions: `●` loaded, `○` unloaded, `◐` loading/starting, `☾` asleep, `✕` failed. Interactive model pickers sort entries by relevance to the action (loaded first for `use`/`unload`; unloaded/asleep first for `load`).
+
 | Command | Description |
 |---|---|
-| `/basalt` | In TUI mode, opens an interactive menu with all actions; otherwise shows the server/model list. |
-| `/basalt list` (alias `status`) | Shows each server's status (`ok`/`error`), URL, latency, API protocol, and models with status (`loaded`, `unloaded`, `loading`, `asleep`, `starting`), `ctx`, `max`, modalities (`text`, `img`, `vid`), reasoning efforts, `parent` (adapter), `running`/`queued`, and skipped `failed` models. |
+| `/basalt` | In TUI mode, opens an interactive menu starting with **Browse models** (select a model to **Use this model**, **Load/Unload model**, or **Inspect details**), plus list, refresh, add, edit, remove, load, and unload actions; otherwise shows the server/model list. |
+| `/basalt list` (alias `status`) | Shows each server's status (`ok`/`error`), URL, latency, API protocol, and models with status icons (`●`, `○`, `◐`, `☾`, `✕`), compact context/output sizes (e.g., `256K/32K`), modalities (`text`, `img`, `vid`), reasoning efforts, `parent` (adapter), `run`/`queue`, and skipped `failed` models. |
+| `/basalt use [server/model]` | Switches the active session model via `pi.setModel` (or suggests `/model` if unavailable), noting when an unloaded/asleep model will load on first request. |
 | `/basalt refresh` | Re-runs discovery on all servers and hot-reloads providers and models in Pi. |
 | `/basalt add` | Interactive wizard (TUI only): prompts for name and URL, checks `/health` to detect `api_key: true/false`, prompts for API key (`$ENV_VAR`, `!command`, or literal), selects the API protocol, validates `/v1/models`, saves to `~/.pi/agent/basalt.json`, and registers the provider immediately. |
+| `/basalt edit [name]` | Interactive editor (TUI only) for an existing server's URL, API key (blank keeps a literal key without echoing it; `-` clears it), API protocol, `maxTokensCap`, `includeUnloaded`, and `includeVideoModality`. |
 | `/basalt remove [name]` | Prompts for confirmation, removes the server from config, and calls `pi.unregisterProvider(...)`. |
 | `/basalt load [server/model]` | Sends `POST /v1/load` to the target server and refreshes its state. |
 | `/basalt unload [server/model]` | Sends `POST /v1/unload` to the target server and refreshes its state. |
@@ -98,7 +104,7 @@ Resolved API keys are never printed by `/basalt list` or included in error messa
 - **Modalities (`text`, `img`, `vid`)**: always includes `text` and adds `image` when reported by Basalt; when a model reports `video`, it is always shown in `/basalt list` and added to Pi's `input` array only when `includeVideoModality: true`.
 - **Reasoning and `thinkingLevelMap`**: sets `reasoning: true` when `supported_efforts` contains at least one level other than `"none"` and maps Pi's thinking levels (`minimal`, `low`, `medium`, `high`, `xhigh`) strictly onto efforts supported by the model.
 - **API protocols**: defaults to `openai-completions`; configurable per server to `openai-responses` or `anthropic-messages`.
-- **Provider ID & display name in `/model`**: server names that do not already start with `basalt` are registered as `basalt-<name>` (e.g. `HOLODECK` → `[basalt-HOLODECK]`), while `basalt` / `basalt-*` names are kept as-is. Model names default to a compact summary such as `Basalt · 256K · img · think` (including `unloaded` / `asleep` / `starting` when not loaded), overridable via `modelOverrides.<id>.name`.
+- **Provider ID & display name in `/model`**: the server's configured `name` is used directly as the provider ID (e.g. `HOLODECK` → `[HOLODECK]`). Model names default to a compact summary such as `Basalt · 256K · img · think` (including `unloaded` / `asleep` / `starting` when not loaded), overridable via `modelOverrides.<id>.name`.
 - **Statuses and adapters**: skips `failed` models (listing them briefly in `/basalt list`), keeps adapters under their own `id` with `parent=<id>`, and hints to run `/basalt refresh` when any model is `starting`.
 
 ---
@@ -110,3 +116,9 @@ npm test
 ```
 
 Runs the unit test suite with `node --test` (zero external runtime dependencies, Node native TypeScript).
+
+---
+
+## License
+
+Licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (`LicenseRef-MITNC-1.0`). See [the-shop/mitnc](https://github.com/the-shop/mitnc) for details.

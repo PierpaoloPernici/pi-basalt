@@ -15,11 +15,7 @@ export const DEFAULT_MAX_TOKENS_CAP = 32768;
 export const DEFAULT_API_PROTOCOL: BasaltApiProtocol = "openai-completions";
 
 export function formatProviderId(serverName: string): string {
-  const trimmed = serverName.trim();
-  if (/^basalt(?:[-_].*)?$/i.test(trimmed)) {
-    return trimmed;
-  }
-  return `basalt-${trimmed}`;
+  return serverName.trim();
 }
 
 export function formatContextLabel(contextWindow: number): string {

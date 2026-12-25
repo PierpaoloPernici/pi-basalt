@@ -94,12 +94,12 @@ describe("buildThinkingLevelMap", () => {
 });
 
 describe("format helpers", () => {
-  it("formatProviderId prefixes non-basalt names and keeps basalt* names as-is", () => {
+  it("formatProviderId returns trimmed server name without adding a prefix", () => {
     assert.equal(formatProviderId("basalt"), "basalt");
     assert.equal(formatProviderId("basalt-gpu"), "basalt-gpu");
     assert.equal(formatProviderId("Basalt_local"), "Basalt_local");
-    assert.equal(formatProviderId("HOLODECK"), "basalt-HOLODECK");
-    assert.equal(formatProviderId("  gpu  "), "basalt-gpu");
+    assert.equal(formatProviderId("HOLODECK"), "HOLODECK");
+    assert.equal(formatProviderId("  gpu  "), "gpu");
   });
 
   it("formatContextLabel formats K, M, and raw token counts cleanly", () => {
@@ -344,7 +344,7 @@ describe("buildProviderConfig", () => {
       { name: "s1", baseUrl: "http://host:8080/v1/", api: "openai-completions" },
       mapped,
     );
-    assert.equal(completions.name, "basalt-s1");
+    assert.equal(completions.name, "s1");
     assert.equal(completions.baseUrl, "http://host:8080/v1");
     assert.equal(completions.api, "openai-completions");
     assert.equal(completions.apiKey, "basalt");

@@ -8,11 +8,14 @@ import { createRuntimeState } from "../src/sync.ts";
 import type {
   BasaltRuntimeState,
   MappedBasaltModel,
+  PiArgumentCompletion,
   PiCommandContext,
   PiExtensionAPI,
+  PiModelRegistry,
   PiProviderConfigInput,
   ServerSyncResult,
 } from "../src/types.ts";
+import { formatModelPickerRow } from "../src/ui.ts";
 
 interface RecordedNotification {
   msg: string;
@@ -23,16 +26,29 @@ interface MockPi {
   api: PiExtensionAPI;
   providers: Map<string, PiProviderConfigInput>;
   unregistered: string[];
+  setModelCalls: unknown[];
   commandHandler:
     | ((args: string, ctx: PiCommandContext) => Promise<void> | void)
     | undefined;
+  getArgumentCompletions:
+    | ((prefix: string) => PiArgumentCompletion[])
+    | undefined;
 }
 
-function createMockPi(): MockPi {
+interface MockPiOptions {
+  withSetModel?: boolean;
+  setModelResult?: boolean;
+}
+
+function createMockPi(options: MockPiOptions = {}): MockPi {
+  const withSetModel = options.withSetModel ?? true;
+  const setModelResult = options.setModelResult ?? true;
   const mock: MockPi = {
     providers: new Map(),
     unregistered: [],
+    setModelCalls: [],
     commandHandler: undefined,
+    getArgumentCompletions: undefined,
     api: {
       registerProvider(name, config) {
         mock.providers.set(name, config);
@@ -43,12 +59,19 @@ function createMockPi(): MockPi {
       },
       registerCommand(_name, def) {
         mock.commandHandler = def.handler;
+        mock.getArgumentCompletions = def.getArgumentCompletions;
       },
       on() {
         // Not used in command tests.
       },
     },
   };
+  if (withSetModel) {
+    mock.api.setModel = async (model) => {
+      mock.setModelCalls.push(model);
+      return setModelResult;
+    };
+  }
   return mock;
 }
 
@@ -57,11 +80,13 @@ interface MockCtxOptions {
   inputs?: (string | undefined)[];
   selects?: (string | undefined)[];
   confirms?: boolean[];
+  modelRegistry?: PiModelRegistry;
 }
 
 function createMockCtx(options: MockCtxOptions = {}) {
   const notifications: RecordedNotification[] = [];
   const inputPrompts: string[] = [];
+  const inputCalls: { prompt: string; defaultValue: string | undefined }[] = [];
   const selectPrompts: { prompt: string; options: string[] }[] = [];
   const confirmPrompts: string[] = [];
   const inputQueue = [...(options.inputs ?? [])];
@@ -70,12 +95,14 @@ function createMockCtx(options: MockCtxOptions = {}) {
 
   const ctx: PiCommandContext = {
     mode: options.mode ?? "tui",
+    ...(options.modelRegistry ? { modelRegistry: options.modelRegistry } : {}),
     ui: {
       notify(msg, level) {
         notifications.push({ msg, level });
       },
       async input(prompt, defaultValue) {
         inputPrompts.push(prompt);
+        inputCalls.push({ prompt, defaultValue });
         if (inputQueue.length === 0) return defaultValue;
         return inputQueue.shift();
       },
@@ -96,6 +123,7 @@ function createMockCtx(options: MockCtxOptions = {}) {
     ctx,
     notifications,
     inputPrompts,
+    inputCalls,
     selectPrompts,
     confirmPrompts,
   };
@@ -235,33 +263,89 @@ describe("formatServerList", () => {
     assert.match(out, /\[local\] http:\/\/127\.0\.0\.1:8080/);
     assert.match(out, /ok/);
     assert.match(out, /14ms/);
-    assert.match(out, /openai-completions/);
+    assert.match(out, /api=openai-completions/);
 
-    assert.match(out, /qwen3-vl/);
-    assert.match(out, /loaded/);
-    assert.match(out, /ctx=262144 max=32768/);
+    assert.match(out, /● qwen3-vl/);
+    assert.match(out, /256K\/32K/);
     assert.match(out, /text,img,vid/);
     assert.match(out, /video off in Pi/);
     assert.match(out, /efforts=\[xhigh,high,medium,low,none\]/);
-    assert.match(out, /running=2 queued=1/);
+    assert.match(out, /run=2 queue=1/);
 
-    assert.match(out, /lora-adapter/);
+    assert.match(out, /○ lora-adapter/);
+    assert.match(out, /16K\/8K/);
     assert.match(out, /unloaded/);
     assert.match(out, /no-reasoning/);
     assert.match(out, /parent=qwen3-vl/);
 
-    assert.match(out, /sleepy-model/);
+    assert.match(out, /☾ sleepy-model/);
     assert.match(out, /asleep/);
 
-    assert.match(out, /booting-model/);
+    assert.match(out, /◐ booting-model/);
     assert.match(out, /starting/);
 
-    assert.match(out, /broken-model \(OOM\)/);
+    assert.match(out, /✕ broken-model \(OOM\)/);
     assert.match(out, /\/basalt refresh/);
   });
 });
 
 describe("registerBasaltCommand", () => {
+  it("wires getArgumentCompletions for subcommands, sorted load models, and remove servers", () => {
+    const { globalPath, projectPath } = createTempPaths();
+    fs.writeFileSync(
+      globalPath,
+      JSON.stringify({
+        servers: [
+          { name: "remote", baseUrl: "https://remote.example.com" },
+        ],
+      }),
+      "utf8",
+    );
+
+    const state = createRuntimeState();
+    const server = { name: "local", baseUrl: "http://127.0.0.1:8080" };
+    state.results.set("local", {
+      server,
+      ok: true,
+      latencyMs: 5,
+      models: [
+        makeModel({ id: "already-loaded", status: "loaded" }),
+        makeModel({ id: "cold-model", status: "unloaded" }),
+      ],
+      skippedFailed: [],
+      hasStarting: false,
+      registeredCount: 2,
+      syncedAt: Date.now(),
+    });
+
+    const mockPi = createMockPi();
+    registerBasaltCommand(mockPi.api, state, {
+      globalPath,
+      projectPath,
+      env: {},
+    });
+
+    assert.ok(mockPi.getArgumentCompletions);
+
+    const subCompletions = mockPi.getArgumentCompletions("");
+    assert.ok(subCompletions.some((c) => c.value === "use"));
+    assert.ok(subCompletions.some((c) => c.value === "edit"));
+    assert.ok(subCompletions.some((c) => c.value === "load"));
+    assert.ok(subCompletions.some((c) => c.value === "unload"));
+
+    const loadCompletions = mockPi.getArgumentCompletions("load ");
+    assert.deepEqual(
+      loadCompletions.map((c) => c.value),
+      ["load local/cold-model", "load local/already-loaded"],
+    );
+
+    const removeCompletions = mockPi.getArgumentCompletions("remove ");
+    assert.deepEqual(
+      removeCompletions.map((c) => c.value).sort(),
+      ["remove local", "remove remote"],
+    );
+  });
+
   it("handles list and status subcommands", async () => {
     const mockPi = createMockPi();
     const state = createRuntimeState();
@@ -282,6 +366,165 @@ describe("registerBasaltCommand", () => {
     assert.equal(statusCtx.notifications.length, 1);
     assert.equal(statusCtx.notifications[0]?.level, "info");
     assert.equal(statusCtx.notifications[0]?.msg, listCtx.notifications[0]?.msg);
+  });
+
+  it("handles /basalt use with registry.find, unloaded note, and fallback when setModel/modelRegistry is absent", async () => {
+    const state = createRuntimeState();
+    state.results.set("local", {
+      server: { name: "local", baseUrl: "http://127.0.0.1:8080" },
+      ok: true,
+      latencyMs: 5,
+      models: [
+        makeModel({ id: "qwen3-8b", status: "loaded" }),
+        makeModel({ id: "cold-70b", status: "unloaded" }),
+      ],
+      skippedFailed: [],
+      hasStarting: false,
+      registeredCount: 2,
+      syncedAt: Date.now(),
+    });
+
+    const loadedObj = { provider: "local", id: "qwen3-8b" };
+    const unloadedObj = { provider: "local", id: "cold-70b" };
+    const modelRegistry: PiModelRegistry = {
+      find(provider, id) {
+        if (provider === "local" && id === "qwen3-8b") return loadedObj;
+        if (provider === "local" && id === "cold-70b") return unloadedObj;
+        return undefined;
+      },
+    };
+
+    const mockPi = createMockPi({ withSetModel: true, setModelResult: true });
+    registerBasaltCommand(mockPi.api, state);
+    assert.ok(mockPi.commandHandler);
+
+    const ctxLoaded = createMockCtx({ modelRegistry });
+    await mockPi.commandHandler("use local/qwen3-8b", ctxLoaded.ctx);
+    assert.deepEqual(mockPi.setModelCalls, [loadedObj]);
+    assert.equal(ctxLoaded.notifications[0]?.level, "info");
+    assert.equal(
+      ctxLoaded.notifications[0]?.msg,
+      "Switched to local/qwen3-8b.",
+    );
+
+    const ctxUnloaded = createMockCtx({ modelRegistry });
+    await mockPi.commandHandler("use local/cold-70b", ctxUnloaded.ctx);
+    assert.deepEqual(mockPi.setModelCalls, [loadedObj, unloadedObj]);
+    assert.equal(ctxUnloaded.notifications[0]?.level, "info");
+    assert.equal(
+      ctxUnloaded.notifications[0]?.msg,
+      "Switched to local/cold-70b (will load on first request).",
+    );
+
+    const fallbackPi = createMockPi({ withSetModel: false });
+    registerBasaltCommand(fallbackPi.api, state);
+    assert.ok(fallbackPi.commandHandler);
+
+    const ctxNoSetModel = createMockCtx({ modelRegistry });
+    await fallbackPi.commandHandler("use local/qwen3-8b", ctxNoSetModel.ctx);
+    assert.equal(ctxNoSetModel.notifications[0]?.level, "info");
+    assert.equal(
+      ctxNoSetModel.notifications[0]?.msg,
+      'Select "local/qwen3-8b" via /model.',
+    );
+
+    const ctxNoRegistry = createMockCtx();
+    await mockPi.commandHandler("use local/qwen3-8b", ctxNoRegistry.ctx);
+    assert.equal(ctxNoRegistry.notifications[0]?.level, "info");
+    assert.equal(
+      ctxNoRegistry.notifications[0]?.msg,
+      'Select "local/qwen3-8b" via /model.',
+    );
+  });
+
+  it("runs Browse models interactive flow: Inspect details -> Load model -> Use this model", async () => {
+    const { globalPath, projectPath } = createTempPaths();
+    let modelStatus = "unloaded";
+    const coldModel = makeModel({ id: "qwen3-8b", status: "unloaded" });
+    const loadedModel = makeModel({ id: "qwen3-8b", status: "loaded" });
+
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const parsed = new URL(url);
+      if (parsed.pathname === "/v1/load" && init?.method === "POST") {
+        modelStatus = "loaded";
+        return jsonResponse({ status: "loaded" });
+      }
+      if (parsed.pathname === "/v1/models") {
+        return jsonResponse({
+          object: "list",
+          data: [
+            {
+              id: "qwen3-8b",
+              status: { value: modelStatus },
+              context_length: 32768,
+            },
+          ],
+        });
+      }
+      return jsonResponse({ error: "not found" }, 404);
+    };
+
+    const state = createRuntimeState();
+    const server = {
+      name: "local",
+      baseUrl: "http://127.0.0.1:8080",
+      api: "openai-completions" as const,
+    };
+    state.results.set("local", {
+      server,
+      ok: true,
+      latencyMs: 5,
+      models: [coldModel],
+      skippedFailed: [],
+      hasStarting: false,
+      registeredCount: 1,
+      syncedAt: Date.now(),
+    });
+
+    const piModelObj = { provider: "local", id: "qwen3-8b" };
+    const modelRegistry: PiModelRegistry = {
+      getAll() {
+        return [piModelObj];
+      },
+    };
+
+    const mockPi = createMockPi({ withSetModel: true, setModelResult: true });
+    registerBasaltCommand(mockPi.api, state, {
+      globalPath,
+      projectPath,
+      env: {},
+      fetchImpl,
+    });
+    assert.ok(mockPi.commandHandler);
+
+    const coldRow = formatModelPickerRow("local", coldModel);
+    const loadedRow = formatModelPickerRow("local", loadedModel);
+
+    const ctx = createMockCtx({
+      mode: "tui",
+      modelRegistry,
+      selects: [
+        "Browse models",
+        coldRow,
+        "Inspect details",
+        coldRow,
+        "Load model",
+        loadedRow,
+        "Use this model",
+      ],
+    });
+
+    await mockPi.commandHandler("", ctx.ctx);
+
+    assert.equal(mockPi.setModelCalls.length, 1);
+    assert.deepEqual(mockPi.setModelCalls[0], piModelObj);
+    assert.equal(state.results.get("local")?.models[0]?.status, "loaded");
+
+    const messages = ctx.notifications.map((n) => n.msg);
+    assert.ok(messages.some((m) => m.includes("Model: qwen3-8b") && m.includes("Status:")));
+    assert.ok(messages.some((m) => m.includes('Loaded "local/qwen3-8b".')));
+    assert.ok(messages.some((m) => m.includes("Switched to local/qwen3-8b.")));
   });
 
   it("handles refresh subcommand and registers discovered models", async () => {
@@ -336,7 +579,7 @@ describe("registerBasaltCommand", () => {
     assert.equal(ctx.notifications[0]?.level, "info");
     assert.match(ctx.notifications[0]?.msg ?? "", /1 ok, 0 failed/);
     assert.match(ctx.notifications[0]?.msg ?? "", /1 model\(s\) registered/);
-    assert.ok(mockPi.providers.has("basalt-local"));
+    assert.ok(mockPi.providers.has("local"));
   });
 
   it("runs interactive /basalt add wizard, detects api_key requirement, validates, saves config, and registers provider", async () => {
@@ -390,7 +633,7 @@ describe("registerBasaltCommand", () => {
       "API key prompt should indicate server requires a key",
     );
     assert.equal(seenAuthHeaders[0], `Bearer ${secret}`);
-    assert.ok(mockPi.providers.has("basalt-gpu"));
+    assert.ok(mockPi.providers.has("gpu"));
 
     const saved = JSON.parse(fs.readFileSync(globalPath, "utf8")) as {
       servers: { name: string; baseUrl: string; apiKey?: string; api?: string }[];
@@ -404,6 +647,105 @@ describe("registerBasaltCommand", () => {
     const allMsgs = ctx.notifications.map((n) => n.msg).join("\n");
     assert.equal(allMsgs.includes(secret), false);
     assert.match(allMsgs, /Added Basalt server "gpu"/);
+  });
+
+  it("handles /basalt edit keeping literal key without exposing default, and clearing key with '-'", async () => {
+    const { globalPath, projectPath } = createTempPaths();
+    const literalSecret = "sk-literal-secret-999";
+    fs.writeFileSync(
+      globalPath,
+      JSON.stringify({
+        servers: [
+          {
+            name: "gpu",
+            baseUrl: "https://old.example.com",
+            apiKey: literalSecret,
+            api: "openai-completions",
+            maxTokensCap: 32768,
+            includeUnloaded: true,
+            includeVideoModality: false,
+          },
+        ],
+      }),
+      "utf8",
+    );
+
+    const seenAuthHeaders: (string | null)[] = [];
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/v1/models")) {
+        const headers = new Headers(init?.headers);
+        seenAuthHeaders.push(headers.get("authorization"));
+        return jsonResponse({
+          object: "list",
+          data: [{ id: "qwen3", status: { value: "loaded" }, context_length: 65536 }],
+        });
+      }
+      return jsonResponse({ error: "not found" }, 404);
+    };
+
+    const mockPi = createMockPi();
+    const state = createRuntimeState();
+    registerBasaltCommand(mockPi.api, state, {
+      globalPath,
+      projectPath,
+      env: {},
+      fetchImpl,
+    });
+    assert.ok(mockPi.commandHandler);
+
+    // First edit: keep literal key by entering blank, update other fields.
+    const keepCtx = createMockCtx({
+      mode: "tui",
+      inputs: ["https://new.example.com/v1", "", "65536"],
+      selects: ["openai-responses", "No", "Yes"],
+    });
+    await mockPi.commandHandler("edit gpu", keepCtx.ctx);
+
+    const keyCall = keepCtx.inputCalls.find((c) => /API key/i.test(c.prompt));
+    assert.ok(keyCall);
+    assert.equal(keyCall.defaultValue, "");
+    assert.equal(seenAuthHeaders[0], `Bearer ${literalSecret}`);
+
+    const afterKeep = JSON.parse(fs.readFileSync(globalPath, "utf8")) as {
+      servers: {
+        name: string;
+        baseUrl: string;
+        apiKey?: string;
+        api?: string;
+        maxTokensCap?: number;
+        includeUnloaded?: boolean;
+        includeVideoModality?: boolean;
+      }[];
+    };
+    assert.equal(afterKeep.servers[0]?.baseUrl, "https://new.example.com");
+    assert.equal(afterKeep.servers[0]?.apiKey, literalSecret);
+    assert.equal(afterKeep.servers[0]?.api, "openai-responses");
+    assert.equal(afterKeep.servers[0]?.maxTokensCap, 65536);
+    assert.equal(afterKeep.servers[0]?.includeUnloaded, false);
+    assert.equal(afterKeep.servers[0]?.includeVideoModality, true);
+
+    const keepMsgs = keepCtx.notifications.map((n) => n.msg).join("\n");
+    assert.equal(keepMsgs.includes(literalSecret), false);
+    assert.match(keepMsgs, /Updated Basalt server "gpu"/);
+
+    // Second edit: clear literal key with "-".
+    const clearCtx = createMockCtx({
+      mode: "tui",
+      inputs: ["https://new.example.com", "-", "16384"],
+      selects: ["anthropic-messages", "Yes", "No"],
+    });
+    await mockPi.commandHandler("edit gpu", clearCtx.ctx);
+
+    const afterClear = JSON.parse(fs.readFileSync(globalPath, "utf8")) as {
+      servers: Record<string, unknown>[];
+    };
+    assert.equal("apiKey" in (afterClear.servers[0] ?? {}), false);
+    assert.equal(afterClear.servers[0]?.api, "anthropic-messages");
+    assert.equal(afterClear.servers[0]?.maxTokensCap, 16384);
+    assert.equal(afterClear.servers[0]?.includeUnloaded, true);
+    assert.equal(afterClear.servers[0]?.includeVideoModality, false);
+    assert.equal(seenAuthHeaders[1], null);
   });
 
   it("handles /basalt remove with confirm false and confirm true", async () => {
@@ -434,8 +776,8 @@ describe("registerBasaltCommand", () => {
       registeredCount: 0,
       syncedAt: Date.now(),
     });
-    state.registeredProviders.add("basalt-gpu");
-    mockPi.providers.set("basalt-gpu", { baseUrl: "https://gpu.example.com" });
+    state.registeredProviders.add("gpu");
+    mockPi.providers.set("gpu", { baseUrl: "https://gpu.example.com" });
 
     registerBasaltCommand(mockPi.api, state, {
       globalPath,
@@ -447,13 +789,13 @@ describe("registerBasaltCommand", () => {
     const cancelCtx = createMockCtx({ confirms: [false] });
     await mockPi.commandHandler("remove gpu", cancelCtx.ctx);
     assert.equal(mockPi.unregistered.length, 0);
-    assert.ok(mockPi.providers.has("basalt-gpu"));
+    assert.ok(mockPi.providers.has("gpu"));
     assert.match(cancelCtx.notifications[0]?.msg ?? "", /canceled/i);
 
     const confirmCtx = createMockCtx({ confirms: [true] });
     await mockPi.commandHandler("remove gpu", confirmCtx.ctx);
-    assert.deepEqual(mockPi.unregistered, ["basalt-gpu"]);
-    assert.equal(mockPi.providers.has("basalt-gpu"), false);
+    assert.deepEqual(mockPi.unregistered, ["gpu"]);
+    assert.equal(mockPi.providers.has("gpu"), false);
     assert.equal(state.results.has("gpu"), false);
     assert.match(confirmCtx.notifications[0]?.msg ?? "", /Removed Basalt server "gpu"/);
 
@@ -461,6 +803,44 @@ describe("registerBasaltCommand", () => {
       servers: unknown[];
     };
     assert.equal(saved.servers.length, 0);
+  });
+
+  it("sorts interactive picker labels by action for /basalt load and /basalt unload", async () => {
+    const state = createRuntimeState();
+    const server = { name: "local", baseUrl: "http://127.0.0.1:8080" };
+    const loaded = makeModel({ id: "a-loaded", status: "loaded" });
+    const unloaded = makeModel({ id: "z-unloaded", status: "unloaded" });
+    const asleep = makeModel({ id: "m-asleep", status: "loaded", asleep: true });
+    state.results.set("local", {
+      server,
+      ok: true,
+      latencyMs: 5,
+      models: [loaded, unloaded, asleep],
+      skippedFailed: [],
+      hasStarting: false,
+      registeredCount: 3,
+      syncedAt: Date.now(),
+    });
+
+    const mockPi = createMockPi();
+    registerBasaltCommand(mockPi.api, state);
+    assert.ok(mockPi.commandHandler);
+
+    const loadCtx = createMockCtx({ mode: "tui", selects: [undefined] });
+    await mockPi.commandHandler("load", loadCtx.ctx);
+    assert.deepEqual(loadCtx.selectPrompts[0]?.options, [
+      formatModelPickerRow("local", asleep),
+      formatModelPickerRow("local", unloaded),
+      formatModelPickerRow("local", loaded),
+    ]);
+
+    const unloadCtx = createMockCtx({ mode: "tui", selects: [undefined] });
+    await mockPi.commandHandler("unload", unloadCtx.ctx);
+    assert.deepEqual(unloadCtx.selectPrompts[0]?.options, [
+      formatModelPickerRow("local", loaded),
+      formatModelPickerRow("local", asleep),
+      formatModelPickerRow("local", unloaded),
+    ]);
   });
 
   it("handles /basalt load server/model and /basalt unload model", async () => {
