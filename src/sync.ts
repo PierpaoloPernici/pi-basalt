@@ -1,6 +1,6 @@
 import { fetchModels } from "./client.ts";
 import { loadConfig, removeServer } from "./config.ts";
-import { buildProviderConfig, mapBasaltModels } from "./mapper.ts";
+import { buildProviderConfig, formatProviderId, mapBasaltModels } from "./mapper.ts";
 import type {
   BasaltRuntimeState,
   BasaltServerConfig,
@@ -25,8 +25,9 @@ export async function syncServer(
   try {
     const { models, latencyMs } = await fetchModels(server, options);
     const { mapped, skippedFailed, hasStarting } = mapBasaltModels(models, server);
-    pi.registerProvider(server.name, buildProviderConfig(server, mapped));
-    state.registeredProviders.add(server.name);
+    const providerId = formatProviderId(server.name);
+    pi.registerProvider(providerId, buildProviderConfig(server, mapped));
+    state.registeredProviders.add(providerId);
 
     const result: ServerSyncResult = {
       server,
@@ -76,11 +77,19 @@ export async function syncAllServers(
 
   const enabledServers = config.servers.filter((s) => s.enabled !== false);
   const enabledNames = new Set(enabledServers.map((s) => s.name));
+  const enabledProviderIds = new Set(
+    enabledServers.map((s) => formatProviderId(s.name)),
+  );
 
-  for (const name of Array.from(state.registeredProviders)) {
+  for (const providerId of Array.from(state.registeredProviders)) {
+    if (!enabledProviderIds.has(providerId)) {
+      pi.unregisterProvider(providerId);
+      state.registeredProviders.delete(providerId);
+    }
+  }
+
+  for (const name of Array.from(state.results.keys())) {
     if (!enabledNames.has(name)) {
-      pi.unregisterProvider(name);
-      state.registeredProviders.delete(name);
       state.results.delete(name);
     }
   }
@@ -102,10 +111,11 @@ export function removeAndUnregisterServer(
   globalPath?: string,
 ): boolean {
   const { removed } = removeServer(name, globalPath);
-  if (state.registeredProviders.has(name)) {
-    pi.unregisterProvider(name);
-    state.registeredProviders.delete(name);
-    state.results.delete(name);
+  const providerId = formatProviderId(name);
+  if (state.registeredProviders.has(providerId)) {
+    pi.unregisterProvider(providerId);
+    state.registeredProviders.delete(providerId);
   }
+  state.results.delete(name);
   return removed;
 }

@@ -14,6 +14,59 @@ export const DEFAULT_CONTEXT_WINDOW = 32768;
 export const DEFAULT_MAX_TOKENS_CAP = 32768;
 export const DEFAULT_API_PROTOCOL: BasaltApiProtocol = "openai-completions";
 
+export function formatProviderId(serverName: string): string {
+  const trimmed = serverName.trim();
+  if (/^basalt(?:[-_].*)?$/i.test(trimmed)) {
+    return trimmed;
+  }
+  return `basalt-${trimmed}`;
+}
+
+export function formatContextLabel(contextWindow: number): string {
+  if (contextWindow >= 1_000_000) {
+    if (contextWindow === 1048576 || contextWindow % 1_048_576 === 0) {
+      return `${contextWindow / 1_048_576}M`;
+    }
+    if (contextWindow % 1_000_000 === 0) {
+      return `${contextWindow / 1_000_000}M`;
+    }
+    return `${(contextWindow / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
+  }
+  if (contextWindow >= 1024) {
+    if (contextWindow % 1024 === 0) {
+      return `${contextWindow / 1024}K`;
+    }
+    return `${Math.round(contextWindow / 1000)}K`;
+  }
+  return `${contextWindow}`;
+}
+
+export function formatModelDisplayName(params: {
+  contextWindow: number;
+  hasImage: boolean;
+  hasVideo: boolean;
+  reasoning: boolean;
+  status: string;
+  asleep: boolean;
+}): string {
+  const parts = ["Basalt", formatContextLabel(params.contextWindow)];
+  if (params.hasImage) {
+    parts.push("img");
+  }
+  if (params.hasVideo) {
+    parts.push("vid");
+  }
+  if (params.reasoning) {
+    parts.push("think");
+  }
+  if (params.asleep) {
+    parts.push("asleep");
+  } else if (params.status !== "loaded") {
+    parts.push(params.status);
+  }
+  return parts.join(" · ");
+}
+
 const THINKING_LEVEL_SCALE: readonly PiThinkingLevel[] = [
   "minimal",
   "low",
@@ -155,9 +208,19 @@ export function mapBasaltModel(
       ? { supportsStore: false, supportsDeveloperRole: true }
       : undefined;
 
+  const asleep = row.asleep === true;
   const config: PiProviderChatModelConfig = {
     id: row.id,
-    name: override?.name ?? row.id,
+    name:
+      override?.name ??
+      formatModelDisplayName({
+        contextWindow,
+        hasImage,
+        hasVideo,
+        reasoning,
+        status,
+        asleep,
+      }),
     type: "chat",
     api,
     reasoning,
@@ -225,7 +288,7 @@ export function buildProviderConfig(
   const hasApiKey = Boolean(server.apiKey?.trim());
 
   return {
-    name: server.name,
+    name: formatProviderId(server.name),
     baseUrl,
     apiKey: hasApiKey ? server.apiKey : "basalt",
     api,

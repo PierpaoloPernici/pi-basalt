@@ -98,6 +98,7 @@ Resolved API keys are never printed by `/basalt list` or included in error messa
 - **Modalities (`text`, `img`, `vid`)**: always includes `text` and adds `image` when reported by Basalt; when a model reports `video`, it is always shown in `/basalt list` and added to Pi's `input` array only when `includeVideoModality: true`.
 - **Reasoning and `thinkingLevelMap`**: sets `reasoning: true` when `supported_efforts` contains at least one level other than `"none"` and maps Pi's thinking levels (`minimal`, `low`, `medium`, `high`, `xhigh`) strictly onto efforts supported by the model.
 - **API protocols**: defaults to `openai-completions`; configurable per server to `openai-responses` or `anthropic-messages`.
+- **Provider ID & display name in `/model`**: server names that do not already start with `basalt` are registered as `basalt-<name>` (e.g. `HOLODECK` → `[basalt-HOLODECK]`), while `basalt` / `basalt-*` names are kept as-is. Model names default to a compact summary such as `Basalt · 256K · img · think` (including `unloaded` / `asleep` / `starting` when not loaded), overridable via `modelOverrides.<id>.name`.
 - **Statuses and adapters**: skips `failed` models (listing them briefly in `/basalt list`), keeps adapters under their own `id` with `parent=<id>`, and hints to run `/basalt refresh` when any model is `starting`.
 
 ---

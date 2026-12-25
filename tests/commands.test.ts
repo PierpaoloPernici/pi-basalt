@@ -336,7 +336,7 @@ describe("registerBasaltCommand", () => {
     assert.equal(ctx.notifications[0]?.level, "info");
     assert.match(ctx.notifications[0]?.msg ?? "", /1 ok, 0 failed/);
     assert.match(ctx.notifications[0]?.msg ?? "", /1 model\(s\) registered/);
-    assert.ok(mockPi.providers.has("local"));
+    assert.ok(mockPi.providers.has("basalt-local"));
   });
 
   it("runs interactive /basalt add wizard, detects api_key requirement, validates, saves config, and registers provider", async () => {
@@ -390,7 +390,7 @@ describe("registerBasaltCommand", () => {
       "API key prompt should indicate server requires a key",
     );
     assert.equal(seenAuthHeaders[0], `Bearer ${secret}`);
-    assert.ok(mockPi.providers.has("gpu"));
+    assert.ok(mockPi.providers.has("basalt-gpu"));
 
     const saved = JSON.parse(fs.readFileSync(globalPath, "utf8")) as {
       servers: { name: string; baseUrl: string; apiKey?: string; api?: string }[];
@@ -434,8 +434,8 @@ describe("registerBasaltCommand", () => {
       registeredCount: 0,
       syncedAt: Date.now(),
     });
-    state.registeredProviders.add("gpu");
-    mockPi.providers.set("gpu", { baseUrl: "https://gpu.example.com" });
+    state.registeredProviders.add("basalt-gpu");
+    mockPi.providers.set("basalt-gpu", { baseUrl: "https://gpu.example.com" });
 
     registerBasaltCommand(mockPi.api, state, {
       globalPath,
@@ -447,13 +447,13 @@ describe("registerBasaltCommand", () => {
     const cancelCtx = createMockCtx({ confirms: [false] });
     await mockPi.commandHandler("remove gpu", cancelCtx.ctx);
     assert.equal(mockPi.unregistered.length, 0);
-    assert.ok(mockPi.providers.has("gpu"));
+    assert.ok(mockPi.providers.has("basalt-gpu"));
     assert.match(cancelCtx.notifications[0]?.msg ?? "", /canceled/i);
 
     const confirmCtx = createMockCtx({ confirms: [true] });
     await mockPi.commandHandler("remove gpu", confirmCtx.ctx);
-    assert.deepEqual(mockPi.unregistered, ["gpu"]);
-    assert.equal(mockPi.providers.has("gpu"), false);
+    assert.deepEqual(mockPi.unregistered, ["basalt-gpu"]);
+    assert.equal(mockPi.providers.has("basalt-gpu"), false);
     assert.equal(state.results.has("gpu"), false);
     assert.match(confirmCtx.notifications[0]?.msg ?? "", /Removed Basalt server "gpu"/);
 

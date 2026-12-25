@@ -7,6 +7,9 @@ import {
   buildProviderConfig,
   buildThinkingLevelMap,
   computeMaxTokens,
+  formatContextLabel,
+  formatModelDisplayName,
+  formatProviderId,
   mapBasaltModel,
   mapBasaltModels,
 } from "../src/mapper.ts";
@@ -90,6 +93,73 @@ describe("buildThinkingLevelMap", () => {
   });
 });
 
+describe("format helpers", () => {
+  it("formatProviderId prefixes non-basalt names and keeps basalt* names as-is", () => {
+    assert.equal(formatProviderId("basalt"), "basalt");
+    assert.equal(formatProviderId("basalt-gpu"), "basalt-gpu");
+    assert.equal(formatProviderId("Basalt_local"), "Basalt_local");
+    assert.equal(formatProviderId("HOLODECK"), "basalt-HOLODECK");
+    assert.equal(formatProviderId("  gpu  "), "basalt-gpu");
+  });
+
+  it("formatContextLabel formats K, M, and raw token counts cleanly", () => {
+    assert.equal(formatContextLabel(512), "512");
+    assert.equal(formatContextLabel(32768), "32K");
+    assert.equal(formatContextLabel(262144), "256K");
+    assert.equal(formatContextLabel(1048576), "1M");
+    assert.equal(formatContextLabel(1_000_000), "1M");
+    assert.equal(formatContextLabel(1_500_000), "1.5M");
+    assert.equal(formatContextLabel(20000), "20K");
+  });
+
+  it("formatModelDisplayName includes Basalt tag, context, modalities, reasoning, and non-loaded status", () => {
+    assert.equal(
+      formatModelDisplayName({
+        contextWindow: 32768,
+        hasImage: false,
+        hasVideo: false,
+        reasoning: false,
+        status: "loaded",
+        asleep: false,
+      }),
+      "Basalt · 32K",
+    );
+    assert.equal(
+      formatModelDisplayName({
+        contextWindow: 262144,
+        hasImage: true,
+        hasVideo: true,
+        reasoning: true,
+        status: "loaded",
+        asleep: false,
+      }),
+      "Basalt · 256K · img · vid · think",
+    );
+    assert.equal(
+      formatModelDisplayName({
+        contextWindow: 65536,
+        hasImage: false,
+        hasVideo: false,
+        reasoning: false,
+        status: "unloaded",
+        asleep: false,
+      }),
+      "Basalt · 64K · unloaded",
+    );
+    assert.equal(
+      formatModelDisplayName({
+        contextWindow: 65536,
+        hasImage: true,
+        hasVideo: false,
+        reasoning: false,
+        status: "loaded",
+        asleep: true,
+      }),
+      "Basalt · 64K · img · asleep",
+    );
+  });
+});
+
 describe("mapBasaltModel", () => {
   it("maps text-only model with defaults", () => {
     const row: BasaltModelRow = { id: "qwen-text" };
@@ -100,7 +170,7 @@ describe("mapBasaltModel", () => {
     assert.equal(mapped.hasVideo, false);
     assert.equal(mapped.asleep, false);
     assert.equal(mapped.config.id, "qwen-text");
-    assert.equal(mapped.config.name, "qwen-text");
+    assert.equal(mapped.config.name, "Basalt · 32K");
     assert.equal(mapped.config.type, "chat");
     assert.equal(mapped.config.api, DEFAULT_API_PROTOCOL);
     assert.equal(mapped.config.reasoning, false);
@@ -274,6 +344,7 @@ describe("buildProviderConfig", () => {
       { name: "s1", baseUrl: "http://host:8080/v1/", api: "openai-completions" },
       mapped,
     );
+    assert.equal(completions.name, "basalt-s1");
     assert.equal(completions.baseUrl, "http://host:8080/v1");
     assert.equal(completions.api, "openai-completions");
     assert.equal(completions.apiKey, "basalt");
