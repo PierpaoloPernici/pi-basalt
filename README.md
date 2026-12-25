@@ -12,17 +12,43 @@ On startup, it performs a non-blocking sync via `pi.registerProvider(...)` and e
 
 ---
 
-## Installation
+## Installation & Updates
 
-Install permanently as a Pi package:
+Install from npm (recommended — listed on [pi.dev/packages](https://pi.dev/packages/pi-basalt)):
+
+```bash
+pi install npm:pi-basalt
+```
+
+Or install directly from GitHub:
+
+```bash
+pi install git:github.com/PierpaoloPernici/pi-basalt
+```
+
+Pass `-l` / `--local` to install into the current project's `.pi/settings.json` instead of your global `~/.pi/agent/settings.json`.
+
+Update installed packages:
+
+```bash
+pi update
+```
+
+*(If installed from a local clone, run `git pull` inside the clone and `/reload` in Pi.)*
+
+Uninstall:
+
+```bash
+pi remove npm:pi-basalt
+# or, if installed from GitHub:
+pi remove git:github.com/PierpaoloPernici/pi-basalt
+```
+
+Local development / quick test without installing:
 
 ```bash
 pi install /path/to/pi-basalt
-```
-
-Quick test without installing:
-
-```bash
+# or run without installing:
 pi -e /path/to/pi-basalt/index.ts
 ```
 

@@ -3,10 +3,20 @@
   "version": "0.1.0",
   "description": "Pi agent extension for automatic Basalt server model discovery and management",
   "type": "module",
+  "author": "Pierpaolo Pernici",
   "license": "LicenseRef-MITNC-1.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/PierpaoloPernici/pi-basalt.git"
+  },
+  "bugs": {
+    "url": "https://github.com/PierpaoloPernici/pi-basalt/issues"
+  },
+  "homepage": "https://github.com/PierpaoloPernici/pi-basalt#readme",
   "files": [
     "index.ts",
     "src/",
+    "assets/pibasalt-readme.png",
     "README.md",
     "LICENSE"
   ],
