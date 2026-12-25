@@ -1,6 +1,6 @@
 {
   "name": "pi-basalt",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Pi agent extension for automatic Basalt server model discovery and management",
   "type": "module",
   "author": "Pierpaolo Pernici",
