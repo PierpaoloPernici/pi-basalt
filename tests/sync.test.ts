@@ -5,6 +5,7 @@ import path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import {
   createRuntimeState,
+  recordSyncFailure,
   removeAndUnregisterServer,
   syncAllServers,
   syncServer,
@@ -114,9 +115,10 @@ describe("sync", () => {
     assert.equal(state.registeredProviders.has("offline"), false);
     assert.equal(mock.registered.has("online"), true);
     assert.equal(mock.registered.has("offline"), false);
+    assert.deepEqual(mock.unregisterCalls, []);
   });
 
-  it("refreshes models on subsequent sync and keeps prior registration on transient failure", async () => {
+  it("refreshes models on subsequent sync and removes stale models until recovery", async () => {
     const mock = createMockPi();
     const state = createRuntimeState();
     const server: BasaltServerConfig = { name: "gpu", baseUrl: "http://gpu:8080" };
@@ -146,11 +148,37 @@ describe("sync", () => {
     });
     assert.equal(third.ok, false);
     assert.match(third.error ?? "", /connection reset/);
+    assert.equal(state.results.get("gpu"), third);
+    assert.deepEqual(mock.unregisterCalls, ["gpu"]);
+    assert.equal(state.registeredProviders.has("gpu"), false);
+    assert.equal(mock.registered.has("gpu"), false);
+
+    const recovered = await syncServer(mock.pi, server, state, {
+      fetchImpl: async () => jsonResponse({ data: [{ id: "m3" }] }),
+    });
+    assert.equal(recovered.ok, true);
     assert.equal(state.registeredProviders.has("gpu"), true);
-    assert.deepEqual(
-      mock.registered.get("gpu")?.models?.map((m) => m.id),
-      ["m1", "m2"],
-    );
+    assert.deepEqual(mock.registered.get("gpu")?.models?.map((m) => m.id), ["m3"]);
+  });
+
+  it("preserves the active provider until a failed edit is saved", async () => {
+    const mock = createMockPi();
+    const state = createRuntimeState();
+    const current = await syncServer(mock.pi, { name: "gpu", baseUrl: "http://gpu" }, state, {
+      fetchImpl: async () => jsonResponse({ data: [{ id: "m1" }] }),
+    });
+    const candidate = await syncServer(mock.pi, { name: "gpu", baseUrl: "http://new" }, state, {
+      fetchImpl: async () => jsonResponse({}, 503),
+      deferFailure: true,
+    });
+    assert.equal(candidate.ok, false);
+    assert.equal(state.results.get("gpu"), current);
+    assert.equal(mock.registered.has("gpu"), true);
+
+    recordSyncFailure(mock.pi, state, candidate);
+    assert.equal(state.results.get("gpu"), candidate);
+    assert.equal(mock.registered.has("gpu"), false);
+    assert.deepEqual(mock.unregisterCalls, ["gpu"]);
   });
 
   it("unregisters removed and disabled servers on syncAllServers", async () => {

@@ -15,11 +15,24 @@ export function createRuntimeState(): BasaltRuntimeState {
   };
 }
 
+export function recordSyncFailure(
+  pi: PiExtensionAPI,
+  state: BasaltRuntimeState,
+  result: ServerSyncResult,
+): void {
+  const providerId = formatProviderId(result.server.name);
+  if (state.registeredProviders.has(providerId)) {
+    pi.unregisterProvider(providerId);
+    state.registeredProviders.delete(providerId);
+  }
+  state.results.set(result.server.name, result);
+}
+
 export async function syncServer(
   pi: PiExtensionAPI,
   server: BasaltServerConfig,
   state: BasaltRuntimeState,
-  options?: { env?: NodeJS.ProcessEnv; fetchImpl?: typeof fetch },
+  options?: { env?: NodeJS.ProcessEnv; fetchImpl?: typeof fetch; deferFailure?: boolean },
 ): Promise<ServerSyncResult> {
   const startedAt = Date.now();
   try {
@@ -54,7 +67,8 @@ export async function syncServer(
       registeredCount: 0,
       syncedAt: Date.now(),
     };
-    state.results.set(server.name, result);
+    // A proposed server edit can still be cancelled after validation fails.
+    if (!options?.deferFailure) recordSyncFailure(pi, state, result);
     return result;
   }
 }

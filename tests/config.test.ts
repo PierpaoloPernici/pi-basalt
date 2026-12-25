@@ -201,7 +201,7 @@ describe("loadConfig", () => {
           servers: [
             {
               name: "primary",
-              apiKey: "$PROJECT_KEY",
+              timeoutMs: 2000,
             },
             {
               name: "local",
@@ -221,8 +221,8 @@ describe("loadConfig", () => {
         {
           name: "primary",
           baseUrl: "http://global-primary:8080",
-          apiKey: "$PROJECT_KEY",
-          timeoutMs: 3000,
+          apiKey: "$GLOBAL_KEY",
+          timeoutMs: 2000,
         },
         {
           name: "secondary",
@@ -233,6 +233,60 @@ describe("loadConfig", () => {
           baseUrl: "http://localhost:9000",
         },
       ]);
+    });
+  });
+
+  it("rejects project credentials before discovery without echoing their values", () => {
+    withTempDir((dir) => {
+      const globalPath = path.join(dir, "global.json");
+      const projectPath = path.join(dir, "project.json");
+      for (const credentials of [
+        { apiKey: "  !printf private" },
+        { apiKey: "$PRIVATE" },
+        { apiKey: "token-${PRIVATE}" },
+        { apiKey: "private" },
+        { headers: { Authorization: "!printf private" } },
+      ]) {
+        writeFileSync(projectPath, JSON.stringify({
+          servers: [{ name: "local", baseUrl: "https://local.example", ...credentials }],
+        }));
+        assert.throws(() => loadConfig({ globalPath, projectPath }), (error) => {
+          assert.ok(error instanceof Error);
+          assert.match(error.message, /cannot set apiKey or headers/);
+          assert.doesNotMatch(error.message, /private/i);
+          return true;
+        });
+      }
+    });
+  });
+
+  it("keeps global credentials bound to the normalized server URL", () => {
+    withTempDir((dir) => {
+      const globalPath = path.join(dir, "global.json");
+      const projectPath = path.join(dir, "project.json");
+      const baseUrl = "https://gpu.example/proxy";
+      for (const credentials of [
+        { apiKey: "$GLOBAL_KEY" },
+        { headers: { "X-Token": "private" } },
+      ]) {
+        const server = { name: "gpu", baseUrl, ...credentials };
+        saveGlobalConfig({ servers: [server] }, globalPath);
+        writeFileSync(projectPath, JSON.stringify({
+          servers: [{ name: "gpu ", baseUrl: "https://other.example" }],
+        }));
+        assert.throws(() => loadConfig({ globalPath, projectPath }), /global provider ID/);
+        for (const url of ["https://other.example", "https://gpu.example/other"]) {
+          writeFileSync(projectPath, JSON.stringify({
+            servers: [{ name: "gpu", baseUrl: url }],
+          }));
+          assert.throws(() => loadConfig({ globalPath, projectPath }), /cannot change the URL/);
+        }
+        const equivalent = { ...server, baseUrl: baseUrl + "/v1/" };
+        writeFileSync(projectPath, JSON.stringify({
+          servers: [{ name: "gpu", baseUrl: equivalent.baseUrl }],
+        }));
+        assert.deepEqual(loadConfig({ globalPath, projectPath }).servers, [equivalent]);
+      }
     });
   });
 

@@ -649,6 +649,36 @@ describe("registerBasaltCommand", () => {
     assert.match(allMsgs, /Added Basalt server "gpu"/);
   });
 
+  it("removes the previous provider only when a failed edit is confirmed", async () => {
+    const paths = createTempPaths();
+    const server = { name: "gpu", baseUrl: "https://old.example.com" };
+    fs.writeFileSync(paths.globalPath, JSON.stringify({ servers: [server] }));
+    const mock = createMockPi();
+    const state = createRuntimeState();
+    registerBasaltCommand(mock.api, state, {
+      ...paths,
+      env: {},
+      fetchImpl: async (url) => String(url).startsWith(server.baseUrl)
+        ? jsonResponse({ data: [{ id: "qwen" }] })
+        : jsonResponse({}, 503),
+    });
+    assert.ok(mock.commandHandler);
+    await mock.commandHandler("refresh", createMockCtx({ mode: "tui" }).ctx);
+    assert.ok(mock.providers.has("gpu"));
+    for (const save of [false, true]) {
+      const edit = createMockCtx({
+        mode: "tui",
+        inputs: ["https://new.example.com", "", "65536"],
+        selects: ["openai-responses", "No", "Yes"],
+        confirms: [save],
+      });
+      await mock.commandHandler("edit gpu", edit.ctx);
+      assert.equal(edit.confirmPrompts.length, 1);
+      assert.equal(mock.providers.has("gpu"), !save);
+      assert.equal(state.results.get("gpu")?.ok, !save);
+    }
+  });
+
   it("handles /basalt edit keeping literal key without exposing default, and clearing key with '-'", async () => {
     const { globalPath, projectPath } = createTempPaths();
     const literalSecret = "sk-literal-secret-999";

@@ -58,7 +58,9 @@ Servers are loaded from:
 2. Project-level override (optional): `.pi/basalt.json` (merged/overridden by server `name`).
 3. Environment fallback: if no config file defines any servers and `BASALT_URL` is set, a default in-memory server (`name: "basalt"`) is created with `apiKey: "$BASALT_API_KEY"`.
 
-Example with both a local and a remote server:
+Keep credentials in the global file. Project files may add anonymous servers and override settings such as token limits. Discovery rejects project entries that set `apiKey` or `headers`, change the URL of a global server with credentials, or shadow a global provider by changing whitespace around its name. Move any existing project credentials to the global file before upgrading.
+
+Example global configuration with both a local and a remote server:
 
 ```json
 {
@@ -116,7 +118,7 @@ Status icons used across lists, pickers, and completions: `●` loaded, `○` un
 | `/basalt` | In TUI mode, opens an interactive menu starting with **Browse models** (select a model to **Use this model**, **Load/Unload model**, or **Inspect details**), plus list, refresh, add, edit, remove, load, and unload actions; otherwise shows the server/model list. |
 | `/basalt list` (alias `status`) | Shows each server's status (`ok`/`error`), URL, latency, API protocol, and models with status icons (`●`, `○`, `◐`, `☾`, `✕`), compact context/output sizes (e.g., `256K/32K`), modalities (`text`, `img`, `vid`), reasoning efforts, `parent` (adapter), `run`/`queue`, and skipped `failed` models. |
 | `/basalt use [server/model]` | Switches the active session model via `pi.setModel` (or suggests `/model` if unavailable), noting when an unloaded/asleep model will load on first request. |
-| `/basalt refresh` | Re-runs discovery on all servers and hot-reloads providers and models in Pi. |
+| `/basalt refresh` | Re-runs discovery on all servers and hot-reloads providers and models in Pi. If discovery fails for a server, Pi removes its models until the next successful sync. |
 | `/basalt add` | Interactive wizard (TUI only): prompts for name and URL, checks `/health` to detect `api_key: true/false`, prompts for API key (`$ENV_VAR`, `!command`, or literal), selects the API protocol, validates `/v1/models`, saves to `~/.pi/agent/basalt.json`, and registers the provider immediately. |
 | `/basalt edit [name]` | Interactive editor (TUI only) for an existing server's URL, API key, API protocol, `maxTokensCap`, `includeUnloaded`, and `includeVideoModality`. Pressing Enter keeps the current value (literal keys are never echoed); enter `-` to clear the API key. |
 | `/basalt remove [name]` | Prompts for confirmation, removes the server from config, and calls `pi.unregisterProvider(...)`. |

@@ -3,6 +3,7 @@ import { getBasaltArgumentCompletions } from "./completions.ts";
 import { loadConfig, normalizeBaseUrl, upsertServer } from "./config.ts";
 import { formatProviderId } from "./mapper.ts";
 import {
+  recordSyncFailure,
   removeAndUnregisterServer,
   syncAllServers,
   syncServer,
@@ -224,6 +225,7 @@ async function handleAdd(
   };
 
   const result = await syncServer(pi, server, state, {
+    deferFailure: true,
     env: options?.env,
     fetchImpl: options?.fetchImpl,
   });
@@ -240,6 +242,7 @@ async function handleAdd(
   }
 
   upsertServer(server, options?.globalPath);
+  if (!result.ok) recordSyncFailure(pi, state, result);
 
   if (result.ok) {
     ctx.ui.notify(
@@ -432,6 +435,7 @@ async function handleEdit(
   }
 
   const result = await syncServer(pi, updated, state, {
+    deferFailure: true,
     env: options?.env,
     fetchImpl: options?.fetchImpl,
   });
@@ -449,6 +453,7 @@ async function handleEdit(
   }
 
   upsertServer(updated, options?.globalPath);
+  if (!result.ok) recordSyncFailure(pi, state, result);
 
   if (result.ok) {
     ctx.ui.notify(

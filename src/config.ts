@@ -174,7 +174,30 @@ export function loadConfig(options?: {
     merged.set(server.name, { ...server });
   }
   for (const server of projectConfig?.servers ?? []) {
+    // Provider IDs are trimmed, even when the configured names differ.
+    if (globalConfig?.servers.some((global) =>
+      global.name !== server.name && global.name.trim() === server.name.trim()
+    )) {
+      throw new Error("Project Basalt server name conflicts with a global provider ID.");
+    }
+    // Both discovery and Pi consume these fields and may resolve secret references.
+    if (Object.hasOwn(server, "apiKey") || Object.hasOwn(server, "headers")) {
+      throw new Error(
+        "Project Basalt config cannot set apiKey or headers. Set credentials in ~/.pi/agent/basalt.json.",
+      );
+    }
     const existing = merged.get(server.name);
+    if (
+      existing &&
+      (existing.apiKey || existing.headers) &&
+      Object.hasOwn(server, "baseUrl") &&
+      (typeof server.baseUrl !== "string" ||
+        normalizeBaseUrl(server.baseUrl) !== normalizeBaseUrl(existing.baseUrl))
+    ) {
+      throw new Error(
+        "Project Basalt config cannot change the URL of an authenticated server. Update ~/.pi/agent/basalt.json.",
+      );
+    }
     merged.set(
       server.name,
       existing ? { ...existing, ...server } : { ...server },
