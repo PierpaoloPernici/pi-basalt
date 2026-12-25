@@ -401,3 +401,27 @@ describe("saveGlobalConfig, upsertServer, removeServer", () => {
     });
   });
 });
+
+describe("model loading preferences", () => {
+  it("preserves per-server choices and validates the load timeout independently", () => {
+    withTempDir((dir) => {
+      const globalPath = path.join(dir, "global.json");
+      const projectPath = path.join(dir, "project.json");
+      const read = (loadOnSelect: unknown, loadTimeoutMs: unknown) => {
+        const server = { name: "gpu", baseUrl: "http://localhost", timeoutMs: 5000, loadOnSelect, loadTimeoutMs };
+        writeFileSync(globalPath, JSON.stringify({ servers: [server] }));
+        return loadConfig({ globalPath, projectPath }).servers[0];
+      };
+      for (const mode of ["ask", "always", "lazy"]) {
+        const server = read(mode, 180000);
+        assert.equal(server.loadOnSelect, mode);
+        assert.equal(server.loadTimeoutMs, 180000);
+        assert.equal(server.timeoutMs, 5000);
+      }
+      assert.throws(() => read("auto", 5000), /loadOnSelect/);
+      for (const invalid of [-1, 0, 0.1, "5000", 2147483648]) {
+        assert.throws(() => read("ask", invalid), /loadTimeoutMs/);
+      }
+    });
+  });
+});

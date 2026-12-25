@@ -9,6 +9,8 @@ import type {
 import type { ModelEntry } from "../src/ui.ts";
 import {
   formatModalities,
+  notificationMarker,
+  notify,
   formatModelDetails,
   formatModelPickerRow,
   formatModelStatusLabel,
@@ -393,4 +395,34 @@ describe("formatServerList", () => {
       ].join("\n"),
     );
   });
+});
+
+describe("Basalt notification marker", () => {
+  it("uses orange on a 256-color terminal and supports plain output", () => {
+    const env = { TERM: "xterm-256color", LANG: "it_IT.UTF-8" };
+    assert.equal(notificationMarker(env, 256), "\x1b[38;5;208m⬢\x1b[39m");
+    assert.equal(notificationMarker({ ...env, NO_COLOR: "1" }, 256), "⬢");
+    assert.equal(notificationMarker(env, 0), "⬢");
+    assert.equal(notificationMarker({ ...env, TERM: "dumb" }, 256), "*");
+    assert.equal(notificationMarker({ ...env, LC_ALL: "C" }, 256), "*");
+  });
+});
+
+it("prefixes all Basalt notifications and preserves severity", () => {
+  for (const severity of ["info", "warning", "error"] as const) {
+    const messages: string[] = [];
+    notify({
+      mode: "rpc",
+      ui: {
+        notify(message, level) {
+          assert.equal(level, severity);
+          messages.push(message);
+        },
+        async select() { return undefined; },
+        async input() { return undefined; },
+        async confirm() { return false; },
+      },
+    }, "Example", severity);
+    assert.deepEqual(messages, [`${notificationMarker(process.env, 0)} Basalt: Example`]);
+  }
 });

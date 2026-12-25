@@ -1,3 +1,5 @@
+import type { BasaltClientErrorCode } from "./client.ts";
+
 export type BasaltApiProtocol =
   | "openai-completions"
   | "openai-responses"
@@ -73,6 +75,8 @@ export interface BasaltServerConfig {
   includeVideoModality?: boolean;
   maxTokensCap?: number;
   timeoutMs?: number;
+  loadTimeoutMs?: number;
+  loadOnSelect?: "ask" | "always" | "lazy";
   modelOverrides?: Record<string, BasaltModelOverride>;
 }
 
@@ -134,6 +138,8 @@ export interface PiModelRegistry {
 
 export interface PiCommandContext {
   mode?: string;
+  model?: { provider: string; id: string };
+  hasUI?: boolean;
   ui: PiUiContext;
   modelRegistry?: PiModelRegistry;
 }
@@ -173,6 +179,7 @@ export interface ServerSyncResult {
   server: BasaltServerConfig;
   ok: boolean;
   error?: string;
+  errorCode?: BasaltClientErrorCode;
   latencyMs: number;
   models: MappedBasaltModel[];
   skippedFailed: BasaltModelRow[];

@@ -151,6 +151,13 @@ function readConfigFile(filePath: string): BasaltConfigFile | null {
         `Invalid Basalt config file (${filePath}): servers[${i}].name must be a non-empty string`,
       );
     }
+    if (server.loadOnSelect !== undefined && !["ask", "always", "lazy"].includes(server.loadOnSelect)) {
+      throw new Error(`Invalid servers[${i}].loadOnSelect in ${filePath}. Expected ask, always or lazy.`);
+    }
+    const timeout = server.loadTimeoutMs;
+    if (timeout !== undefined && (!Number.isInteger(timeout) || timeout < 1 || timeout > 2_147_483_647)) {
+      throw new Error(`Invalid servers[${i}].loadTimeoutMs in ${filePath}. Expected 1 to 2147483647 ms.`);
+    }
     servers.push(server);
   }
 

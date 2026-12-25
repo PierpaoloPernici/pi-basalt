@@ -7,6 +7,8 @@ import type {
   BasaltRuntimeState,
   BasaltServerConfig,
   MappedBasaltModel,
+  PiCommandContext,
+  ServerSyncResult,
 } from "./types.ts";
 
 export interface ModelEntry {
@@ -179,6 +181,27 @@ export function sortModelsForAction(
   });
 }
 
+function syncProblem(result: ServerSyncResult): string {
+  switch (result.errorCode) {
+    case "network": return "unreachable";
+    case "timeout": return `request timed out after ${result.server.timeoutMs ?? 5000} ms`;
+    case "auth": return "authentication failed";
+    default: return result.error ?? "unknown error";
+  }
+}
+
+export function formatSyncFailure(result: ServerSyncResult): string {
+  const { name, baseUrl } = result.server;
+  const host = URL.canParse(baseUrl) ? ` (${new URL(baseUrl).host})` : "";
+  if (result.errorCode === "network") {
+    return `${name} is unreachable${host}. Run /basalt refresh when the server is back online.`;
+  }
+  const hint = result.errorCode === "auth"
+    ? "Check the API key and permissions, then run /basalt refresh."
+    : "Run /basalt refresh to retry.";
+  return `${name}${host}: ${syncProblem(result)}. ${hint}`;
+}
+
 export function formatServerList(state: BasaltRuntimeState): string {
   if (state.results.size === 0) {
     return "No Basalt servers configured. Run /basalt add or set BASALT_URL to get started.";
@@ -194,7 +217,7 @@ export function formatServerList(state: BasaltRuntimeState): string {
         : `[${providerId}]`;
     const statusText = result.ok
       ? "ok"
-      : `error: ${result.error ?? "unknown error"}`;
+      : `error: ${syncProblem(result)}`;
     const api = result.server.api ?? DEFAULT_API_PROTOCOL;
 
     const lines = [
@@ -245,4 +268,44 @@ export function formatServerList(state: BasaltRuntimeState): string {
   }
 
   return sections.join("\n\n");
+}
+
+export function notificationMarker(env: NodeJS.ProcessEnv, colors: number): string {
+  const locale = env.LC_ALL || env.LC_CTYPE || env.LANG;
+  if (env.TERM === "dumb" || (locale && !/utf-?8/i.test(locale))) return "*";
+  if (env.NO_COLOR || colors < 16) return "⬢";
+  const orange = colors >= 256 ? "38;5;208" : "33";
+  return `\x1b[${orange}m⬢\x1b[39m`;
+}
+
+function brand(ctx: PiCommandContext): string {
+  const colors = ctx.mode === "tui" && process.stdout.isTTY
+    ? 2 ** process.stdout.getColorDepth()
+    : 0;
+  return `${notificationMarker(process.env, colors)} Basalt`;
+}
+
+export function menuTitle(ctx: PiCommandContext, state: BasaltRuntimeState): string {
+  const servers = [...state.results.values()];
+  const title = brand(ctx);
+  if (!servers.length) return `${title} · No servers configured`;
+  const online = servers.filter((result) => result.ok);
+  const scope = servers.length === 1
+    ? servers[0].server.name
+    : `${online.length}/${servers.length} servers online`;
+  if (!online.length) {
+    return servers.length === 1 ? `${title} · ${scope} · ${syncProblem(servers[0])}` : `${title} · ${scope}`;
+  }
+  const models = online.flatMap((result) => result.models);
+  const ready = models.filter((model) => model.status === "loaded" && !model.asleep);
+  const summary = models.length ? `${ready.length}/${models.length} models ready` : "No models";
+  return `${title} · ${scope} · ${summary}`;
+}
+
+export function notify(
+  ctx: PiCommandContext,
+  message: string,
+  level: "info" | "warning" | "error",
+): void {
+  ctx.ui.notify(`${brand(ctx)}: ${message}`, level);
 }

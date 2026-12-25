@@ -368,7 +368,7 @@ describe("registerBasaltCommand", () => {
     assert.equal(statusCtx.notifications[0]?.msg, listCtx.notifications[0]?.msg);
   });
 
-  it("handles /basalt use with registry.find, unloaded note, and fallback when setModel/modelRegistry is absent", async () => {
+  it("handles /basalt use with registry.find and fallback when setModel/modelRegistry is absent", async () => {
     const state = createRuntimeState();
     state.results.set("local", {
       server: { name: "local", baseUrl: "http://127.0.0.1:8080" },
@@ -402,19 +402,13 @@ describe("registerBasaltCommand", () => {
     await mockPi.commandHandler("use local/qwen3-8b", ctxLoaded.ctx);
     assert.deepEqual(mockPi.setModelCalls, [loadedObj]);
     assert.equal(ctxLoaded.notifications[0]?.level, "info");
-    assert.equal(
-      ctxLoaded.notifications[0]?.msg,
-      "Switched to local/qwen3-8b.",
-    );
+    assert.ok(ctxLoaded.notifications[0]?.msg?.endsWith("Switched to local/qwen3-8b."));
 
     const ctxUnloaded = createMockCtx({ modelRegistry });
     await mockPi.commandHandler("use local/cold-70b", ctxUnloaded.ctx);
     assert.deepEqual(mockPi.setModelCalls, [loadedObj, unloadedObj]);
     assert.equal(ctxUnloaded.notifications[0]?.level, "info");
-    assert.equal(
-      ctxUnloaded.notifications[0]?.msg,
-      "Switched to local/cold-70b (will load on first request).",
-    );
+    assert.ok(ctxUnloaded.notifications[0]?.msg?.endsWith("Switched to local/cold-70b."));
 
     const fallbackPi = createMockPi({ withSetModel: false });
     registerBasaltCommand(fallbackPi.api, state);
@@ -423,18 +417,25 @@ describe("registerBasaltCommand", () => {
     const ctxNoSetModel = createMockCtx({ modelRegistry });
     await fallbackPi.commandHandler("use local/qwen3-8b", ctxNoSetModel.ctx);
     assert.equal(ctxNoSetModel.notifications[0]?.level, "info");
-    assert.equal(
-      ctxNoSetModel.notifications[0]?.msg,
-      'Select "local/qwen3-8b" via /model.',
-    );
+    assert.ok(ctxNoSetModel.notifications[0]?.msg?.endsWith('Select "local/qwen3-8b" via /model.'));
 
     const ctxNoRegistry = createMockCtx();
     await mockPi.commandHandler("use local/qwen3-8b", ctxNoRegistry.ctx);
     assert.equal(ctxNoRegistry.notifications[0]?.level, "info");
-    assert.equal(
-      ctxNoRegistry.notifications[0]?.msg,
-      'Select "local/qwen3-8b" via /model.',
-    );
+    assert.ok(ctxNoRegistry.notifications[0]?.msg?.endsWith('Select "local/qwen3-8b" via /model.'));
+  });
+
+  it("keeps server actions accessible without models and supports returning to the main menu", async () => {
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, createRuntimeState());
+    const menu = createMockCtx({ selects: ["Manage servers", "Back", "Server status"] });
+    await mock.commandHandler!("", menu.ctx);
+    const [main, servers, returned] = menu.selectPrompts;
+    assert.match(main.prompt, /Basalt · No servers configured/);
+    assert.deepEqual(main.options, ["Server status", "Refresh models", "Manage servers"]);
+    assert.deepEqual(servers.options, ["Add server", "Edit server", "Remove server", "Back"]);
+    assert.deepEqual(main, returned);
+    assert.match(menu.notifications[0].msg, /No Basalt servers/);
   });
 
   it("runs Browse models interactive flow: Inspect details -> Load model -> Use this model", async () => {
@@ -510,6 +511,7 @@ describe("registerBasaltCommand", () => {
         "Inspect details",
         coldRow,
         "Load model",
+        "Browse models",
         loadedRow,
         "Use this model",
       ],
@@ -517,14 +519,55 @@ describe("registerBasaltCommand", () => {
 
     await mockPi.commandHandler("", ctx.ctx);
 
-    assert.equal(mockPi.setModelCalls.length, 1);
-    assert.deepEqual(mockPi.setModelCalls[0], piModelObj);
+    assert.match(ctx.selectPrompts[0].prompt, /Basalt · local · 0\/1 models ready/);
+    assert.equal(mockPi.setModelCalls.length, 0);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await mockPi.commandHandler("", ctx.ctx);
+    assert.deepEqual(mockPi.setModelCalls, [piModelObj]);
     assert.equal(state.results.get("local")?.models[0]?.status, "loaded");
+
+    const browse = createMockCtx({ selects: ["Browse models"] });
+    browse.ctx.model = { provider: "local", id: "qwen3-8b" };
+    await mockPi.commandHandler("", browse.ctx);
+    assert.match(browse.selectPrompts[0].prompt, /1\/1 models ready/);
+    assert.ok(browse.selectPrompts[1].options.includes(`${loadedRow}  · current`));
 
     const messages = ctx.notifications.map((n) => n.msg);
     assert.ok(messages.some((m) => m.includes("Model: qwen3-8b") && m.includes("Status:")));
-    assert.ok(messages.some((m) => m.includes('Loaded "local/qwen3-8b".')));
+    assert.ok(messages.some((m) => m.includes('Loaded "local/qwen3-8b"')));
     assert.ok(messages.some((m) => m.includes("Switched to local/qwen3-8b.")));
+  });
+
+  it("distinguishes sync errors and announces connectivity recovery once", async () => {
+    const paths = createTempPaths();
+    const server = { name: "gpu", baseUrl: "http://127.0.0.1:8080", timeoutMs: 1200 };
+    fs.writeFileSync(paths.globalPath, JSON.stringify({ servers: [server] }));
+    const mock = createMockPi();
+    const ctx = createMockCtx();
+    let mode = "network";
+    registerBasaltCommand(mock.api, createRuntimeState(), {
+      ...paths,
+      fetchImpl: async () => {
+        if (mode === "network") throw new TypeError("fetch failed");
+        if (mode === "timeout") throw new DOMException("timeout", "TimeoutError");
+        if (mode === "auth") return jsonResponse({}, 401);
+        return jsonResponse({ data: [{ id: "a" }, { id: "b" }] });
+      },
+    });
+    async function refresh(next: string) {
+      mode = next;
+      await mock.commandHandler!("refresh", ctx.ctx);
+      const note = ctx.notifications.at(-1)!;
+      assert.equal(note.level, next === "ok" ? "info" : "warning");
+      return note.msg;
+    }
+    assert.match(await refresh("network"), /gpu is unreachable \(127.0.0.1:8080\). Run \/basalt refresh/);
+    assert.match(await refresh("ok"), /gpu is back online. 2 models available/);
+    assert.doesNotMatch(await refresh("ok"), /back online/);
+    assert.match(await refresh("timeout"), /timed out after 1200 ms/);
+    assert.match(await refresh("ok"), /back online/);
+    assert.match(await refresh("auth"), /authentication failed. Check the API key/);
+    assert.doesNotMatch(await refresh("ok"), /back online/);
   });
 
   it("handles refresh subcommand and registers discovered models", async () => {
@@ -564,21 +607,23 @@ describe("registerBasaltCommand", () => {
 
     const mockPi = createMockPi();
     const state = createRuntimeState();
+    let refreshed = false;
     registerBasaltCommand(mockPi.api, state, {
       globalPath,
       projectPath,
       env: {},
       fetchImpl,
+      onRefresh: () => { refreshed = true; },
     });
     assert.ok(mockPi.commandHandler);
 
     const ctx = createMockCtx();
     await mockPi.commandHandler("refresh", ctx.ctx);
 
+    assert.equal(refreshed, true);
     assert.equal(ctx.notifications.length, 1);
     assert.equal(ctx.notifications[0]?.level, "info");
-    assert.match(ctx.notifications[0]?.msg ?? "", /1 ok, 0 failed/);
-    assert.match(ctx.notifications[0]?.msg ?? "", /1 model\(s\) registered/);
+    assert.match(ctx.notifications[0]?.msg ?? "", /local: 1 model available/);
     assert.ok(mockPi.providers.has("local"));
   });
 
@@ -958,6 +1003,9 @@ describe("registerBasaltCommand", () => {
     const requests: { method: string; path: string; body: string }[] = [];
     let modelStatus = "unloaded";
 
+    let finishLoad!: () => void;
+    const pending = new Promise<void>((resolve) => { finishLoad = resolve; });
+    let refreshed = false;
     const fetchImpl: typeof fetch = async (input, init) => {
       const url = typeof input === "string" ? input : input.toString();
       const parsed = new URL(url);
@@ -966,6 +1014,7 @@ describe("registerBasaltCommand", () => {
       requests.push({ method, path: parsed.pathname, body });
 
       if (parsed.pathname === "/v1/load" && method === "POST") {
+        await pending;
         modelStatus = "loaded";
         return jsonResponse({ status: "loaded" });
       }
@@ -1011,6 +1060,7 @@ describe("registerBasaltCommand", () => {
       projectPath,
       env: {},
       fetchImpl,
+      onRefresh: () => { refreshed = true; },
     });
     assert.ok(mockPi.commandHandler);
 
@@ -1021,10 +1071,14 @@ describe("registerBasaltCommand", () => {
     assert.deepEqual(JSON.parse(requests[0]?.body ?? "{}"), {
       model: "qwen3-8b",
     });
+    assert.equal(requests.length, 1);
+    assert.match(loadCtx.notifications[0]?.msg ?? "", /Loading/);
+    finishLoad();
+    await new Promise<void>((resolve) => setImmediate(resolve));
     assert.equal(requests[1]?.method, "GET");
     assert.equal(requests[1]?.path, "/v1/models");
     assert.equal(state.results.get("local")?.models[0]?.status, "loaded");
-    assert.match(loadCtx.notifications[0]?.msg ?? "", /Loaded "local\/qwen3-8b"/);
+    assert.match(loadCtx.notifications.at(-1)?.msg ?? "", /Loaded "local\/qwen3-8b"/);
 
     requests.length = 0;
 
@@ -1032,6 +1086,7 @@ describe("registerBasaltCommand", () => {
     await mockPi.commandHandler("unload qwen3-8b", unloadCtx.ctx);
     assert.equal(requests[0]?.method, "POST");
     assert.equal(requests[0]?.path, "/v1/unload");
+    assert.equal(refreshed, true);
     assert.deepEqual(JSON.parse(requests[0]?.body ?? "{}"), {
       model: "qwen3-8b",
     });

@@ -1,4 +1,4 @@
-import { fetchModels } from "./client.ts";
+import { BasaltClientError, fetchModels } from "./client.ts";
 import { loadConfig, removeServer } from "./config.ts";
 import { buildProviderConfig, formatProviderId, mapBasaltModels } from "./mapper.ts";
 import type {
@@ -60,6 +60,7 @@ export async function syncServer(
       server,
       ok: false,
       error: message,
+      errorCode: err instanceof BasaltClientError ? err.code : undefined,
       latencyMs: Math.max(0, Date.now() - startedAt),
       models: [],
       skippedFailed: [],

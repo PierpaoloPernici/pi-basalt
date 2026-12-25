@@ -71,7 +71,9 @@ Example global configuration with both a local and a remote server:
       "api": "openai-completions",
       "includeUnloaded": true,
       "maxTokensCap": 32768,
-      "timeoutMs": 5000
+      "timeoutMs": 5000,
+      "loadOnSelect": "ask",
+      "loadTimeoutMs": 300000
     },
     {
       "name": "basalt-gpu",
@@ -107,6 +109,22 @@ Resolved API keys are never printed by `/basalt list` or included in error messa
 
 ---
 
+## Selecting and loading models
+
+In the Pi TUI, select an unloaded or sleeping model with `/model` or `/basalt use`. The default prompt offers **Load now** and **Load on first message**. Press Esc to keep the selection and defer loading. Cycling through models with Ctrl+P and restoring a session skip the prompt and do not initiate a load.
+
+Set `loadOnSelect` per server in `basalt.json`.
+
+| Value | On explicit selection |
+| --- | --- |
+| `ask` (default) | Ask in the TUI. Defer loading in noninteractive sessions. |
+| `always` | Start loading in the background. |
+| `lazy` | Wait for the first message. |
+
+All extension notifications start with `⬢ Basalt:`, including warnings and errors. Pi shows a notification when loading starts and reports elapsed time when the model is ready. On basic terminals the marker falls back to `*`. Deferred loads are monitored after your first message. If readiness cannot be confirmed, check `/basalt refresh` before retrying.
+
+Use `/basalt load` to preload a model without switching to it. Pi reports completion and refreshes the model list automatically. Adapters sharing a base model share one pending load. The default `loadTimeoutMs` is 300000 (five minutes). Set a positive integer in milliseconds to change it independently of the discovery timeout. A client timeout can leave the server loading the model.
+
 ## `/basalt` Commands
 
 Tab completion (`getArgumentCompletions`) is wired for subcommands, server names (`edit`, `remove`), and status-sorted `server/model` targets (`use`, `load`, `unload`).
@@ -115,14 +133,14 @@ Status icons used across lists, pickers, and completions: `●` loaded, `○` un
 
 | Command | Description |
 |---|---|
-| `/basalt` | In TUI mode, opens an interactive menu starting with **Browse models** (select a model to **Use this model**, **Load/Unload model**, or **Inspect details**), plus list, refresh, add, edit, remove, load, and unload actions; otherwise shows the server/model list. |
+| `/basalt` | The TUI menu shows the last known ready count. **Browse models** marks the current selection and offers use, load, unload and inspection. **Server status** prints details. **Refresh models** updates discovery. **Manage servers** groups add, edit and remove. Outside the TUI the command lists servers and models. |
 | `/basalt list` (alias `status`) | Shows each server's status (`ok`/`error`), URL, latency, API protocol, and models with status icons (`●`, `○`, `◐`, `☾`, `✕`), compact context/output sizes (e.g., `256K/32K`), modalities (`text`, `img`, `vid`), reasoning efforts, `parent` (adapter), `run`/`queue`, and skipped `failed` models. |
-| `/basalt use [server/model]` | Switches the active session model via `pi.setModel` (or suggests `/model` if unavailable), noting when an unloaded/asleep model will load on first request. |
+| `/basalt use [server/model]` | Switches the active session model via `pi.setModel` (or suggests `/model` if unavailable) and honors `loadOnSelect`. |
 | `/basalt refresh` | Re-runs discovery on all servers and hot-reloads providers and models in Pi. If discovery fails for a server, Pi removes its models until the next successful sync. |
 | `/basalt add` | Interactive wizard (TUI only): prompts for name and URL, checks `/health` to detect `api_key: true/false`, prompts for API key (`$ENV_VAR`, `!command`, or literal), selects the API protocol, validates `/v1/models`, saves to `~/.pi/agent/basalt.json`, and registers the provider immediately. |
 | `/basalt edit [name]` | Interactive editor (TUI only) for an existing server's URL, API key, API protocol, `maxTokensCap`, `includeUnloaded`, and `includeVideoModality`. Pressing Enter keeps the current value (literal keys are never echoed); enter `-` to clear the API key. |
 | `/basalt remove [name]` | Prompts for confirmation, removes the server from config, and calls `pi.unregisterProvider(...)`. |
-| `/basalt load [server/model]` | Sends `POST /v1/load` to the target server and refreshes its state. |
+| `/basalt load [server/model]` | Starts a background load and reports the elapsed time when ready. |
 | `/basalt unload [server/model]` | Sends `POST /v1/unload` to the target server and refreshes its state. |
 
 ---
