@@ -4,7 +4,7 @@
 
 A **Pi** coding agent extension that discovers, registers, and dynamically updates models served by one or more **Basalt** servers (local or remote with API key), eliminating manual edits to `models.json`.
 
-On startup, it performs a non-blocking sync via `pi.registerProvider(...)` and emits a discreet `warning` notification only if one or more configured servers are unreachable.
+At startup, pi-basalt queries all enabled servers in parallel and waits for discovery to finish. It registers models from each server that responds successfully. A slow server can delay startup until its discovery timeout expires (`timeoutMs`, 5000 ms by default).
 
 ---
 
@@ -24,15 +24,20 @@ pi install git:github.com/PierpaoloPernici/pi-basalt
 
 Pass `-l` / `--local` to install into the current project's `.pi/settings.json` instead of your global `~/.pi/agent/settings.json`.
 
-Update installed packages:
+Read the [changelog](CHANGELOG.md) for release notes. After an update, Pi shows new entries under **Extension Updates** on the next fresh launch. The first launch records the installed version silently.
 
-```bash
-pi update
-```
+### Updating Pi and extensions
 
-*(If installed from a local clone, run `git pull` inside the clone and `/reload` in Pi.)*
+| What to update | Command |
+| --- | --- |
+| Pi and all installed packages | `pi update --all` |
+| All installed packages, including pi-basalt | `pi update --extensions` |
+| Only pi-basalt installed from npm | `pi update npm:pi-basalt` |
+| Pi itself | `pi update` |
 
-Uninstall:
+For a local clone, run `git pull` in the clone, then `/reload` in Pi. To test local edits, just run `/reload`.
+
+### Removing pi-basalt
 
 ```bash
 pi remove npm:pi-basalt
@@ -40,7 +45,7 @@ pi remove npm:pi-basalt
 pi remove git:github.com/PierpaoloPernici/pi-basalt
 ```
 
-Local development / quick test without installing:
+### Local development
 
 ```bash
 pi install /path/to/pi-basalt
@@ -56,7 +61,7 @@ Servers are loaded from:
 
 1. Global config: `~/.pi/agent/basalt.json` (saved by the extension with `0600` permissions).
 2. Project-level override (optional): `.pi/basalt.json` (merged/overridden by server `name`).
-3. Environment fallback: if no config file defines any servers and `BASALT_URL` is set, a default in-memory server (`name: "basalt"`) is created with `apiKey: "$BASALT_API_KEY"`.
+3. Environment fallback: if no config file defines any servers and `BASALT_URL` is set, pi-basalt creates an in-memory server named `basalt`. It uses `BASALT_API_KEY` only when the variable contains a nonblank value. Otherwise, discovery runs without an API key.
 
 Keep credentials in the global file. Project files may add anonymous servers and override settings such as token limits. Discovery rejects project entries that set `apiKey` or `headers`, change the URL of a global server with credentials, or shadow a global provider by changing whitespace around its name. Move any existing project credentials to the global file before upgrading.
 
@@ -108,6 +113,24 @@ The `apiKey` field supports:
 Resolved API keys are never printed by `/basalt list` or included in error messages. Trailing slashes and trailing `/v1` suffixes on `baseUrl` are normalized automatically.
 
 ---
+
+## Server connectivity
+
+At startup and during `/basalt refresh`, pi-basalt distinguishes connection failures, timeouts, and authentication errors. If a server is unreachable, Pi shows a warning like this one.
+
+```text
+⬢ Basalt: HOLODECK is unreachable (127.0.0.1:8080). Run /basalt refresh when the server is back online.
+```
+
+For a timeout, check the server response time and the per-server `timeoutMs` setting. For an authentication error, check the API key and permissions.
+
+Run `/basalt refresh` to retry. After a connection failure or timeout, the first successful refresh for the same server in the current session reports recovery.
+
+```text
+⬢ Basalt: HOLODECK is back online. 8 models available.
+```
+
+The count includes discovered models that may still need to load. Use `/basalt list` to check their individual states.
 
 ## Selecting and loading models
 

@@ -15,6 +15,7 @@ Project conventions and release rules for `pi-basalt`.
 ## Documentation & Repository Hygiene
 
 - Write all documentation (`README.md`, `AGENTS.md`), code comments, commit messages, and UI strings in **English**.
+- Record user-facing changes under `## [Unreleased]` in the root `CHANGELOG.md` as you work. Keep releases newest first and use Pi-compatible headings such as `## [1.2.0] - 2026-01-01`.
 - License is **MIT + NO CLAUDE License (MITNC-1.0)** (`LICENSE`, `LicenseRef-MITNC-1.0`).
 - Keep `PLAN.md` ignored (`.gitignore`) and untracked.
 - Keep all 3 brand assets in `assets/` (`pi-basalt-banner.png`, `pi-basalt-banner.svg`, `pi-basalt-logo.svg`). `README.md` and the npm package (`package.json` `files`) use `assets/pi-basalt-banner.png`.
@@ -28,24 +29,12 @@ Project conventions and release rules for `pi-basalt`.
 ## Verification
 
 - Run `npm test` (`node --test tests/*.test.ts`) before every commit and ensure all tests pass.
-- Run `npm pack --dry-run` before publishing to verify only intended files are included in the tarball (no `PLAN.md`, `tests/`, or unused assets).
+- Run `npm pack --dry-run` before publishing to verify the tarball includes `CHANGELOG.md` at its root and excludes `PLAN.md`, `tests/`, and unused assets.
 - Verify `index.ts` loads cleanly when changing extension startup logic.
 
 ## Release Workflow
 
-Always keep GitHub tags aligned with every npm release:
-
-1. Ensure `npm test` and `npm pack --dry-run` pass on a clean working tree.
-2. Bump the version in `package.json` and create a matching `vX.Y.Z` tag:
-   ```bash
-   npm version patch   # or minor / major
-   ```
-3. Push the commit and tag to GitHub:
-   ```bash
-   git push --follow-tags
-   ```
-   *(If pushing a lightweight tag created with `git tag vX.Y.Z`, push it explicitly with `git push origin main vX.Y.Z`.)*
-4. Publish to npm:
-   ```bash
-   npm publish --access public
-   ```
+1. Start with a clean working tree and run `npm test` and `npm pack --dry-run`. Run `npm version X.Y.Z --no-git-tag-version` and move the unreleased notes under `## [X.Y.Z] - YYYY-MM-DD` using the release date. Leave an empty `## [Unreleased]` above them.
+2. Run `npm test` and `npm pack --dry-run`. Commit only the version bump and changelog together. Verify the tree is clean and tag that commit with `git tag -a vX.Y.Z -m "vX.Y.Z"`.
+3. Push the commit and tag with `git push origin main vX.Y.Z`. Publish from the clean tagged commit with `npm publish --access public`.
+4. Verify `npm view pi-basalt@X.Y.Z gitHead` matches the tagged commit. Create the GitHub release for `vX.Y.Z` using the same changelog section as its release notes.
