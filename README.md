@@ -1,4 +1,10 @@
-# pi-basalt
+<p align="center">
+  <img src="assets/pibasalt-readme.png" alt="Pi-Basalt — Pi. Powered by Basalt." width="320">
+</p>
+
+<h1 align="center">Pi-Basalt</h1>
+
+<p align="center"><strong>Pi. Powered by Basalt.</strong></p>
 
 A **Pi** coding agent extension that discovers, registers, and dynamically updates models served by one or more **Basalt** servers (local or remote with API key), eliminating manual edits to `models.json`.
 
