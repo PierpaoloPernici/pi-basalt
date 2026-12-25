@@ -1,0 +1,174 @@
+export type BasaltApiProtocol =
+  | "openai-completions"
+  | "openai-responses"
+  | "anthropic-messages";
+
+export type BasaltModelStatusValue =
+  | "loaded"
+  | "loading"
+  | "unloaded"
+  | "starting"
+  | "failed";
+
+export interface BasaltModelRow {
+  id: string;
+  object?: string;
+  created?: number;
+  owned_by?: string;
+  source?: string;
+  parent?: string;
+  status?: { value: string; error?: string };
+  asleep?: boolean;
+  context_length?: number;
+  meta?: { n_ctx?: number };
+  architecture?: {
+    input_modalities?: string[];
+    output_modalities?: string[];
+  };
+  reasoning?: {
+    supported_efforts?: string[];
+    default_effort?: string | null;
+  };
+  kv?: Record<string, unknown>;
+  basalt?: Record<string, unknown>;
+  parked_mib?: number | null;
+  running?: number;
+  queued?: number;
+}
+
+export interface BasaltModelsResponse {
+  object?: string;
+  data?: BasaltModelRow[];
+  models?: BasaltModelRow[];
+}
+
+export interface BasaltHealthResponse {
+  status?: string;
+  model?: string;
+  max_context?: number;
+  images?: boolean;
+  api_key?: boolean;
+  loaded?: boolean;
+  loading?: boolean;
+  percent?: number | null;
+  progress?: number | null;
+  message?: string | null;
+}
+
+export interface BasaltModelOverride {
+  maxTokens?: number;
+  contextWindow?: number;
+  reasoning?: boolean;
+  name?: string;
+}
+
+export interface BasaltServerConfig {
+  name: string;
+  baseUrl: string;
+  apiKey?: string;
+  api?: BasaltApiProtocol;
+  headers?: Record<string, string>;
+  enabled?: boolean;
+  includeUnloaded?: boolean;
+  includeVideoModality?: boolean;
+  maxTokensCap?: number;
+  timeoutMs?: number;
+  modelOverrides?: Record<string, BasaltModelOverride>;
+}
+
+export interface BasaltConfigFile {
+  servers: BasaltServerConfig[];
+}
+
+export type PiThinkingLevel = "minimal" | "low" | "medium" | "high" | "xhigh";
+
+export type PiModelInputModality = "text" | "image" | "video";
+
+export interface PiProviderChatModelConfig {
+  id: string;
+  name: string;
+  type?: "chat";
+  api?: string;
+  baseUrl?: string;
+  reasoning: boolean;
+  input: PiModelInputModality[];
+  cost: {
+    input: number;
+    output: number;
+    cacheRead: number;
+    cacheWrite: number;
+  };
+  contextWindow: number;
+  maxTokens: number;
+  headers?: Record<string, string>;
+  compat?: Record<string, unknown>;
+  thinkingLevelMap?: Partial<Record<PiThinkingLevel, string>>;
+}
+
+export interface PiProviderConfigInput {
+  name?: string;
+  baseUrl?: string;
+  apiKey?: string;
+  api?: string;
+  headers?: Record<string, string>;
+  authHeader?: boolean;
+  models?: PiProviderChatModelConfig[];
+}
+
+export interface PiUiContext {
+  notify(msg: string, level?: "info" | "warning" | "error"): void;
+  input(prompt: string, defaultValue?: string): Promise<string | undefined>;
+  confirm(prompt: string): Promise<boolean>;
+  select(prompt: string, options: string[]): Promise<string | undefined>;
+}
+
+export interface PiCommandContext {
+  mode?: string;
+  ui: PiUiContext;
+}
+
+export interface PiExtensionAPI {
+  registerProvider(name: string, config: PiProviderConfigInput): void;
+  unregisterProvider(name: string): void;
+  registerCommand(
+    name: string,
+    def: {
+      description: string;
+      handler: (args: string, ctx: PiCommandContext) => Promise<void> | void;
+    },
+  ): void;
+  on(
+    event: string,
+    handler: (event: unknown, ctx: PiCommandContext) => Promise<void> | void,
+  ): void;
+}
+
+export interface MappedBasaltModel {
+  raw: BasaltModelRow;
+  config: PiProviderChatModelConfig;
+  hasVideo: boolean;
+  hasImage: boolean;
+  supportedEfforts: string[];
+  defaultEffort: string | null;
+  status: string;
+  statusError?: string;
+  asleep: boolean;
+  parent?: string;
+}
+
+export interface ServerSyncResult {
+  server: BasaltServerConfig;
+  ok: boolean;
+  error?: string;
+  latencyMs: number;
+  models: MappedBasaltModel[];
+  skippedFailed: BasaltModelRow[];
+  hasStarting: boolean;
+  registeredCount: number;
+  syncedAt: number;
+}
+
+export interface BasaltRuntimeState {
+  results: Map<string, ServerSyncResult>;
+  registeredProviders: Set<string>;
+}

@@ -1,0 +1,23 @@
+{
+  "name": "pi-basalt",
+  "version": "0.1.0",
+  "description": "Pi agent extension for automatic Basalt server model discovery and management",
+  "type": "module",
+  "keywords": [
+    "pi-package",
+    "basalt",
+    "llm"
+  ],
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-ai": "*"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.ts"
+  }
+}

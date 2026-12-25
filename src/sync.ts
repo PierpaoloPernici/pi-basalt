@@ -1,0 +1,111 @@
+import { fetchModels } from "./client.ts";
+import { loadConfig, removeServer } from "./config.ts";
+import { buildProviderConfig, mapBasaltModels } from "./mapper.ts";
+import type {
+  BasaltRuntimeState,
+  BasaltServerConfig,
+  PiExtensionAPI,
+  ServerSyncResult,
+} from "./types.ts";
+
+export function createRuntimeState(): BasaltRuntimeState {
+  return {
+    results: new Map(),
+    registeredProviders: new Set(),
+  };
+}
+
+export async function syncServer(
+  pi: PiExtensionAPI,
+  server: BasaltServerConfig,
+  state: BasaltRuntimeState,
+  options?: { env?: NodeJS.ProcessEnv; fetchImpl?: typeof fetch },
+): Promise<ServerSyncResult> {
+  const startedAt = Date.now();
+  try {
+    const { models, latencyMs } = await fetchModels(server, options);
+    const { mapped, skippedFailed, hasStarting } = mapBasaltModels(models, server);
+    pi.registerProvider(server.name, buildProviderConfig(server, mapped));
+    state.registeredProviders.add(server.name);
+
+    const result: ServerSyncResult = {
+      server,
+      ok: true,
+      latencyMs,
+      models: mapped,
+      skippedFailed,
+      hasStarting,
+      registeredCount: mapped.length,
+      syncedAt: Date.now(),
+    };
+    state.results.set(server.name, result);
+    return result;
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    const result: ServerSyncResult = {
+      server,
+      ok: false,
+      error: message,
+      latencyMs: Math.max(0, Date.now() - startedAt),
+      models: [],
+      skippedFailed: [],
+      hasStarting: false,
+      registeredCount: 0,
+      syncedAt: Date.now(),
+    };
+    state.results.set(server.name, result);
+    return result;
+  }
+}
+
+export async function syncAllServers(
+  pi: PiExtensionAPI,
+  state: BasaltRuntimeState,
+  options?: {
+    globalPath?: string;
+    projectPath?: string;
+    env?: NodeJS.ProcessEnv;
+    fetchImpl?: typeof fetch;
+  },
+): Promise<ServerSyncResult[]> {
+  const config = loadConfig({
+    globalPath: options?.globalPath,
+    projectPath: options?.projectPath,
+    env: options?.env,
+  });
+
+  const enabledServers = config.servers.filter((s) => s.enabled !== false);
+  const enabledNames = new Set(enabledServers.map((s) => s.name));
+
+  for (const name of Array.from(state.registeredProviders)) {
+    if (!enabledNames.has(name)) {
+      pi.unregisterProvider(name);
+      state.registeredProviders.delete(name);
+      state.results.delete(name);
+    }
+  }
+
+  return Promise.all(
+    enabledServers.map((server) =>
+      syncServer(pi, server, state, {
+        env: options?.env,
+        fetchImpl: options?.fetchImpl,
+      }),
+    ),
+  );
+}
+
+export function removeAndUnregisterServer(
+  pi: PiExtensionAPI,
+  name: string,
+  state: BasaltRuntimeState,
+  globalPath?: string,
+): boolean {
+  const { removed } = removeServer(name, globalPath);
+  if (state.registeredProviders.has(name)) {
+    pi.unregisterProvider(name);
+    state.registeredProviders.delete(name);
+    state.results.delete(name);
+  }
+  return removed;
+}

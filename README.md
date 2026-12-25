@@ -1,0 +1,111 @@
+# pi-basalt
+
+A **Pi** coding agent extension that discovers, registers, and dynamically updates models served by one or more **Basalt** servers (local or remote with API key), eliminating manual edits to `models.json`.
+
+On startup, it performs a non-blocking sync via `pi.registerProvider(...)` and emits a discreet `warning` notification only if one or more configured servers are unreachable.
+
+---
+
+## Installation
+
+Install permanently as a Pi package:
+
+```bash
+pi install /path/to/pi-basalt
+```
+
+Quick test without installing:
+
+```bash
+pi -e /path/to/pi-basalt/index.ts
+```
+
+---
+
+## Configuration
+
+Servers are loaded from:
+
+1. Global config: `~/.pi/agent/basalt.json` (saved by the extension with `0600` permissions).
+2. Project-level override (optional): `.pi/basalt.json` (merged/overridden by server `name`).
+3. Environment fallback: if no config file defines any servers and `BASALT_URL` is set, a default in-memory server (`name: "basalt"`) is created with `apiKey: "$BASALT_API_KEY"`.
+
+Example with both a local and a remote server:
+
+```json
+{
+  "servers": [
+    {
+      "name": "basalt",
+      "baseUrl": "http://127.0.0.1:8080",
+      "api": "openai-completions",
+      "includeUnloaded": true,
+      "maxTokensCap": 32768,
+      "timeoutMs": 5000
+    },
+    {
+      "name": "basalt-gpu",
+      "baseUrl": "https://gpu.example.com/basalt",
+      "apiKey": "$BASALT_GPU_API_KEY",
+      "api": "openai-completions",
+      "headers": {
+        "X-Custom-Header": "value"
+      },
+      "includeUnloaded": true,
+      "includeVideoModality": false,
+      "maxTokensCap": 65536,
+      "timeoutMs": 8000,
+      "modelOverrides": {
+        "qwen3": {
+          "maxTokens": 32768
+        }
+      }
+    }
+  ]
+}
+```
+
+### API Key Handling
+
+The `apiKey` field supports:
+
+- **`$ENV_VAR` or `${ENV_VAR}`**: reads the secret from the environment (recommended).
+- **`!command`**: executes a shell command (e.g., `!cat ~/.basalt-key`) and keeps the trimmed output in memory only.
+- **Literal string**: stored in `~/.pi/agent/basalt.json` with `0600` permissions.
+
+Resolved API keys are never printed by `/basalt list` or included in error messages. Trailing slashes and trailing `/v1` suffixes on `baseUrl` are normalized automatically.
+
+---
+
+## `/basalt` Commands
+
+| Command | Description |
+|---|---|
+| `/basalt` | In TUI mode, opens an interactive menu with all actions; otherwise shows the server/model list. |
+| `/basalt list` (alias `status`) | Shows each server's status (`ok`/`error`), URL, latency, API protocol, and models with status (`loaded`, `unloaded`, `loading`, `asleep`, `starting`), `ctx`, `max`, modalities (`text`, `img`, `vid`), reasoning efforts, `parent` (adapter), `running`/`queued`, and skipped `failed` models. |
+| `/basalt refresh` | Re-runs discovery on all servers and hot-reloads providers and models in Pi. |
+| `/basalt add` | Interactive wizard (TUI only): prompts for name and URL, checks `/health` to detect `api_key: true/false`, prompts for API key (`$ENV_VAR`, `!command`, or literal), selects the API protocol, validates `/v1/models`, saves to `~/.pi/agent/basalt.json`, and registers the provider immediately. |
+| `/basalt remove [name]` | Prompts for confirmation, removes the server from config, and calls `pi.unregisterProvider(...)`. |
+| `/basalt load [server/model]` | Sends `POST /v1/load` to the target server and refreshes its state. |
+| `/basalt unload [server/model]` | Sends `POST /v1/unload` to the target server and refreshes its state. |
+
+---
+
+## Capability Mapping
+
+- **`contextWindow`**: read from `context_length` or `meta.n_ctx` (with a safe default fallback).
+- **`maxTokens`**: derived from `contextWindow` and capped by `maxTokensCap` (default `32768`) or overridden via `modelOverrides`.
+- **Modalities (`text`, `img`, `vid`)**: always includes `text` and adds `image` when reported by Basalt; when a model reports `video`, it is always shown in `/basalt list` and added to Pi's `input` array only when `includeVideoModality: true`.
+- **Reasoning and `thinkingLevelMap`**: sets `reasoning: true` when `supported_efforts` contains at least one level other than `"none"` and maps Pi's thinking levels (`minimal`, `low`, `medium`, `high`, `xhigh`) strictly onto efforts supported by the model.
+- **API protocols**: defaults to `openai-completions`; configurable per server to `openai-responses` or `anthropic-messages`.
+- **Statuses and adapters**: skips `failed` models (listing them briefly in `/basalt list`), keeps adapters under their own `id` with `parent=<id>`, and hints to run `/basalt refresh` when any model is `starting`.
+
+---
+
+## Tests
+
+```bash
+npm test
+```
+
+Runs the unit test suite with `node --test` (zero external runtime dependencies, Node native TypeScript).

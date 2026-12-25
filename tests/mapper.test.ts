@@ -1,0 +1,313 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import {
+  DEFAULT_API_PROTOCOL,
+  DEFAULT_CONTEXT_WINDOW,
+  DEFAULT_MAX_TOKENS_CAP,
+  buildProviderConfig,
+  buildThinkingLevelMap,
+  computeMaxTokens,
+  mapBasaltModel,
+  mapBasaltModels,
+} from "../src/mapper.ts";
+import type { BasaltModelRow, BasaltServerConfig } from "../src/types.ts";
+
+const baseServer: BasaltServerConfig = {
+  name: "basalt-local",
+  baseUrl: "http://127.0.0.1:8080",
+};
+
+describe("computeMaxTokens", () => {
+  it("returns contextWindow for small contexts <= 1024", () => {
+    assert.equal(computeMaxTokens(512), 512);
+    assert.equal(computeMaxTokens(1024), 1024);
+  });
+
+  it("computes half context floored to at least 1024 and capped by default cap", () => {
+    assert.equal(computeMaxTokens(1500), 1024);
+    assert.equal(computeMaxTokens(16384), 8192);
+    assert.equal(computeMaxTokens(131072), DEFAULT_MAX_TOKENS_CAP);
+  });
+
+  it("respects custom maxTokensCap", () => {
+    assert.equal(computeMaxTokens(65536, 4096), 4096);
+    assert.equal(computeMaxTokens(4096, 8192), 2048);
+  });
+
+  it("applies positive finite override clamped to contextWindow", () => {
+    assert.equal(computeMaxTokens(8192, 4096, 2048), 2048);
+    assert.equal(computeMaxTokens(8192, 4096, 12000), 8192);
+    assert.equal(computeMaxTokens(8192, 4096, 0), 4096);
+    assert.equal(computeMaxTokens(8192, 4096, Number.NaN), 4096);
+  });
+});
+
+describe("buildThinkingLevelMap", () => {
+  it("returns undefined for empty or none-only efforts", () => {
+    assert.equal(buildThinkingLevelMap([]), undefined);
+    assert.equal(buildThinkingLevelMap(["none"]), undefined);
+    assert.equal(buildThinkingLevelMap(["  NONE  ", ""]), undefined);
+  });
+
+  it("maps binary effort ['high', 'none'] to high across all tiers", () => {
+    assert.deepEqual(buildThinkingLevelMap(["high", "none"]), {
+      minimal: "high",
+      low: "high",
+      medium: "high",
+      high: "high",
+      xhigh: "high",
+    });
+  });
+
+  it("maps multi-tier ['xhigh', 'high', 'medium', 'low', 'none']", () => {
+    assert.deepEqual(buildThinkingLevelMap(["xhigh", "high", "medium", "low", "none"]), {
+      minimal: "low",
+      low: "low",
+      medium: "medium",
+      high: "high",
+      xhigh: "xhigh",
+    });
+  });
+
+  it("prefers higher tier on equidistant ties for ['low', 'high', 'none']", () => {
+    assert.deepEqual(buildThinkingLevelMap(["low", "high", "none"]), {
+      minimal: "low",
+      low: "low",
+      medium: "high",
+      high: "high",
+      xhigh: "high",
+    });
+  });
+
+  it("falls back to first available effort for unknown custom names", () => {
+    assert.deepEqual(buildThinkingLevelMap(["none", "Deep", "Turbo"]), {
+      minimal: "deep",
+      low: "deep",
+      medium: "deep",
+      high: "deep",
+      xhigh: "deep",
+    });
+  });
+});
+
+describe("mapBasaltModel", () => {
+  it("maps text-only model with defaults", () => {
+    const row: BasaltModelRow = { id: "qwen-text" };
+    const mapped = mapBasaltModel(row, baseServer);
+    assert.ok(mapped);
+    assert.equal(mapped.status, "loaded");
+    assert.equal(mapped.hasImage, false);
+    assert.equal(mapped.hasVideo, false);
+    assert.equal(mapped.asleep, false);
+    assert.equal(mapped.config.id, "qwen-text");
+    assert.equal(mapped.config.name, "qwen-text");
+    assert.equal(mapped.config.type, "chat");
+    assert.equal(mapped.config.api, DEFAULT_API_PROTOCOL);
+    assert.equal(mapped.config.reasoning, false);
+    assert.equal(mapped.config.thinkingLevelMap, undefined);
+    assert.deepEqual(mapped.config.input, ["text"]);
+    assert.equal(mapped.config.contextWindow, DEFAULT_CONTEXT_WINDOW);
+    assert.equal(mapped.config.maxTokens, computeMaxTokens(DEFAULT_CONTEXT_WINDOW));
+    assert.deepEqual(mapped.config.cost, {
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+    });
+    assert.deepEqual(mapped.config.compat, {
+      supportsStore: false,
+      supportsDeveloperRole: true,
+    });
+  });
+
+  it("handles vision + video with and without includeVideoModality", () => {
+    const row: BasaltModelRow = {
+      id: "vl-model",
+      architecture: { input_modalities: ["TEXT", "Image", "Video"] },
+      context_length: 16384,
+    };
+
+    const withoutVideo = mapBasaltModel(row, baseServer);
+    assert.ok(withoutVideo);
+    assert.equal(withoutVideo.hasImage, true);
+    assert.equal(withoutVideo.hasVideo, true);
+    assert.deepEqual(withoutVideo.config.input, ["text", "image"]);
+
+    const withVideo = mapBasaltModel(row, {
+      ...baseServer,
+      includeVideoModality: true,
+    });
+    assert.ok(withVideo);
+    assert.equal(withVideo.hasImage, true);
+    assert.equal(withVideo.hasVideo, true);
+    assert.deepEqual(withVideo.config.input, ["text", "image", "video"]);
+  });
+
+  it("handles reasoning multi-tier, none, and null defaultEffort", () => {
+    const multiRow: BasaltModelRow = {
+      id: "reasoner",
+      reasoning: {
+        supported_efforts: ["xhigh", "high", "medium", "low", "none"],
+        default_effort: "medium",
+      },
+    };
+    const multi = mapBasaltModel(multiRow, baseServer);
+    assert.ok(multi);
+    assert.equal(multi.config.reasoning, true);
+    assert.equal(multi.defaultEffort, "medium");
+    assert.deepEqual(multi.config.thinkingLevelMap, {
+      minimal: "low",
+      low: "low",
+      medium: "medium",
+      high: "high",
+      xhigh: "xhigh",
+    });
+
+    const noneRow: BasaltModelRow = {
+      id: "non-reasoner",
+      reasoning: {
+        supported_efforts: ["none"],
+        default_effort: null,
+      },
+    };
+    const nonReasoner = mapBasaltModel(noneRow, baseServer);
+    assert.ok(nonReasoner);
+    assert.equal(nonReasoner.config.reasoning, false);
+    assert.equal(nonReasoner.defaultEffort, null);
+    assert.equal(nonReasoner.config.thinkingLevelMap, undefined);
+
+    const nullRow: BasaltModelRow = { id: "no-reasoning" };
+    const noReasoning = mapBasaltModel(nullRow, baseServer);
+    assert.ok(noReasoning);
+    assert.equal(noReasoning.config.reasoning, false);
+    assert.equal(noReasoning.defaultEffort, null);
+    assert.deepEqual(noReasoning.supportedEfforts, []);
+  });
+
+  it("skips failed models and toggles unloaded models", () => {
+    const failedRow: BasaltModelRow = {
+      id: "broken",
+      status: { value: "failed", error: "OOM" },
+    };
+    assert.equal(mapBasaltModel(failedRow, baseServer), null);
+
+    const unloadedRow: BasaltModelRow = {
+      id: "parked",
+      status: { value: "unloaded" },
+      asleep: true,
+    };
+    const included = mapBasaltModel(unloadedRow, baseServer);
+    assert.ok(included);
+    assert.equal(included.asleep, true);
+
+    assert.equal(
+      mapBasaltModel(unloadedRow, { ...baseServer, includeUnloaded: false }),
+      null,
+    );
+  });
+
+  it("preserves parent adapter and applies modelOverrides and meta.n_ctx fallback", () => {
+    const row: BasaltModelRow = {
+      id: "lora-adapter",
+      parent: "base-model",
+      meta: { n_ctx: 65536 },
+      reasoning: { supported_efforts: ["high"] },
+    };
+
+    const mapped = mapBasaltModel(row, {
+      ...baseServer,
+      api: "openai-responses",
+      modelOverrides: {
+        "lora-adapter": {
+          name: "Custom LoRA",
+          contextWindow: 12000,
+          maxTokens: 3000,
+          reasoning: false,
+        },
+      },
+    });
+    assert.ok(mapped);
+    assert.equal(mapped.parent, "base-model");
+    assert.equal(mapped.config.name, "Custom LoRA");
+    assert.equal(mapped.config.contextWindow, 12000);
+    assert.equal(mapped.config.maxTokens, 3000);
+    assert.equal(mapped.config.reasoning, false);
+    assert.equal(mapped.config.thinkingLevelMap, undefined);
+    assert.equal(mapped.config.compat, undefined);
+
+    const fromMeta = mapBasaltModel(row, baseServer);
+    assert.ok(fromMeta);
+    assert.equal(fromMeta.config.contextWindow, 65536);
+  });
+});
+
+describe("mapBasaltModels", () => {
+  it("separates failed models and detects starting status", () => {
+    const rows: BasaltModelRow[] = [
+      { id: "ready", status: { value: "loaded" } },
+      { id: "booting", status: { value: "starting" } },
+      { id: "dead", status: { value: "failed", error: "bad weights" } },
+      { id: "cold", status: { value: "unloaded" } },
+    ];
+
+    const res = mapBasaltModels(rows, { ...baseServer, includeUnloaded: false });
+    assert.deepEqual(
+      res.mapped.map((m) => m.config.id),
+      ["ready", "booting"],
+    );
+    assert.deepEqual(
+      res.skippedFailed.map((m) => m.id),
+      ["dead"],
+    );
+    assert.equal(res.hasStarting, true);
+
+    const noStart = mapBasaltModels([{ id: "ok" }], baseServer);
+    assert.equal(noStart.hasStarting, false);
+  });
+});
+
+describe("buildProviderConfig", () => {
+  it("builds URLs for all 3 API protocols and sets authHeader correctly", () => {
+    const mapped = mapBasaltModels([{ id: "m1" }], baseServer).mapped;
+
+    const completions = buildProviderConfig(
+      { name: "s1", baseUrl: "http://host:8080/v1/", api: "openai-completions" },
+      mapped,
+    );
+    assert.equal(completions.baseUrl, "http://host:8080/v1");
+    assert.equal(completions.api, "openai-completions");
+    assert.equal(completions.apiKey, "basalt");
+    assert.equal(completions.authHeader, false);
+    assert.equal(completions.models?.length, 1);
+
+    const responses = buildProviderConfig(
+      {
+        name: "s2",
+        baseUrl: "http://host:8080/",
+        api: "openai-responses",
+        apiKey: "secret-key",
+        headers: { "X-Custom": "1" },
+      },
+      mapped,
+    );
+    assert.equal(responses.baseUrl, "http://host:8080/v1");
+    assert.equal(responses.api, "openai-responses");
+    assert.equal(responses.apiKey, "secret-key");
+    assert.equal(responses.authHeader, true);
+    assert.deepEqual(responses.headers, { "X-Custom": "1" });
+
+    const anthropic = buildProviderConfig(
+      {
+        name: "s3",
+        baseUrl: "http://host:8080/v1",
+        api: "anthropic-messages",
+        apiKey: "   ",
+      },
+      mapped,
+    );
+    assert.equal(anthropic.baseUrl, "http://host:8080");
+    assert.equal(anthropic.api, "anthropic-messages");
+    assert.equal(anthropic.apiKey, "basalt");
+    assert.equal(anthropic.authHeader, false);
+  });
+});
