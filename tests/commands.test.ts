@@ -748,6 +748,86 @@ describe("registerBasaltCommand", () => {
     assert.equal(seenAuthHeaders[1], null);
   });
 
+  it("handles /basalt edit keeping existing URL, $ENV_VAR apiKey, and maxTokensCap when pressing Enter", async () => {
+    const { globalPath, projectPath } = createTempPaths();
+    fs.writeFileSync(
+      globalPath,
+      JSON.stringify({
+        servers: [
+          {
+            name: "holodeck",
+            baseUrl: "https://holodeck.local:8080",
+            apiKey: "$HOLODECK_KEY",
+            api: "openai-completions",
+            maxTokensCap: 65536,
+            includeUnloaded: true,
+            includeVideoModality: false,
+          },
+        ],
+      }),
+      "utf8",
+    );
+
+    const seenAuthHeaders: (string | null)[] = [];
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/v1/models")) {
+        const headers = new Headers(init?.headers);
+        seenAuthHeaders.push(headers.get("authorization"));
+        return jsonResponse({
+          object: "list",
+          data: [{ id: "qwen4", status: { value: "loaded" }, context_length: 131072 }],
+        });
+      }
+      return jsonResponse({ error: "not found" }, 404);
+    };
+
+    const mockPi = createMockPi();
+    const state = createRuntimeState();
+    registerBasaltCommand(mockPi.api, state, {
+      globalPath,
+      projectPath,
+      env: { HOLODECK_KEY: "env-token-abc" },
+      fetchImpl,
+    });
+    assert.ok(mockPi.commandHandler);
+
+    const ctx = createMockCtx({
+      mode: "tui",
+      inputs: ["", "", ""],
+      selects: ["openai-completions", "Yes", "No"],
+    });
+    await mockPi.commandHandler("edit holodeck", ctx.ctx);
+
+    assert.equal(seenAuthHeaders[0], "Bearer env-token-abc");
+    assert.ok(
+      ctx.inputCalls[0]?.prompt.includes("Enter to keep: https://holodeck.local:8080"),
+    );
+    assert.ok(
+      ctx.inputCalls[1]?.prompt.includes("Enter to keep $HOLODECK_KEY"),
+    );
+    assert.ok(ctx.inputCalls[2]?.prompt.includes("Enter to keep: 65536"));
+
+    const saved = JSON.parse(fs.readFileSync(globalPath, "utf8")) as {
+      servers: {
+        name: string;
+        baseUrl: string;
+        apiKey?: string;
+        api?: string;
+        maxTokensCap?: number;
+        includeUnloaded?: boolean;
+        includeVideoModality?: boolean;
+      }[];
+    };
+    assert.equal(saved.servers[0]?.baseUrl, "https://holodeck.local:8080");
+    assert.equal(saved.servers[0]?.apiKey, "$HOLODECK_KEY");
+    assert.equal(saved.servers[0]?.api, "openai-completions");
+    assert.equal(saved.servers[0]?.maxTokensCap, 65536);
+    assert.equal(saved.servers[0]?.includeUnloaded, true);
+    assert.equal(saved.servers[0]?.includeVideoModality, false);
+    assert.match(ctx.notifications[0]?.msg ?? "", /Updated Basalt server "holodeck"/);
+  });
+
   it("handles /basalt remove with confirm false and confirm true", async () => {
     const { globalPath, projectPath } = createTempPaths();
     fs.writeFileSync(

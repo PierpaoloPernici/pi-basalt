@@ -165,18 +165,17 @@ async function handleAdd(
     return;
   }
 
-  const rawName = await ctx.ui.input("Server name", "basalt");
+  const rawName = await ctx.ui.input("Server name (Enter for: basalt)", "basalt");
   if (rawName === undefined) {
     ctx.ui.notify("Add server canceled.", "info");
     return;
   }
-  const name = rawName.trim();
-  if (!name) {
-    ctx.ui.notify("Server name cannot be empty.", "error");
-    return;
-  }
+  const name = rawName.trim() || "basalt";
 
-  const rawUrl = await ctx.ui.input("Server URL", "http://127.0.0.1:8080");
+  const rawUrl = await ctx.ui.input(
+    "Server URL (Enter for: http://127.0.0.1:8080)",
+    "http://127.0.0.1:8080",
+  );
   if (rawUrl === undefined) {
     ctx.ui.notify("Add server canceled.", "info");
     return;
@@ -184,7 +183,7 @@ async function handleAdd(
 
   let baseUrl: string;
   try {
-    baseUrl = normalizeBaseUrl(rawUrl);
+    baseUrl = normalizeBaseUrl(rawUrl.trim() || "http://127.0.0.1:8080");
   } catch (err) {
     ctx.ui.notify(`Invalid server URL: ${errorMessage(err)}`, "error");
     return;
@@ -301,7 +300,10 @@ async function handleEdit(
     return;
   }
 
-  const rawUrl = await ctx.ui.input("Server URL", existing.baseUrl);
+  const rawUrl = await ctx.ui.input(
+    `Server URL (Enter to keep: ${existing.baseUrl})`,
+    existing.baseUrl,
+  );
   if (rawUrl === undefined) {
     ctx.ui.notify("Edit server canceled.", "info");
     return;
@@ -309,7 +311,7 @@ async function handleEdit(
 
   let baseUrl: string;
   try {
-    baseUrl = normalizeBaseUrl(rawUrl);
+    baseUrl = normalizeBaseUrl(rawUrl.trim() || existing.baseUrl);
   } catch (err) {
     ctx.ui.notify(`Invalid server URL: ${errorMessage(err)}`, "error");
     return;
@@ -324,14 +326,15 @@ async function handleEdit(
   let keyPrompt: string;
   let keyDefault: string;
   if (isRef) {
-    keyPrompt = "API key (blank = clear, or literal / $ENV_VAR / !command)";
+    keyPrompt = `API key (Enter to keep ${existing.apiKey}, '-' to clear, or new value)`;
     keyDefault = existing.apiKey ?? "";
   } else if (hasLiteralKey) {
     keyPrompt =
-      "API key (blank = keep current, '-' = clear, or literal / $ENV_VAR / !command)";
+      "API key (Enter to keep current, '-' to clear, or new value)";
     keyDefault = "";
   } else {
-    keyPrompt = "API key (optional; literal, $ENV_VAR, or !command)";
+    keyPrompt =
+      "API key (optional; Enter to skip, or literal / $ENV_VAR / !command)";
     keyDefault = "";
   }
 
@@ -343,9 +346,9 @@ async function handleEdit(
 
   const trimmedKey = rawApiKey.trim();
   let nextApiKey: string | undefined;
-  if (hasLiteralKey && trimmedKey === "") {
+  if (trimmedKey === "") {
     nextApiKey = existing.apiKey;
-  } else if (trimmedKey === "-" || trimmedKey === "") {
+  } else if (trimmedKey === "-") {
     nextApiKey = undefined;
   } else {
     nextApiKey = trimmedKey;
@@ -368,24 +371,30 @@ async function handleEdit(
     ? selectedApi
     : currentApi;
 
+  const currentMaxTokens = existing.maxTokensCap ?? 32768;
   const rawMaxTokens = await ctx.ui.input(
-    "Max tokens cap",
-    String(existing.maxTokensCap ?? 32768),
+    `Max tokens cap (Enter to keep: ${currentMaxTokens})`,
+    String(currentMaxTokens),
   );
   if (rawMaxTokens === undefined) {
     ctx.ui.notify("Edit server canceled.", "info");
     return;
   }
   const trimmedMaxTokens = rawMaxTokens.trim();
-  const parsedMaxTokens = /^\d+$/.test(trimmedMaxTokens)
-    ? Number(trimmedMaxTokens)
-    : Number.NaN;
-  if (!Number.isSafeInteger(parsedMaxTokens) || parsedMaxTokens <= 0) {
-    ctx.ui.notify(
-      "Invalid max tokens cap: must be a positive integer.",
-      "error",
-    );
-    return;
+  let parsedMaxTokens: number;
+  if (trimmedMaxTokens === "") {
+    parsedMaxTokens = currentMaxTokens;
+  } else {
+    parsedMaxTokens = /^\d+$/.test(trimmedMaxTokens)
+      ? Number(trimmedMaxTokens)
+      : Number.NaN;
+    if (!Number.isSafeInteger(parsedMaxTokens) || parsedMaxTokens <= 0) {
+      ctx.ui.notify(
+        "Invalid max tokens cap: must be a positive integer.",
+        "error",
+      );
+      return;
+    }
   }
 
   const includeUnloadedChoice = await ctx.ui.select(

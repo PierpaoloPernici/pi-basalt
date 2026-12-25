@@ -90,7 +90,7 @@ Status icons used across lists, pickers, and completions: `●` loaded, `○` un
 | `/basalt use [server/model]` | Switches the active session model via `pi.setModel` (or suggests `/model` if unavailable), noting when an unloaded/asleep model will load on first request. |
 | `/basalt refresh` | Re-runs discovery on all servers and hot-reloads providers and models in Pi. |
 | `/basalt add` | Interactive wizard (TUI only): prompts for name and URL, checks `/health` to detect `api_key: true/false`, prompts for API key (`$ENV_VAR`, `!command`, or literal), selects the API protocol, validates `/v1/models`, saves to `~/.pi/agent/basalt.json`, and registers the provider immediately. |
-| `/basalt edit [name]` | Interactive editor (TUI only) for an existing server's URL, API key (blank keeps a literal key without echoing it; `-` clears it), API protocol, `maxTokensCap`, `includeUnloaded`, and `includeVideoModality`. |
+| `/basalt edit [name]` | Interactive editor (TUI only) for an existing server's URL, API key, API protocol, `maxTokensCap`, `includeUnloaded`, and `includeVideoModality`. Pressing Enter keeps the current value (literal keys are never echoed); enter `-` to clear the API key. |
 | `/basalt remove [name]` | Prompts for confirmation, removes the server from config, and calls `pi.unregisterProvider(...)`. |
 | `/basalt load [server/model]` | Sends `POST /v1/load` to the target server and refreshes its state. |
 | `/basalt unload [server/model]` | Sends `POST /v1/unload` to the target server and refreshes its state. |
