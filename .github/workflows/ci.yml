@@ -10,13 +10,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        node: [22, 24]
+        node: [22, 24, 26]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node }}
-      - name: Run tests
-        run: npm test
+          cache: npm
+      - name: Install dev dependencies
+        run: npm ci
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Run tests with coverage
+        run: npm run test:coverage
       - name: Verify package contents
         run: npm run pack:check

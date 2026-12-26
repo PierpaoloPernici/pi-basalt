@@ -53,6 +53,11 @@ pi install /path/to/pi-basalt
 pi -e /path/to/pi-basalt/index.ts
 ```
 
+## Compatibility
+
+- **Node.js**: `>= 22.18` (CI tests Node 22, 24 and 26). The extension has zero runtime dependencies and uses Node built-ins plus Node native TypeScript.
+- **Pi**: `@earendil-works/pi-coding-agent` and `@earendil-works/pi-ai` are optional peer dependencies declared as `*`; the current release is tested with Pi 1.12.
+
 ---
 
 ## Configuration
@@ -65,10 +70,13 @@ Servers are loaded from:
 
 Keep credentials in the global file. Project files may add anonymous servers and override settings such as token limits. Discovery rejects project entries that set `apiKey` or `headers`, change the URL of a global server with credentials, or shadow a global provider by changing whitespace around its name. Move any existing project credentials to the global file before upgrading.
 
+A JSON Schema for `basalt.json` is published in [`schema/basalt.schema.json`](schema/basalt.schema.json) and shipped with the package. Add a `$schema` line to validate and autocomplete the file in editors with JSON Schema support. Security guidance and reporting are in [`SECURITY.md`](SECURITY.md).
+
 Example global configuration with both a local and a remote server:
 
 ```json
 {
+  "$schema": "https://raw.githubusercontent.com/PierpaoloPernici/pi-basalt/main/schema/basalt.schema.json",
   "servers": [
     {
       "name": "basalt",
@@ -183,12 +191,14 @@ Status icons used across lists, pickers, and completions: `●` loaded, `○` un
 ## Tests
 
 ```bash
+npm ci
+npm run typecheck
 npm test
 npm run test:coverage
 npm run pack:check
 ```
 
-Runs the unit test suite with `node --test` (zero external runtime dependencies, Node native TypeScript) and verifies that the package tarball contains the required files and no tests or local plan files. GitHub Actions runs `npm test` and `npm run pack:check` on Node 22 and 24. Node `>=22.18` is required.
+Runs the unit test suite with `node --test` (zero external runtime dependencies, Node native TypeScript) and verifies that the package tarball contains the required files and no tests or local plan files. `npm ci` installs only the dev dependencies (`typescript` and `@types/node`) needed for `npm run typecheck`; tests need no install step. GitHub Actions runs typecheck, tests with coverage and the pack check on Node 22, 24 and 26. Node `>=22.18` is required.
 
 ---
 

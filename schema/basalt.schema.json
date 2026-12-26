@@ -1,0 +1,117 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/PierpaoloPernici/pi-basalt/main/schema/basalt.schema.json",
+  "title": "pi-basalt configuration",
+  "description": "Configuration file for pi-basalt (~/.pi/agent/basalt.json and optional project .pi/basalt.json). Keep in sync with readConfigFile in src/config.ts.",
+  "type": "object",
+  "required": ["servers"],
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "Optional JSON Schema reference for editor validation and completion."
+    },
+    "servers": {
+      "type": "array",
+      "description": "Configured Basalt servers. Names must be unique within a file, also after trimming whitespace.",
+      "items": { "$ref": "#/$defs/server" }
+    }
+  },
+  "additionalProperties": true,
+  "$defs": {
+    "server": {
+      "type": "object",
+      "required": ["name"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S",
+          "description": "Server name; also used as the Pi provider ID (trimmed). Must contain at least one non-whitespace character. /basalt add accepts letters, digits, '.', '_' and '-'."
+        },
+        "baseUrl": {
+          "type": "string",
+          "pattern": "^https?://[^/?#@\\s]+(?:/[^?#\\s]*)?$",
+          "description": "Server base URL. Optional on project entries that only override global fields. Embedded credentials, query parameters and hash fragments are rejected; trailing slashes and a trailing /v1 are normalized."
+        },
+        "apiKey": {
+          "type": "string",
+          "description": "Literal key or secret reference ($ENV_VAR, ${ENV_VAR}, !command). Global config only; project files cannot set credentials."
+        },
+        "api": {
+          "enum": ["openai-completions", "openai-responses", "anthropic-messages"],
+          "description": "API protocol used when registering models with Pi."
+        },
+        "headers": {
+          "type": "object",
+          "description": "Extra request headers mapped to string values (value or secret reference). Global config only.",
+          "additionalProperties": { "type": "string" }
+        },
+        "enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Set to false to skip discovery and unregister the provider."
+        },
+        "includeUnloaded": {
+          "type": "boolean",
+          "description": "Include unloaded or sleeping models in discovery."
+        },
+        "includeVideoModality": {
+          "type": "boolean",
+          "description": "Include the video input modality for multimodal models."
+        },
+        "maxTokensCap": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991,
+          "description": "Upper bound applied to each model's maxTokens."
+        },
+        "timeoutMs": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647,
+          "description": "Per-request timeout for discovery and client requests in milliseconds."
+        },
+        "loadTimeoutMs": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647,
+          "description": "Overall model load readiness deadline in milliseconds (default 300000)."
+        },
+        "loadOnSelect": {
+          "enum": ["ask", "always", "lazy"],
+          "description": "Behaviour when selecting an unloaded model."
+        },
+        "modelOverrides": {
+          "type": "object",
+          "description": "Per-model overrides keyed by model ID.",
+          "additionalProperties": { "$ref": "#/$defs/modelOverride" }
+        }
+      },
+      "additionalProperties": true
+    },
+    "modelOverride": {
+      "type": "object",
+      "properties": {
+        "maxTokens": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Override the model's maxTokens."
+        },
+        "contextWindow": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Override the model's context window."
+        },
+        "reasoning": {
+          "type": "boolean",
+          "description": "Override whether the model supports reasoning."
+        },
+        "name": {
+          "type": "string",
+          "description": "Override the model display name."
+        }
+      },
+      "additionalProperties": true
+    }
+  }
+}

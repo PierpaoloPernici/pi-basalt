@@ -16,6 +16,7 @@
   "files": [
     "index.ts",
     "src/",
+    "schema/",
     "assets/pi-basalt-banner.png",
     "README.md",
     "CHANGELOG.md",
@@ -35,12 +36,21 @@
     "@earendil-works/pi-coding-agent": "*",
     "@earendil-works/pi-ai": "*"
   },
+  "peerDependenciesMeta": {
+    "@earendil-works/pi-coding-agent": { "optional": true },
+    "@earendil-works/pi-ai": { "optional": true }
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "typescript": "^5.9.3"
+  },
   "engines": {
     "node": ">=22.18"
   },
   "scripts": {
     "test": "node --test tests/*.test.ts",
     "test:coverage": "node --test --experimental-test-coverage tests/*.test.ts",
+    "typecheck": "tsc --noEmit",
     "pack:check": "node scripts/check-pack.mjs"
   }
 }

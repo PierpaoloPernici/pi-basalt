@@ -1,0 +1,64 @@
+# Security Policy
+
+## Supported versions
+
+Security fixes are applied to the latest released version of `pi-basalt`.
+
+| Version | Supported |
+| --- | --- |
+| 0.2.x | Yes |
+| < 0.2 | No |
+
+## Reporting a vulnerability
+
+Please report security issues privately through GitHub's private vulnerability reporting:
+<https://github.com/PierpaoloPernici/pi-basalt/security/advisories/new>.
+
+Do not open a public issue for a vulnerability, and never include real API keys, tokens or
+command output from secret references in a report. Include the affected version, a minimal
+reproduction, and the impact you observed. We aim to acknowledge reports within a few days and
+to publish a fix and advisory once a patch is available.
+
+## Security model
+
+`pi-basalt` is a Pi extension that reads Basalt server configuration and registers models with
+Pi. It ships with **zero runtime dependencies** (Node.js built-ins only).
+
+### Credentials
+
+- Credentials (`apiKey` and `headers` values) are read from `~/.pi/agent/basalt.json`, which is
+  written atomically with `0600` permissions.
+- Project-level `.pi/basalt.json` files cannot set `apiKey` or `headers` and cannot change the
+  base URL of a global server that has credentials.
+- Secrets may be environment references (`$ENV_VAR`, `${ENV_VAR}`), command references
+  (`!command`) or literals. Resolved values stay in memory, `!command` output is briefly cached
+  per environment, and neither resolved nor literal secrets are printed by `/basalt list`,
+  prompts, notifications or error messages.
+- Error messages redact resolved API keys and literal header values before they are shown.
+
+### Network
+
+- HTTP redirects are never followed for authenticated server requests, so credentials are never
+  forwarded to a redirect target.
+- Base URLs that embed credentials, query parameters or hash fragments are rejected.
+- When credentials are configured for a plain `http://` URL on a non-loopback host, `/basalt
+  add` and `/basalt edit` warn about the risk before any validation request is sent.
+- JSON responses are capped at 10 MiB and oversized bodies are rejected and cancelled.
+
+### Configuration
+
+- Config files are validated on load: server names, `baseUrl`, credential types, numeric limits,
+  `loadTimeoutMs`, `loadOnSelect`, `enabled` and `modelOverrides`. Unknown top-level keys are
+  preserved and unknown server fields are kept.
+- Registered-provider signatures in runtime state store only a SHA-256 digest of the last
+  registered provider configuration, so no extra copy of resolved credentials is kept there.
+  Discovered server results still hold the configured server entry (including any configured
+  `apiKey`/`headers` values or references) in memory for the lifetime of the session.
+- A JSON Schema for `basalt.json` is published in [`schema/basalt.schema.json`](schema/basalt.schema.json).
+
+### Out of scope
+
+- Vulnerabilities in the Basalt server itself or in the Pi host.
+- Risks from a user explicitly choosing to store literal secrets in a config file or to send
+  credentials over plain HTTP after the warning.
+- Attacks that already require read access to the user's `~/.pi` directory or shell environment.

@@ -232,9 +232,8 @@ function execSecretCommand(command: string): Promise<string> {
       {
         encoding: "utf8",
         timeout: SECRET_COMMAND_TIMEOUT_MS,
-        stdio: ["ignore", "pipe", "pipe"],
       },
-      (err, stdout) => {
+      (err: Error | null, stdout: string) => {
         if (err) {
           reject(err);
           return;
@@ -398,7 +397,7 @@ export function readConfigFile(filePath: string): BasaltConfigFile | null {
         const override = entry as Record<string, unknown>;
         for (const field of ["maxTokens", "contextWindow"] as const) {
           const value = override[field];
-          if (value !== undefined && (!Number.isInteger(value) || value < 1)) {
+          if (value !== undefined && (typeof value !== "number" || !Number.isInteger(value) || value < 1)) {
             throw new Error(
               `Invalid Basalt config file (${filePath}): servers[${i}].modelOverrides.${modelId}.${field} must be a positive integer`,
             );

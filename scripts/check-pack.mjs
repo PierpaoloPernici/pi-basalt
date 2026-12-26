@@ -19,6 +19,7 @@ const REQUIRED = [
   "src/sync.ts",
   "src/types.ts",
   "src/ui.ts",
+  "schema/basalt.schema.json",
 ];
 
 const FORBIDDEN = [
@@ -26,6 +27,7 @@ const FORBIDDEN = [
   /^scripts\//,
   /^\.github\//,
   /^node_modules\//,
+  /^package-lock\.json$/,
   /^PLAN\.md$/,
   /^fix\.md$/,
   /^AGENTS\.md$/,

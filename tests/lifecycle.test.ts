@@ -101,7 +101,7 @@ describe("model lifecycle", () => {
   it("treats a readiness deadline as uncertain and honors the dedicated timeout", async () => {
     const { lifecycle, server, ctx, notices } = await setup(
       async (_, init) => {
-        await delay(50, undefined, { signal: init?.signal });
+        await delay(50, undefined, { signal: init?.signal ?? undefined });
         return models("loaded");
       },
       { server: { timeoutMs: 5000, loadTimeoutMs: 5 } },
@@ -184,7 +184,7 @@ describe("model lifecycle", () => {
       if (init?.method === "POST") {
         // Hang well past both the client request timeout and the observed
         // window; only the abort signal can end it.
-        await delay(5000, undefined, { signal: init.signal });
+        await delay(5000, undefined, { signal: init.signal ?? undefined });
         return models("loaded");
       }
       gets += 1;

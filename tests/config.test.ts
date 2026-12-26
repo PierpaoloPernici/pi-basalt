@@ -859,3 +859,86 @@ describe("model loading preferences", () => {
     });
   });
 });
+
+describe("basalt config JSON Schema", () => {
+  it("covers every field read by readConfigFile and loadConfig", () => {
+    const schemaPath = new URL("../schema/basalt.schema.json", import.meta.url);
+    const schema = JSON.parse(readFileSync(schemaPath, "utf8"));
+    assert.equal(schema.$schema, "https://json-schema.org/draft/2020-12/schema");
+    assert.ok(schema.required.includes("servers"));
+    assert.equal(schema.properties.servers.type, "array");
+    assert.equal(schema.properties.servers.items.$ref, "#/$defs/server");
+
+    const serverFields = [
+      "name",
+      "baseUrl",
+      "apiKey",
+      "api",
+      "headers",
+      "enabled",
+      "includeUnloaded",
+      "includeVideoModality",
+      "maxTokensCap",
+      "timeoutMs",
+      "loadTimeoutMs",
+      "loadOnSelect",
+      "modelOverrides",
+    ];
+    const serverProperties = Object.keys(schema.$defs.server.properties);
+    for (const field of serverFields) {
+      assert.ok(serverProperties.includes(field), `schema is missing servers[].${field}`);
+    }
+    assert.deepEqual(schema.$defs.server.required, ["name"]);
+    assert.deepEqual(
+      schema.$defs.server.properties.api.enum,
+      ["openai-completions", "openai-responses", "anthropic-messages"],
+    );
+    assert.deepEqual(
+      schema.$defs.server.properties.loadOnSelect.enum,
+      ["ask", "always", "lazy"],
+    );
+
+    const overrideFields = ["maxTokens", "contextWindow", "reasoning", "name"];
+    const overrideProperties = Object.keys(schema.$defs.modelOverride.properties);
+    for (const field of overrideFields) {
+      assert.ok(
+        overrideProperties.includes(field),
+        `schema is missing modelOverrides.<id>.${field}`,
+      );
+    }
+
+    // Schema patterns must match the runtime checks for trimmed names and base URLs.
+    const namePattern = new RegExp(schema.$defs.server.properties.name.pattern);
+    assert.equal(namePattern.test("gpu"), true);
+    assert.equal(namePattern.test("   "), false);
+    const baseUrlPattern = new RegExp(schema.$defs.server.properties.baseUrl.pattern);
+    for (const valid of ["http://127.0.0.1:8080", "https://gpu.example.com/basalt", "http://host/v1"]) {
+      assert.equal(baseUrlPattern.test(valid), true, `schema should accept ${valid}`);
+      normalizeBaseUrl(valid);
+    }
+    for (const invalid of [
+      "https://user:pass@host",
+      "https://user@host",
+      "http://host?x=1",
+      "http://host#frag",
+      "http://host/base?x=1",
+      "http://host/base#frag",
+      "ftp://host",
+    ]) {
+      assert.equal(baseUrlPattern.test(invalid), false, `schema should reject ${invalid}`);
+      assert.throws(() => normalizeBaseUrl(invalid));
+    }
+
+    // The configuration example in README.md must use documented fields only.
+    const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+    const example = readme.match(/```json\n([\s\S]*?)```/)?.[1];
+    assert.ok(example, "README example config block missing");
+    const parsed = JSON.parse(example);
+    assert.ok(Array.isArray(parsed.servers));
+    for (const server of parsed.servers) {
+      for (const key of Object.keys(server)) {
+        assert.ok(serverFields.includes(key), `README example uses undocumented field ${key}`);
+      }
+    }
+  });
+});

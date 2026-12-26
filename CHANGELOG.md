@@ -29,10 +29,16 @@
 - Normalise or drop malformed `/v1/models` rows instead of throwing during mapping.
 - Report command errors such as invalid config files as notifications instead of rejecting the command handler.
 
+### Changed
+
+- Mark the Pi host packages as optional peer dependencies so installing the dev tooling does not pull Pi itself.
+
 ### Added
 
 - Skip re-registering a Pi provider when discovery returns an identical provider config and model list.
-- Require Node `>=22.18` in `engines`, add `npm run test:coverage` and `npm run pack:check`, and run tests plus tarball content verification (required files present, tests and unused SVG assets excluded) in GitHub Actions on Node 22 and 24.
+- Require Node `>=22.18` in `engines`, add `npm run test:coverage` and `npm run pack:check`, and run tests plus tarball content verification (required files present, tests and unused SVG assets excluded) in GitHub Actions on Node 22, 24 and 26.
+- Add a JSON Schema for `basalt.json` (`schema/basalt.schema.json`, shipped with the package) and `SECURITY.md` documenting the security model and private vulnerability reporting.
+- Add `npm run typecheck` with `typescript` and `@types/node` dev dependencies, wire typecheck and coverage reporting into CI, and document Node/Pi compatibility in the README.
 - Cancel in-flight discovery, validation and unload refreshes on session shutdown, and limit parallel server discovery to four enabled servers while keeping result order.
 
 ## [0.2.0] - 2026-12-26
