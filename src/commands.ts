@@ -7,6 +7,7 @@ import {
   isInsecureRemoteBaseUrl,
   loadConfig,
   normalizeBaseUrl,
+  parseSecretReference,
   readConfigFile,
   upsertServer,
 } from "./config.ts";
@@ -412,9 +413,6 @@ function baseUrlHost(baseUrl: string): string {
   }
 }
 
-/** Matches an exact `$VAR` or `${VAR}` reference (nothing interpolated). */
-const EXACT_ENV_REFERENCE_RE = /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$/;
-
 /**
  * Classifies a configured secret value syntactically, without executing or
  * resolving anything: `!command` references are labeled as not run, env
@@ -425,14 +423,13 @@ function describeSecretStatus(
   value: string,
   env: NodeJS.ProcessEnv,
 ): { text: string; unresolved: boolean } {
-  const trimmed = value?.trim() ?? "";
-  if (trimmed.startsWith("!")) {
+  const reference = parseSecretReference(value);
+  if (reference.kind === "command") {
     // Doctor stays read-only: commands are never executed here.
     return { text: "command reference (not run)", unresolved: false };
   }
-  const envMatch = EXACT_ENV_REFERENCE_RE.exec(trimmed);
-  if (envMatch) {
-    const resolved = env[envMatch[1]]?.trim();
+  if (reference.kind === "env") {
+    const resolved = env[reference.name ?? ""]?.trim();
     return resolved
       ? { text: "reference resolved (env set)", unresolved: false }
       : { text: "reference unresolved (env missing)", unresolved: true };
@@ -486,10 +483,12 @@ async function handleDoctor(
 
   const rawEnvUrl = (env.BASALT_URL ?? "").trim();
   if (rawEnvUrl) {
-    // Show the host only: URL.host never contains embedded credentials.
+    // Validate through the same normalizer loadConfig uses, then show the host
+    // only: URL.host never contains embedded credentials and the raw value is
+    // never echoed.
     let host: string | undefined;
     try {
-      host = new URL(rawEnvUrl).host;
+      host = new URL(normalizeBaseUrl(rawEnvUrl)).host;
     } catch {
       // Keep the generic label; the raw value must never be echoed.
     }
@@ -508,9 +507,9 @@ async function handleDoctor(
     failed = true;
     lines.push(`Server list: invalid (${serverListError})`);
   } else {
-    const aborted = options.signal?.aborted === true;
+    const abortedBefore = options.signal?.aborted === true;
     // Disabled servers are never probed; the pool skips them entirely.
-    const probes = aborted
+    const probes = abortedBefore
       ? []
       : await mapWithConcurrency(
           servers,
@@ -520,6 +519,9 @@ async function handleDoctor(
               ? undefined
               : await probeServerHealth(server, options),
         );
+    // An abort during the probes turns their failures into timeouts: treat the
+    // whole run as aborted so it stays neutral, exactly like ping.
+    const aborted = abortedBefore || options.signal?.aborted === true;
 
     const globalNames = new Set(globalReport.servers.map((server) => server.name));
     const projectNames = new Set(projectReport.servers.map((server) => server.name));
@@ -662,9 +664,16 @@ async function collectServerStatusExtras(
       });
       extras.set(server.name, { metrics });
     } catch (err) {
+      // An abort during the requests is cancelled work, not a VRAM failure:
+      // do not record an error entry for it.
+      if (options.signal?.aborted) return;
       extras.set(server.name, { metricsError: formatProbeErrorText(err) });
     }
   });
+  if (options.signal?.aborted) {
+    // Aborted work renders no VRAM lines at all, including partial results.
+    return new Map();
+  }
   return extras;
 }
 

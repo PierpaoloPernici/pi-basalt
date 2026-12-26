@@ -302,6 +302,29 @@ describe("model lifecycle", () => {
     assert.match(notices[1], /Ready in \d+\.\ds/);
   });
 
+  it("never reports progress after the load is already ready", async () => {
+    let polls = 0;
+    const { lifecycle, server, ctx, notices } = await setup(async (url, init) => {
+      if (init?.method === "POST") return Response.json({ status: "loading" });
+      if (String(url).includes("/health")) {
+        // The probe resolves only after the readiness poll has already
+        // confirmed the model: its late result must stay silent.
+        return await new Promise<Response>((resolve) => {
+          setTimeout(() => resolve(Response.json({ status: "loading", percent: 60 })), 80);
+        });
+      }
+      polls += 1;
+      return models(polls >= 2 ? "loaded" : "unloaded");
+    }, { pollIntervalMs: 10, progressThrottleMs: 5 });
+    await lifecycle.load(server, "base", ctx);
+    // Wait past the late probe resolution before asserting silence.
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    assert.equal(notices.length, 2);
+    assert.match(notices[0], /Loading/);
+    assert.match(notices[1], /Ready in \d+\.\ds/);
+    assert.equal(notices.some((n) => n.includes("%")), false, "no progress after Ready");
+  });
+
   it("stops passive observation after bounded idle polls and warns once", async () => {
     let polls = 0;
     const pollTimes: number[] = [];

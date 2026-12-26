@@ -105,9 +105,32 @@ const EXACT_ENV_SIMPLE_RE = /^\$([A-Za-z_][A-Za-z0-9_]*)$/;
 const INTERPOLATED_ENV_BRACED_RE = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
 
 export function isSecretReference(value?: string): boolean {
+  return parseSecretReference(value).kind !== "literal";
+}
+
+/** Syntactic kind of a configured secret value. */
+export type SecretReferenceKind = "env" | "command" | "literal";
+
+export interface SecretReference {
+  kind: SecretReferenceKind;
+  /** Environment variable name when `kind` is "env". */
+  name?: string;
+}
+
+/**
+ * Classifies a configured secret value without resolving or executing it.
+ * Mirrors the resolver exactly: only a balanced exact `$VAR` or `${VAR}` is
+ * an env reference, and only `!command` with a non-empty command is a command
+ * reference. Malformed forms such as `${VAR` or `$VAR}` stay literals.
+ */
+export function parseSecretReference(value?: string): SecretReference {
   const trimmed = value?.trim() ?? "";
-  return EXACT_ENV_SIMPLE_RE.test(trimmed) || EXACT_ENV_BRACED_RE.test(trimmed) ||
-    (trimmed.startsWith("!") && trimmed.length > 1);
+  const braced = EXACT_ENV_BRACED_RE.exec(trimmed);
+  if (braced) return { kind: "env", name: braced[1] };
+  const simple = EXACT_ENV_SIMPLE_RE.exec(trimmed);
+  if (simple) return { kind: "env", name: simple[1] };
+  if (trimmed.startsWith("!") && trimmed.length > 1) return { kind: "command" };
+  return { kind: "literal" };
 }
 
 /** Shared env-reference and literal handling for the sync and async resolvers. */

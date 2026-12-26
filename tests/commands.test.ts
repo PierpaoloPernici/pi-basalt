@@ -2471,7 +2471,7 @@ describe("/basalt doctor", () => {
     const mock = createMockPi();
     registerBasaltCommand(mock.api, createRuntimeState(), {
       ...paths,
-      env: { BASALT_URL: "https://user:pass@env.example.com" },
+      env: { BASALT_URL: "https://env.example.com" },
       fetchImpl: healthyFetch(),
     });
     assert.ok(mock.commandHandler);
@@ -2483,7 +2483,101 @@ describe("/basalt doctor", () => {
     const msg = ctx.notifications[0]?.msg ?? "";
     assert.match(msg, /BASALT_URL fallback: present \(env\.example\.com\)/);
     assert.match(msg, /basalt \(BASALT_URL, enabled\)/);
-    assert.equal(msg.includes("user:pass"), false, "credentials never echoed");
+  });
+
+  it("flags BASALT_URL values that normalizeBaseUrl refuses without echoing them", async () => {
+    const cases: Array<[string, string]> = [
+      ["http://user:pass@env.example.com", "embedded credentials"],
+      ["https://env.example.com/v1?token=abc", "query parameters"],
+      ["ftp://env.example.com", "non-HTTP protocol"],
+    ];
+    for (const [value, label] of cases) {
+      const paths = createTempPaths();
+      const mock = createMockPi();
+      registerBasaltCommand(mock.api, createRuntimeState(), {
+        ...paths,
+        env: { BASALT_URL: value },
+        fetchImpl: healthyFetch(),
+      });
+      assert.ok(mock.commandHandler);
+
+      const ctx = createMockCtx();
+      await mock.commandHandler("doctor", ctx.ctx);
+
+      assert.equal(ctx.notifications.length, 1, label);
+      assert.equal(ctx.notifications[0]?.level, "warning", label);
+      const msg = ctx.notifications[0]?.msg ?? "";
+      assert.match(msg, /BASALT_URL fallback: present \(invalid URL\)/, label);
+      assert.equal(msg.includes(value), false, `${label}: raw value never echoed`);
+      assert.equal(msg.includes("user:pass"), false, label);
+      assert.equal(msg.includes("token=abc"), false, label);
+    }
+  });
+
+  it("classifies malformed env references and a bare ! as literals", async () => {
+    const paths = createTempPaths();
+    fs.writeFileSync(paths.globalPath, JSON.stringify({
+      servers: [{
+        name: "gpu",
+        baseUrl: "https://gpu.example.com",
+        apiKey: "${UNBALANCED",
+        headers: {
+          "X-Open": "$UNBALANCED}",
+          "X-Bare": "!",
+        },
+      }],
+    }));
+
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, createRuntimeState(), {
+      ...paths,
+      env: { UNBALANCED: "env-secret-value" },
+      fetchImpl: healthyFetch(),
+    });
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx();
+    await mock.commandHandler("doctor", ctx.ctx);
+
+    const msg = ctx.notifications[0]?.msg ?? "";
+    assert.match(msg, /apiKey literal \(hidden\)/);
+    assert.match(msg, /header "X-Open" literal \(hidden\)/);
+    assert.match(msg, /header "X-Bare" literal \(hidden\)/);
+    assert.doesNotMatch(msg, /reference resolved|reference unresolved/);
+    assert.doesNotMatch(msg, /command reference/);
+    assert.equal(msg.includes("env-secret-value"), false);
+    assert.equal(ctx.notifications[0]?.level, "info", "literals never fail doctor");
+  });
+
+  it("stays neutral when the signal aborts during health probes", async () => {
+    const paths = createTempPaths();
+    fs.writeFileSync(paths.globalPath, JSON.stringify({
+      servers: [{ name: "gpu", baseUrl: "https://gpu.example.com" }],
+    }));
+
+    const controller = new AbortController();
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, createRuntimeState(), {
+      ...paths,
+      env: {},
+      signal: controller.signal,
+      fetchImpl: async () => {
+        // Abort while the probe is in flight: the request rejects and the run
+        // must stay neutral instead of reporting health timeout.
+        controller.abort();
+        throw new Error("aborted");
+      },
+    });
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx();
+    await mock.commandHandler("doctor", ctx.ctx);
+
+    assert.equal(ctx.notifications.length, 1);
+    assert.equal(ctx.notifications[0]?.level, "info", "mid-flight abort is neutral");
+    const msg = ctx.notifications[0]?.msg ?? "";
+    assert.doesNotMatch(msg, /health/);
+    assert.match(msg, /gpu \(global, enabled\): no credentials/);
   });
 
   it("warns when the Node version is below the requirement", async () => {
@@ -2714,6 +2808,34 @@ describe("/basalt status metrics", () => {
       "a long server timeout never reaches the request",
     );
     assert.match(ctx.notifications[0]?.msg ?? "", /VRAM 0\.1\/0\.2 GiB/);
+  });
+
+  it("renders no VRAM lines when the signal aborts during metrics requests", async () => {
+    const state = makeStatusState(["gpu"]);
+    const controller = new AbortController();
+
+    const fetchImpl: typeof fetch = async (input) => {
+      const parsed = new URL(String(input));
+      if (parsed.pathname === "/metrics") {
+        // Abort while the metrics request is in flight: its failure must not
+        // surface as a VRAM error line.
+        controller.abort();
+        throw new Error("aborted");
+      }
+      return jsonResponse({ status: "ok" });
+    };
+
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, state, { env: {}, fetchImpl, signal: controller.signal });
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx();
+    await mock.commandHandler("status", ctx.ctx);
+
+    assert.equal(ctx.notifications.length, 1);
+    const msg = ctx.notifications[0]?.msg ?? "";
+    assert.doesNotMatch(msg, /VRAM/);
+    assert.match(msg, /\[gpu\]/);
   });
 
   it("keeps list fast without fetching metrics", async () => {

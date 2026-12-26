@@ -89,8 +89,16 @@ export function createLifecycle(
     let lastProgressAt = -Infinity;
     // Aborted when the job settles so a slow progress probe never outlives it.
     let probeController: AbortController | null = null;
+    let settled = false;
+    function stopProgress() {
+      settled = true;
+      if (probeController !== null) {
+        probeController.abort();
+        probeController = null;
+      }
+    }
     function reportProgress(percent: number | null | undefined) {
-      if (!active()) return;
+      if (settled || !active()) return;
       if (typeof percent !== "number" || !Number.isFinite(percent)) return;
       // Servers may report out-of-range values: clamp to [0, 100] and never
       // announce 0%, which carries no useful progress information.
@@ -138,8 +146,14 @@ export function createLifecycle(
           if (result.superseded) return;
           if (expired() || !result.ok) break;
           const phase = statusOf([...result.models.map((m) => m.raw), ...result.skippedFailed], base, id);
-          if (phase === "unknown") break;
+          if (phase === "unknown") {
+            stopProgress();
+            break;
+          }
           if (phase === "ready" || phase === "failed") {
+            // Stop any in-flight progress probe before announcing the final
+            // state so a queued probe result can never notify after it.
+            stopProgress();
             const seconds = (elapsed() / 1000).toFixed(1);
             if (phase === "ready") notify(ctx, `Loaded ${target}. Ready in ${seconds}s.`, "info");
             else notify(ctx, `Failed to load ${target} after ${seconds}s.`, "error");
@@ -194,11 +208,13 @@ export function createLifecycle(
         pollDelay = Math.min(pollDelay * 2, MAX_POLL_INTERVAL_MS);
       }
       if (!active()) return;
+      stopProgress();
       notify(ctx, `Could not confirm readiness of ${target}. Run /basalt refresh.`, "warning");
     }
 
     job.done = run().catch((err) => {
       if (!active()) return;
+      stopProgress();
       const failed = !expired() && explicit && err instanceof BasaltClientError &&
         (err.code === "auth" || err.code === "http");
       const seconds = (elapsed() / 1000).toFixed(1);
@@ -207,8 +223,7 @@ export function createLifecycle(
       notify(ctx, `${message} ${target} after ${seconds}s (${reason}). Run /basalt refresh.`,
         failed ? "error" : "warning");
     }).finally(() => {
-      probeController?.abort();
-      probeController = null;
+      stopProgress();
       if (jobs.get(key) === job) jobs.delete(key);
     });
     return job.done;
