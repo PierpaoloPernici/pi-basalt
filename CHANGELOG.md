@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-26
+
 ### Added
 
 - Add `/basalt ping` to probe `/health` on every enabled configured server in parallel, reporting latency, loading state, the served model and short error labels (`timeout`, `HTTP 401`, `network error`, `aborted`).
@@ -92,7 +94,8 @@
 - Pi discovers Basalt models automatically and shows their capabilities in `/model`.
 - Use `/basalt` to manage servers, browse models, switch models, and load or unload them.
 
-[Unreleased]: https://github.com/PierpaoloPernici/pi-basalt/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/PierpaoloPernici/pi-basalt/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/PierpaoloPernici/pi-basalt/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/PierpaoloPernici/pi-basalt/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/PierpaoloPernici/pi-basalt/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/PierpaoloPernici/pi-basalt/compare/v0.1.0...v0.1.1
