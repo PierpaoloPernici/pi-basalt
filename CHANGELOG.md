@@ -6,6 +6,10 @@
 
 - Keep the readiness poll timer referenced so a pending model load never lets a headless process exit early; this also stops Node 22 CI runs from being cancelled when the event loop empties during the wait.
 
+### Changed
+
+- Improve GitHub and npm documentation: use absolute GitHub URLs for the README banner and links, add heading/badges, Quick Start with sample `/basalt list` output, a configuration reference table, clearer API key handling bullets, Keep a Changelog compare links, `CONTRIBUTING.md`, issue/PR templates, updated `SECURITY.md` supported versions, and expanded npm `keywords`.
+
 ## [0.3.0] - 2026-12-26
 
 ### Security
@@ -77,3 +81,9 @@
 
 - Pi discovers Basalt models automatically and shows their capabilities in `/model`.
 - Use `/basalt` to manage servers, browse models, switch models, and load or unload them.
+
+[Unreleased]: https://github.com/PierpaoloPernici/pi-basalt/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/PierpaoloPernici/pi-basalt/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/PierpaoloPernici/pi-basalt/compare/v0.1.1...v0.2.0
+[0.1.1]: https://github.com/PierpaoloPernici/pi-basalt/compare/v0.1.0...v0.1.1
+[0.1.0]: https://github.com/PierpaoloPernici/pi-basalt/releases/tag/v0.1.0

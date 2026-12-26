@@ -1,14 +1,21 @@
 <p align="center">
-  <img src="assets/pi-basalt-banner.png" alt="pi-basalt — Pi. Powered by Basalt." width="100%">
+  <img src="https://raw.githubusercontent.com/PierpaoloPernici/pi-basalt/main/assets/pi-basalt-banner.png" alt="pi-basalt — Pi. Powered by Basalt." width="100%">
 </p>
 
-A **Pi** coding agent extension that discovers, registers, and dynamically updates models served by one or more **Basalt** servers (local or remote with API key), eliminating manual edits to `models.json`.
+# pi-basalt
+
+[![npm version](https://img.shields.io/npm/v/pi-basalt)](https://www.npmjs.com/package/pi-basalt)
+[![CI](https://github.com/PierpaoloPernici/pi-basalt/actions/workflows/ci.yml/badge.svg)](https://github.com/PierpaoloPernici/pi-basalt/actions/workflows/ci.yml)
+[![Node.js >= 22.18](https://img.shields.io/badge/node-%3E%3D22.18-brightgreen)](https://nodejs.org/)
+[![License: MITNC-1.0](https://img.shields.io/badge/license-MITNC--1.0-blue)](https://github.com/PierpaoloPernici/pi-basalt/blob/main/LICENSE)
+
+A [**Pi**](https://pi.dev) coding agent extension that discovers, registers, and dynamically updates models served by one or more **Basalt** servers (local or remote with API key), eliminating manual edits to `models.json`.
 
 At startup, pi-basalt queries all enabled servers in parallel and waits for discovery to finish. It registers models from each server that responds successfully. A slow server can delay startup until its discovery timeout expires (`timeoutMs`, 5000 ms by default).
 
 ---
 
-## Installation & Updates
+## Installation
 
 Install from npm (recommended — listed on [pi.dev/packages](https://pi.dev/packages/pi-basalt)):
 
@@ -24,33 +31,28 @@ pi install git:github.com/PierpaoloPernici/pi-basalt
 
 Pass `-l` / `--local` to install into the current project's `.pi/settings.json` instead of your global `~/.pi/agent/settings.json`.
 
-Read the [changelog](CHANGELOG.md) for release notes. After an update, Pi shows new entries under **Extension Updates** on the next fresh launch. The first launch records the installed version silently.
+Read the [changelog](https://github.com/PierpaoloPernici/pi-basalt/blob/main/CHANGELOG.md) for release notes. After an update, Pi shows new entries under **Extension Updates** on the next fresh launch. The first launch records the installed version silently.
 
-### Updating Pi and extensions
+## Quick Start
 
-| What to update | Command |
-| --- | --- |
-| Pi and all installed packages | `pi update --all` |
-| All installed packages, including pi-basalt | `pi update --extensions` |
-| Only pi-basalt installed from npm | `pi update npm:pi-basalt` |
-| Pi itself | `pi update` |
+1. **Interactive setup inside Pi (recommended):**
 
-For a local clone, run `git pull` in the clone, then `/reload` in Pi. To test local edits, just run `/reload`.
+   Run `/basalt add` to configure a server, detect whether it requires an API key, validate `/v1/models`, save `~/.pi/agent/basalt.json`, and register the provider immediately.
 
-### Removing pi-basalt
+2. **Zero-config environment fallback:**
 
-```bash
-pi remove npm:pi-basalt
-# or, if installed from GitHub:
-pi remove git:github.com/PierpaoloPernici/pi-basalt
-```
+   ```bash
+   BASALT_URL=http://127.0.0.1:8080 pi
+   ```
 
-### Local development
+   If no config file defines any servers, pi-basalt creates an in-memory server named `basalt` using `BASALT_URL` (and `BASALT_API_KEY` when set to a nonblank value).
 
-```bash
-pi install /path/to/pi-basalt
-# or run without installing:
-pi -e /path/to/pi-basalt/index.ts
+Check discovered servers and model states with `/basalt list`:
+
+```text
+[basalt] http://127.0.0.1:8080 — ok (14ms, api=openai-completions)
+  ● qwen3-32b  256K/32K  text,img  efforts=[low,medium,high]  run=0 queue=0
+  ○ llama-3.3-70b  128K/32K  unloaded  text  no-reasoning
 ```
 
 ## Compatibility
@@ -70,7 +72,7 @@ Servers are loaded from:
 
 Keep credentials in the global file. Project files may add anonymous servers and override settings such as token limits. Discovery rejects project entries that set `apiKey` or `headers`, change the URL of a global server with credentials, or shadow a global provider by changing whitespace around its name. Move any existing project credentials to the global file before upgrading.
 
-A JSON Schema for `basalt.json` is published in [`schema/basalt.schema.json`](schema/basalt.schema.json) and shipped with the package. Add a `$schema` line to validate and autocomplete the file in editors with JSON Schema support. Security guidance and reporting are in [`SECURITY.md`](SECURITY.md).
+A JSON Schema for `basalt.json` is published in [`schema/basalt.schema.json`](https://github.com/PierpaoloPernici/pi-basalt/blob/main/schema/basalt.schema.json) and shipped with the package. Add a `$schema` line to validate and autocomplete the file in editors with JSON Schema support. Security guidance and reporting are in [`SECURITY.md`](https://github.com/PierpaoloPernici/pi-basalt/blob/main/SECURITY.md).
 
 Example global configuration with both a local and a remote server:
 
@@ -110,6 +112,24 @@ Example global configuration with both a local and a remote server:
 }
 ```
 
+### Configuration Reference
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `name` | `string` | required | Server name; also used as the Pi provider ID (trimmed). Must be unique within a file. |
+| `baseUrl` | `string` | required (global) | Server base URL. Optional in project overrides. Trailing slashes and `/v1` are normalized. |
+| `apiKey` | `string` | — | Literal key or secret reference (`$ENV_VAR`, `${ENV_VAR}`, `!command`). Global config only. |
+| `api` | `string` | `"openai-completions"` | API protocol: `openai-completions`, `openai-responses`, or `anthropic-messages`. |
+| `headers` | `object` | — | Extra request headers mapped to string values or secret references. Global config only. |
+| `enabled` | `boolean` | `true` | Set to `false` to skip discovery and unregister the provider. |
+| `includeUnloaded` | `boolean` | `true` | Include unloaded or sleeping models in discovery. |
+| `includeVideoModality` | `boolean` | `false` | Include the `video` input modality in Pi when reported by the model. |
+| `maxTokensCap` | `integer` | `32768` | Upper bound applied to each model's `maxTokens`. |
+| `timeoutMs` | `integer` | `5000` | Per-request timeout for discovery and client requests in milliseconds. |
+| `loadTimeoutMs` | `integer` | `300000` | Overall model load readiness deadline in milliseconds. |
+| `loadOnSelect` | `string` | `"ask"` | Behavior when explicitly selecting an unloaded model: `ask`, `always`, or `lazy`. |
+| `modelOverrides` | `object` | — | Per-model overrides keyed by model ID (`maxTokens`, `contextWindow`, `reasoning`, `name`). |
+
 ### API Key Handling
 
 The `apiKey` field and the values of `headers` support:
@@ -118,7 +138,15 @@ The `apiKey` field and the values of `headers` support:
 - **`!command`**: executes a shell command (e.g., `!cat ~/.basalt-key`) and keeps the trimmed output in memory only.
 - **Literal string**: stored in `~/.pi/agent/basalt.json` with `0600` permissions.
 
-Resolved API keys and literal header values are never printed by `/basalt list` or included in error messages. HTTP redirects are never followed, so configured credentials are not forwarded to a redirect target. `!command` references resolve asynchronously and are cached for a short time per environment, so readiness polling does not spawn a shell on every request. Trailing slashes and trailing `/v1` suffixes on `baseUrl` are normalized automatically; URLs that embed credentials (`https://user:pass@host`), query parameters or hash fragments are rejected. JSON responses are capped at 10 MiB and rejected when larger. When credentials are configured for a plain `http://` URL on a non-loopback host, `/basalt add` and `/basalt edit` show a warning recommending HTTPS. Config files are validated on load, including `baseUrl`, duplicate server names, `maxTokensCap`, `timeoutMs`, `enabled` and `modelOverrides`.
+Security and validation behavior:
+
+- Resolved API keys and literal header values are never printed by `/basalt list` or included in error messages.
+- HTTP redirects are never followed, so configured credentials are not forwarded to a redirect target.
+- `!command` references resolve asynchronously and are cached briefly per environment, so readiness polling does not spawn a shell on every request.
+- Trailing slashes and trailing `/v1` suffixes on `baseUrl` are normalized automatically; URLs with embedded credentials (`https://user:pass@host`), query parameters, or hash fragments are rejected.
+- JSON responses are capped at 10 MiB and rejected when larger.
+- When credentials are configured for a plain `http://` URL on a non-loopback host, `/basalt add` and `/basalt edit` warn before sending any validation request.
+- Config files are validated on load, including `baseUrl`, duplicate server names, `maxTokensCap`, `timeoutMs`, `enabled`, and `modelOverrides`.
 
 ---
 
@@ -188,7 +216,38 @@ Status icons used across lists, pickers, and completions: `●` loaded, `○` un
 
 ---
 
-## Tests
+## Updating, Removing & Local Development
+
+### Updating Pi and extensions
+
+| What to update | Command |
+| --- | --- |
+| Pi and all installed packages | `pi update --all` |
+| All installed packages, including pi-basalt | `pi update --extensions` |
+| Only pi-basalt installed from npm | `pi update npm:pi-basalt` |
+| Pi itself | `pi update` |
+
+For a local clone, run `git pull` in the clone, then `/reload` in Pi. To test local edits, just run `/reload`.
+
+### Removing pi-basalt
+
+```bash
+pi remove npm:pi-basalt
+# or, if installed from GitHub:
+pi remove git:github.com/PierpaoloPernici/pi-basalt
+```
+
+### Local development
+
+```bash
+pi install /path/to/pi-basalt
+# or run without installing:
+pi -e /path/to/pi-basalt/index.ts
+```
+
+---
+
+## Tests & Contributing
 
 ```bash
 npm ci
@@ -200,8 +259,10 @@ npm run pack:check
 
 Runs the unit test suite with `node --test` (zero external runtime dependencies, Node native TypeScript) and verifies that the package tarball contains the required files and no tests or local plan files. `npm ci` installs only the dev dependencies (`typescript` and `@types/node`) needed for `npm run typecheck`; tests need no install step. GitHub Actions runs typecheck, tests with coverage and the pack check on Node 22, 24 and 26. Node `>=22.18` is required.
 
+See [`CONTRIBUTING.md`](https://github.com/PierpaoloPernici/pi-basalt/blob/main/CONTRIBUTING.md) for development guidelines and pull request checks.
+
 ---
 
 ## License
 
-Licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (`LicenseRef-MITNC-1.0`). See [the-shop/mitnc](https://github.com/the-shop/mitnc) for details.
+Licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](https://github.com/PierpaoloPernici/pi-basalt/blob/main/LICENSE) (`LicenseRef-MITNC-1.0`). See [the-shop/mitnc](https://github.com/the-shop/mitnc) for details.

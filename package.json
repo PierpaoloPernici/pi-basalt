@@ -24,8 +24,14 @@
   ],
   "keywords": [
     "pi-package",
+    "pi",
+    "pi-extension",
     "basalt",
-    "llm"
+    "llm",
+    "local-llm",
+    "coding-agent",
+    "model-discovery",
+    "openai-compatible"
   ],
   "pi": {
     "extensions": [

@@ -1,0 +1,37 @@
+# Contributing
+
+Thanks for your interest in contributing to `pi-basalt`.
+
+## Prerequisites
+
+- **Node.js** `>= 22.18` (CI tests Node 22, 24, and 26)
+- `npm`
+
+## Setup & Verification
+
+Install the dev dependencies (`typescript` and `@types/node`) and run the checks before submitting a pull request:
+
+```bash
+npm ci
+npm run typecheck
+npm test
+npm run test:coverage
+npm run pack:check
+```
+
+Unit tests use `node --test` with Node native TypeScript and require no install step on their own.
+
+## Project Conventions
+
+- **Zero external runtime dependencies**: use only Node.js built-ins. Keep `@earendil-works/pi-coding-agent` and `@earendil-works/pi-ai` in `peerDependencies`.
+- **Node native TypeScript + Pi `jiti` compatibility**:
+  - Always include `.ts` extensions in relative imports (e.g., `import { foo } from "./types.ts"`).
+  - Always use `import type` / `export type` for type-only imports and exports.
+  - Avoid TypeScript-only runtime syntax (`enum`, `namespace`, constructor parameter properties).
+- **Language**: write documentation, code comments, commit messages, and UI strings in English.
+- **Changelog**: document user-facing changes under `## [Unreleased]` in [`CHANGELOG.md`](CHANGELOG.md).
+- **Security**: never log, display, echo, or commit literal API keys or resolved secret values. Keep `~/.pi/agent/basalt.json` writes atomic with `0600` permissions.
+
+## Reporting Security Issues
+
+Do not open a public issue for security vulnerabilities. Follow the instructions in [`SECURITY.md`](SECURITY.md).
