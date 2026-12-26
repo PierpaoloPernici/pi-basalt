@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { BasaltClientError, fetchModels } from "./client.ts";
 import { loadConfig, removeServer } from "./config.ts";
 import { buildProviderConfig, formatProviderId, mapBasaltModels } from "./mapper.ts";
@@ -20,11 +21,14 @@ export function recordSyncFailure(
   state: BasaltRuntimeState,
   result: ServerSyncResult,
 ): void {
+  // A superseded result describes an outdated request; the newer sync owns the state.
+  if (result.superseded) return;
   if (result.syncToken && state.syncTokens?.get(result.server.name) !== result.syncToken) return;
   const providerId = formatProviderId(result.server.name);
   if (state.registeredProviders.has(providerId)) {
     pi.unregisterProvider(providerId);
     state.registeredProviders.delete(providerId);
+    state.providerSignatures?.delete(providerId);
   }
   state.results.set(result.server.name, result);
 }
@@ -43,11 +47,37 @@ export async function syncServer(
   try {
     const { models, latencyMs } = await fetchModels(server, options);
     options?.signal?.throwIfAborted();
-    if (tokens.get(server.name) !== syncToken) throw new Error("Sync superseded");
+    // A newer sync, removal or disable superseded this request: not a failure.
+    if (tokens.get(server.name) !== syncToken) {
+      return {
+        server,
+        syncToken,
+        ok: false,
+        superseded: true,
+        error: "Sync superseded",
+        latencyMs: Math.max(0, Date.now() - startedAt),
+        models: [],
+        skippedFailed: [],
+        hasStarting: false,
+        registeredCount: 0,
+        syncedAt: Date.now(),
+      };
+    }
     const { mapped, skippedFailed, hasStarting } = mapBasaltModels(models, server);
     const providerId = formatProviderId(server.name);
-    pi.registerProvider(providerId, buildProviderConfig(server, mapped));
-    state.registeredProviders.add(providerId);
+    // Re-register only when the provider is unknown or its config changed.
+    const providerConfig = buildProviderConfig(server, mapped);
+    // Store only a digest: the config contains API keys and header values, and
+    // the runtime state must not keep an extra copy of credentials in memory.
+    const signature = createHash("sha256")
+      .update(JSON.stringify(providerConfig))
+      .digest("hex");
+    const signatures = state.providerSignatures ??= new Map<string, string>();
+    if (!state.registeredProviders.has(providerId) || signatures.get(providerId) !== signature) {
+      pi.registerProvider(providerId, providerConfig);
+      state.registeredProviders.add(providerId);
+      signatures.set(providerId, signature);
+    }
 
     const result: ServerSyncResult = {
       server,
@@ -63,12 +93,20 @@ export async function syncServer(
     return result;
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
+    // A newer sync, removal or disable superseded this request: mark the
+    // failure as superseded too so callers never report it as a real error.
+    const superseded = tokens.get(server.name) !== syncToken;
     const result: ServerSyncResult = {
       server,
       syncToken,
       ok: false,
-      error: message,
-      errorCode: err instanceof BasaltClientError ? err.code : undefined,
+      ...(superseded ? { superseded: true } : {}),
+      error: superseded ? "Sync superseded" : message,
+      errorCode: superseded
+        ? undefined
+        : err instanceof BasaltClientError
+          ? err.code
+          : undefined,
       latencyMs: Math.max(0, Date.now() - startedAt),
       models: [],
       skippedFailed: [],
@@ -112,6 +150,7 @@ export async function syncAllServers(
     if (!enabledProviderIds.has(providerId)) {
       pi.unregisterProvider(providerId);
       state.registeredProviders.delete(providerId);
+      state.providerSignatures?.delete(providerId);
     }
   }
 
@@ -143,6 +182,7 @@ export function removeAndUnregisterServer(
   if (state.registeredProviders.has(providerId)) {
     pi.unregisterProvider(providerId);
     state.registeredProviders.delete(providerId);
+    state.providerSignatures?.delete(providerId);
   }
   state.results.delete(name);
   return removed;

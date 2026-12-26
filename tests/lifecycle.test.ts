@@ -115,3 +115,59 @@ it("expires during a slow readiness refresh without registering a late result", 
   assert.equal(state.results.get(server.name), previous);
   assert.equal(lifecycle.isRunning(server, "base"), false);
 });
+
+it("stays quiet when the readiness refresh is superseded by a newer sync", async () => {
+  const state = createRuntimeState();
+  const server: BasaltServerConfig = {
+    name: "local",
+    baseUrl: "http://localhost",
+    timeoutMs: 5000,
+  };
+  const notices: string[] = [];
+  const phases: string[] = [];
+  const pi = {
+    registerProvider() {},
+    unregisterProvider() {},
+    registerCommand() {},
+    on() {},
+  } satisfies PiExtensionAPI;
+  const ctx = { ui: { notify(msg: string) { notices.push(msg); } } } as PiCommandContext;
+
+  let modelsBegun!: () => void;
+  const modelsStarted = new Promise<void>((resolve) => { modelsBegun = resolve; });
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let firstModels = true;
+
+  const lifecycle = createLifecycle(pi, state, {
+    fetchImpl: async (_, init) => {
+      if (init?.method === "POST") return Response.json({ status: "loaded" });
+      if (firstModels) {
+        firstModels = false;
+        modelsBegun();
+        await gate;
+      }
+      return models("loaded");
+    },
+    onProgress: (_, id, phase) => phases.push(`${id} ${phase}`),
+  });
+
+  const pending = lifecycle.load(server, "base", ctx);
+  await modelsStarted;
+  // A newer sync takes over the server state while the readiness poll is in
+  // flight; the older poll must not warn about readiness afterwards.
+  await syncServer(pi, server, state, {
+    fetchImpl: async () => models("loaded"),
+  });
+  release();
+  await pending;
+
+  assert.deepEqual(phases, ["base loading"]);
+  assert.equal(notices.length, 1);
+  assert.match(notices[0], /Loading/);
+  assert.equal(
+    notices.some((n) => n.includes("Could not confirm readiness")),
+    false,
+  );
+  assert.equal(lifecycle.isRunning(server, "base"), false);
+});

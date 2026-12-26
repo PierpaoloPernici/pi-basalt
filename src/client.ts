@@ -59,11 +59,13 @@ export function buildAuthHeaders(
   return headers;
 }
 
-function sanitizeMessage(text: string, secret?: string): string {
+function sanitizeMessage(text: string, secrets?: string[]): string {
   let sanitized = text;
-  const trimmedSecret = secret?.trim();
-  if (trimmedSecret) {
-    sanitized = sanitized.replaceAll(trimmedSecret, "[REDACTED]");
+  for (const secret of secrets ?? []) {
+    const trimmedSecret = secret?.trim();
+    if (trimmedSecret) {
+      sanitized = sanitized.replaceAll(trimmedSecret, "[REDACTED]");
+    }
   }
   return sanitized.trim().slice(0, 200);
 }
@@ -80,17 +82,72 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/**
+ * Header values may be literal strings or secret references ($ENV, ${ENV},
+ * !command). Collect every secret that could appear verbatim in an error
+ * message so sanitizeMessage can redact it. Short values are skipped:
+ * redacting them would mangle unrelated messages.
+ */
+function collectMessageSecrets(
+  apiKey?: string,
+  headers?: Record<string, string>,
+): string[] {
+  const secrets: string[] = [];
+  const trimmedKey = apiKey?.trim();
+  if (trimmedKey) {
+    secrets.push(trimmedKey);
+  }
+  for (const value of Object.values(headers ?? {})) {
+    const trimmed = value?.trim();
+    if (trimmed && trimmed.length >= 4) {
+      secrets.push(trimmed);
+    }
+  }
+  return secrets;
+}
+
+/**
+ * Resolves header secret references against env. Undefined/empty resolved
+ * values are skipped so unresolved references are never sent verbatim.
+ * Resolution errors (e.g. failing !command) propagate with their existing
+ * secret-free message.
+ */
+function resolveHeaderValues(
+  headers: Record<string, string> | undefined,
+  env?: NodeJS.ProcessEnv,
+): Record<string, string> {
+  const resolved: Record<string, string> = {};
+  if (!headers) {
+    return resolved;
+  }
+  for (const [key, value] of Object.entries(headers)) {
+    const trimmedKey = key.trim();
+    if (!trimmedKey) {
+      continue;
+    }
+    const resolvedValue = resolveSecretValue(value, env);
+    if (resolvedValue === undefined || !resolvedValue.trim()) {
+      continue;
+    }
+    resolved[trimmedKey] = resolvedValue;
+  }
+  return resolved;
+}
+
 async function performJsonRequest(
   url: string,
   init: RequestInit,
   timeoutMs: number,
   fetchImpl: typeof fetch,
-  secret?: string,
+  secrets?: string[],
 ): Promise<{ body: Record<string, unknown>; status: number }> {
   let response: Response;
   try {
     response = await fetchImpl(url, {
       ...init,
+      // Never follow redirects: configured headers may carry credentials
+      // that must not leak to a redirect target on another origin.
+      redirect: "error",
       signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (err) {
@@ -101,7 +158,7 @@ async function performJsonRequest(
       );
     }
     const rawMessage = err instanceof Error ? err.message : String(err);
-    const message = sanitizeMessage(rawMessage, secret) || "Network error";
+    const message = sanitizeMessage(rawMessage, secrets) || "Network error";
     throw new BasaltClientError(
       `Network error reaching Basalt server: ${message}`,
       "network",
@@ -127,7 +184,15 @@ async function performJsonRequest(
   let parsed: unknown;
   try {
     parsed = await response.json();
-  } catch {
+  } catch (err) {
+    // The request timeout may fire while the body is still being read; in
+    // that case the failure is a timeout, not an invalid response.
+    if (isTimeoutError(err)) {
+      throw new BasaltClientError(
+        `Request timed out after ${timeoutMs}ms`,
+        "timeout",
+      );
+    }
     throw new BasaltClientError(
       "Basalt server returned invalid JSON",
       "invalid_response",
@@ -170,7 +235,8 @@ export async function fetchModels(
 ): Promise<{ models: BasaltModelRow[]; latencyMs: number }> {
   const apiKey = resolveSecretValue(server.apiKey, options?.env);
   const url = `${normalizeBaseUrl(server.baseUrl)}/v1/models`;
-  const headers = buildAuthHeaders(apiKey, server.headers);
+  const resolvedHeaders = resolveHeaderValues(server.headers, options?.env);
+  const headers = buildAuthHeaders(apiKey, resolvedHeaders);
   const timeoutMs = server.timeoutMs ?? 5000;
   const fetchImpl = options?.fetchImpl ?? globalThis.fetch;
 
@@ -180,7 +246,7 @@ export async function fetchModels(
     { method: "GET", headers },
     timeoutMs,
     fetchImpl,
-    apiKey,
+    collectMessageSecrets(apiKey, resolvedHeaders),
   );
   const latencyMs = Math.max(0, Math.round(performance.now() - start));
 
@@ -222,7 +288,8 @@ export async function loadModel(
 ): Promise<Record<string, unknown>> {
   const apiKey = resolveSecretValue(server.apiKey, options?.env);
   const url = `${normalizeBaseUrl(server.baseUrl)}/v1/load`;
-  const headers = buildJsonPostHeaders(apiKey, server.headers);
+  const resolvedHeaders = resolveHeaderValues(server.headers, options?.env);
+  const headers = buildJsonPostHeaders(apiKey, resolvedHeaders);
   const timeoutMs = server.timeoutMs ?? 30000;
   const fetchImpl = options?.fetchImpl ?? globalThis.fetch;
   const payload = modelId ? { model: modelId } : {};
@@ -236,7 +303,7 @@ export async function loadModel(
     },
     timeoutMs,
     fetchImpl,
-    apiKey,
+    collectMessageSecrets(apiKey, resolvedHeaders),
   );
 
   return body;
@@ -249,7 +316,8 @@ export async function unloadModel(
 ): Promise<Record<string, unknown>> {
   const apiKey = resolveSecretValue(server.apiKey, options?.env);
   const url = `${normalizeBaseUrl(server.baseUrl)}/v1/unload`;
-  const headers = buildJsonPostHeaders(apiKey, server.headers);
+  const resolvedHeaders = resolveHeaderValues(server.headers, options?.env);
+  const headers = buildJsonPostHeaders(apiKey, resolvedHeaders);
   const timeoutMs = server.timeoutMs ?? 15000;
   const fetchImpl = options?.fetchImpl ?? globalThis.fetch;
   const payload = modelId ? { model: modelId } : {};
@@ -263,7 +331,7 @@ export async function unloadModel(
     },
     timeoutMs,
     fetchImpl,
-    apiKey,
+    collectMessageSecrets(apiKey, resolvedHeaders),
   );
 
   return body;

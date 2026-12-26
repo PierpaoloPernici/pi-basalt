@@ -104,13 +104,13 @@ Example global configuration with both a local and a remote server:
 
 ### API Key Handling
 
-The `apiKey` field supports:
+The `apiKey` field and the values of `headers` support:
 
 - **`$ENV_VAR` or `${ENV_VAR}`**: reads the secret from the environment (recommended).
 - **`!command`**: executes a shell command (e.g., `!cat ~/.basalt-key`) and keeps the trimmed output in memory only.
 - **Literal string**: stored in `~/.pi/agent/basalt.json` with `0600` permissions.
 
-Resolved API keys are never printed by `/basalt list` or included in error messages. Trailing slashes and trailing `/v1` suffixes on `baseUrl` are normalized automatically.
+Resolved API keys and literal header values are never printed by `/basalt list` or included in error messages. HTTP redirects are never followed, so configured credentials are not forwarded to a redirect target. Trailing slashes and trailing `/v1` suffixes on `baseUrl` are normalized automatically; URLs that embed credentials (`https://user:pass@host`) are rejected. When credentials are configured for a plain `http://` URL on a non-loopback host, `/basalt add` and `/basalt edit` show a warning recommending HTTPS. Config files are validated on load, including `baseUrl`, duplicate server names, `maxTokensCap`, `timeoutMs`, `enabled` and `modelOverrides`.
 
 ---
 
@@ -160,9 +160,9 @@ Status icons used across lists, pickers, and completions: `●` loaded, `○` un
 | `/basalt list` (alias `status`) | Shows each server's status (`ok`/`error`), URL, latency, API protocol, and models with status icons (`●`, `○`, `◐`, `☾`, `✕`), compact context/output sizes (e.g., `256K/32K`), modalities (`text`, `img`, `vid`), reasoning efforts, `parent` (adapter), `run`/`queue`, and skipped `failed` models. |
 | `/basalt use [server/model]` | Switches the active session model via `pi.setModel` (or suggests `/model` if unavailable) and honors `loadOnSelect`. |
 | `/basalt refresh` | Re-runs discovery on all servers and hot-reloads providers and models in Pi. If discovery fails for a server, Pi removes its models until the next successful sync. |
-| `/basalt add` | Interactive wizard (TUI only): prompts for name and URL, checks `/health` to detect `api_key: true/false`, prompts for API key (`$ENV_VAR`, `!command`, or literal), selects the API protocol, validates `/v1/models`, saves to `~/.pi/agent/basalt.json`, and registers the provider immediately. |
-| `/basalt edit [name]` | Interactive editor (TUI only) for an existing server's URL, API key, API protocol, `maxTokensCap`, `includeUnloaded`, and `includeVideoModality`. Pressing Enter keeps the current value (literal keys are never echoed); enter `-` to clear the API key. |
-| `/basalt remove [name]` | Prompts for confirmation, removes the server from config, and calls `pi.unregisterProvider(...)`. |
+| `/basalt add` | Interactive wizard (TUI only): prompts for name and URL, checks `/health` to detect `api_key: true/false`, prompts for API key (`$ENV_VAR`, `!command`, or literal), selects the API protocol, validates `/v1/models`, saves to `~/.pi/agent/basalt.json`, and registers the provider immediately. Server names use letters, digits, `.`, `_` or `-`; an existing name is refused instead of overwritten. |
+| `/basalt edit [name]` | Interactive editor (TUI only) for an existing global server's URL, API key, API protocol, `maxTokensCap`, `includeUnloaded`, and `includeVideoModality`. Project-only servers are refused: edit `.pi/basalt.json` or move the entry to `~/.pi/agent/basalt.json`. Pressing Enter keeps the current value (literal keys are never echoed); enter `-` to clear the API key. |
+| `/basalt remove [name]` | Prompts for confirmation, removes the server from the global config, and calls `pi.unregisterProvider(...)`. Project-only servers and the `BASALT_URL` fallback are refused. |
 | `/basalt load [server/model]` | Starts a background load and reports the elapsed time when ready. |
 | `/basalt unload [server/model]` | Sends `POST /v1/unload` to the target server and refreshes its state. |
 
@@ -184,9 +184,11 @@ Status icons used across lists, pickers, and completions: `●` loaded, `○` un
 
 ```bash
 npm test
+npm run test:coverage
+npm run pack:check
 ```
 
-Runs the unit test suite with `node --test` (zero external runtime dependencies, Node native TypeScript).
+Runs the unit test suite with `node --test` (zero external runtime dependencies, Node native TypeScript) and verifies that the package tarball contains the required files and no tests or local plan files. GitHub Actions runs `npm test` and `npm run pack:check` on Node 22 and 24. Node `>=22.18` is required.
 
 ---
 

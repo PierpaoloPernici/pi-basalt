@@ -1,6 +1,15 @@
 import { fetchHealth, unloadModel } from "./client.ts";
 import { getBasaltArgumentCompletions } from "./completions.ts";
-import { isSecretReference, loadConfig, normalizeBaseUrl, upsertServer } from "./config.ts";
+import {
+  DEFAULT_GLOBAL_CONFIG_PATH,
+  getProjectConfigPath,
+  isSecretReference,
+  isInsecureRemoteBaseUrl,
+  loadConfig,
+  normalizeBaseUrl,
+  readConfigFile,
+  upsertServer,
+} from "./config.ts";
 import { createLifecycle } from "./lifecycle.ts";
 import { formatProviderId } from "./mapper.ts";
 import {
@@ -94,6 +103,30 @@ function isApiProtocol(value: string): value is BasaltApiProtocol {
   return (API_PROTOCOLS as string[]).includes(value);
 }
 
+// Provider IDs are trimmed server names, so names stay URL/shell-safe.
+const SERVER_NAME_RE = /^[A-Za-z0-9._-]+$/;
+
+function isValidServerName(name: string): boolean {
+  return SERVER_NAME_RE.test(name);
+}
+
+function notifyProjectOnlyServer(
+  ctx: PiCommandContext,
+  name: string,
+  options?: BasaltCommandOptions,
+): void {
+  const projectPath = options?.projectPath ?? getProjectConfigPath();
+  notify(ctx,
+    `Server "${name}" is defined in the project config (${projectPath}). Edit that file or move it to ~/.pi/agent/basalt.json.`,
+    "error",
+  );
+}
+
+function isProjectServer(name: string, options?: BasaltCommandOptions): boolean {
+  const projectFile = readConfigFile(options?.projectPath ?? getProjectConfigPath());
+  return projectFile?.servers.some((s) => s.name === name) ?? false;
+}
+
 function scrubSecret(message: string, secret: string | undefined): string {
   if (!secret) return message;
   const trimmed = secret.trim();
@@ -130,9 +163,19 @@ function summarizeRefresh(results: ServerSyncResult[], previous: Map<string, Ser
     };
   }
 
+  // Superseded results belong to older requests that a newer sync replaced;
+  // they are not failures and must not be reported.
+  const current = results.filter((result) => !result.superseded);
+  if (current.length === 0) {
+    return {
+      message: "Server sync was superseded by a newer request.",
+      level: "info",
+    };
+  }
+
   const parts: string[] = [];
   let failed = false;
-  for (const result of results) {
+  for (const result of current) {
     if (!result.ok) {
       failed = true;
       parts.push(formatSyncFailure(result));
@@ -146,7 +189,7 @@ function summarizeRefresh(results: ServerSyncResult[], previous: Map<string, Ser
     const models = `${count} ${count === 1 ? "model" : "models"} available.`;
     parts.push(recovered ? `${name} is back online. ${models}` : `${name}: ${models}`);
   }
-  if (results.some((result) => result.hasStarting)) {
+  if (current.some((result) => result.hasStarting)) {
     parts.push("Some models are still starting; run /basalt refresh when ready.");
   }
 
@@ -194,6 +237,31 @@ async function handleAdd(
     return;
   }
   const name = rawName.trim() || "basalt";
+
+  if (!isValidServerName(name)) {
+    notify(ctx,
+      'Invalid server name: use letters, digits, ".", "_" or "-".',
+      "error",
+    );
+    return;
+  }
+
+  // Adding never overwrites: an existing server (global or project) must be
+  // edited explicitly instead of being replaced with a new entry. Pass an
+  // empty env so the in-memory BASALT_URL fallback does not shadow the name
+  // the user is about to save.
+  const existingConfig = loadConfig({
+    globalPath: options?.globalPath,
+    projectPath: options?.projectPath,
+    env: {},
+  });
+  if (existingConfig.servers.some((s) => s.name.trim() === name)) {
+    notify(ctx,
+      `Server "${name}" already exists. Run /basalt edit ${name} to change it.`,
+      "error",
+    );
+    return;
+  }
 
   const rawUrl = await ctx.ui.input(
     "Server URL (Enter for: http://127.0.0.1:8080)",
@@ -246,11 +314,30 @@ async function handleAdd(
     ...(apiKey ? { apiKey } : {}),
   };
 
+  // Warn before the validation request so credentials are never sent over
+  // plain HTTP before the user has been told.
+  if ((server.apiKey || server.headers) && isInsecureRemoteBaseUrl(baseUrl)) {
+    notify(ctx,
+      `Server "${name}" sends credentials over plain HTTP. Use HTTPS for remote servers.`,
+      "warning",
+    );
+  }
+
   const result = await syncServer(pi, server, state, {
     deferFailure: true,
     env: options?.env,
     fetchImpl: options?.fetchImpl,
   });
+
+  // A newer sync took over while validating: never offer to save a config that
+  // this flow did not actually validate.
+  if (result.superseded) {
+    notify(ctx,
+      `Validation for "${name}" was superseded by a newer sync. Run /basalt add again.`,
+      "info",
+    );
+    return;
+  }
 
   if (!result.ok) {
     const safeError = scrubSecret(result.error ?? "unknown error", apiKey);
@@ -323,6 +410,19 @@ async function handleEdit(
     state.results.get(name)?.server;
   if (!existing) {
     notify(ctx, `Server "${name}" was not found.`, "error");
+    return;
+  }
+
+  // Editing writes the global config, so a project-only server cannot be
+  // changed here: the project file would keep overriding the global entry.
+  // Servers coming only from the BASALT_URL fallback stay editable and become
+  // global entries.
+  const globalFile = readConfigFile(
+    options?.globalPath ?? DEFAULT_GLOBAL_CONFIG_PATH,
+  );
+  const inGlobal = globalFile?.servers.some((s) => s.name === name) ?? false;
+  if (!inGlobal && isProjectServer(name, options)) {
+    notifyProjectOnlyServer(ctx, name, options);
     return;
   }
 
@@ -454,11 +554,30 @@ async function handleEdit(
     delete updated.apiKey;
   }
 
+  // Warn before the validation request so credentials are never sent over
+  // plain HTTP before the user has been told.
+  if ((updated.apiKey || updated.headers) && isInsecureRemoteBaseUrl(baseUrl)) {
+    notify(ctx,
+      `Server "${name}" sends credentials over plain HTTP. Use HTTPS for remote servers.`,
+      "warning",
+    );
+  }
+
   const result = await syncServer(pi, updated, state, {
     deferFailure: true,
     env: options?.env,
     fetchImpl: options?.fetchImpl,
   });
+
+  // A newer sync took over while validating: never offer to save an outdated
+  // configuration or report a false validation failure.
+  if (result.superseded) {
+    notify(ctx,
+      `Validation for "${name}" was superseded by a newer sync. Run /basalt edit ${name} again.`,
+      "info",
+    );
+    return;
+  }
 
   if (!result.ok) {
     let safeError = scrubSecret(result.error ?? "unknown error", nextApiKey);
@@ -524,6 +643,32 @@ async function handleRemove(
       return;
     }
     name = picked;
+  }
+
+  // Removal only touches the global config. A project-only server would stay
+  // defined after unregistration and be re-added by the next sync, so refuse
+  // before asking for confirmation.
+  const globalFile = readConfigFile(
+    options?.globalPath ?? DEFAULT_GLOBAL_CONFIG_PATH,
+  );
+  const inGlobal = globalFile?.servers.some((s) => s.name === name) ?? false;
+  if (!inGlobal) {
+    if (isProjectServer(name, options)) {
+      notifyProjectOnlyServer(ctx, name, options);
+      return;
+    }
+    const merged = loadConfig({
+      globalPath: options?.globalPath,
+      projectPath: options?.projectPath,
+      env: options?.env,
+    });
+    if (merged.servers.some((s) => s.name === name)) {
+      notify(ctx,
+        `Server "${name}" comes from the BASALT_URL environment fallback and cannot be removed from config.`,
+        "error",
+      );
+      return;
+    }
   }
 
   const confirmed = await ctx.ui.confirm(`Remove Basalt server "${name}"?`);
@@ -808,6 +953,15 @@ async function handleModelLifecycle(
   });
   options.onRefresh?.();
 
+  const unloadedTarget = `"${target.server.name}/${target.modelId}"`;
+  if (refreshed.superseded) {
+    notify(ctx,
+      `Unloaded ${unloadedTarget}. A newer sync replaced the refresh; run /basalt refresh to see the updated state.`,
+      "info",
+    );
+    return;
+  }
+
   if (!refreshed.ok) {
     const safeError = scrubSecret(
       refreshed.error ?? "unknown error",
@@ -843,58 +997,74 @@ export function registerBasaltCommand(
     getArgumentCompletions: (prefix) =>
       getBasaltArgumentCompletions(prefix, state, options),
     handler: async (args: string, ctx: PiCommandContext): Promise<void> => {
-      const trimmed = args.trim();
-      const firstSpace = trimmed.search(/\s/);
-      let subcommand = (
-        firstSpace === -1 ? trimmed : trimmed.slice(0, firstSpace)
-      ).toLowerCase();
-      const rest =
-        firstSpace === -1 ? "" : trimmed.slice(firstSpace + 1).trim();
-
-      if (!subcommand && ctx.mode === "tui") {
-        const action = await selectAction(ctx, state);
-        if (!action) return;
-        if (action === "browse") {
-          await handleBrowse(pi, state, ctx, options);
-          return;
-        }
-        subcommand = action;
-      }
-
-      switch (subcommand) {
-        case "":
-        case "list":
-        case "status":
-          notify(ctx, formatServerList(state), "info");
-          return;
-        case "use":
-          await handleUse(pi, state, ctx, rest);
-          return;
-        case "refresh":
-          await handleRefresh(pi, state, ctx, options);
-          return;
-        case "add":
-          await handleAdd(pi, state, ctx, options);
-          return;
-        case "edit":
-          await handleEdit(pi, state, ctx, rest, options);
-          return;
-        case "remove":
-          await handleRemove(pi, state, ctx, rest, options);
-          return;
-        case "load":
-          await handleModelLifecycle(pi, state, ctx, "load", rest, options);
-          return;
-        case "unload":
-          await handleModelLifecycle(pi, state, ctx, "unload", rest, options);
-          return;
-        default:
-          notify(ctx,
-            `Unknown /basalt subcommand "${subcommand}".\n${USAGE_TEXT}`,
-            "warning",
-          );
-          return;
+      try {
+        await dispatchBasaltCommand(pi, state, options, args, ctx);
+      } catch (err) {
+        // Config/IO errors must never reject the handler; Task A guarantees
+        // that config error messages never contain credential values.
+        notify(ctx, `Basalt command failed: ${errorMessage(err)}`, "error");
       }
     },
   });
+}
+
+async function dispatchBasaltCommand(
+  pi: PiExtensionAPI,
+  state: BasaltRuntimeState,
+  options: CommandRuntime,
+  args: string,
+  ctx: PiCommandContext,
+): Promise<void> {
+  const trimmed = args.trim();
+  const firstSpace = trimmed.search(/\s/);
+  let subcommand = (
+    firstSpace === -1 ? trimmed : trimmed.slice(0, firstSpace)
+  ).toLowerCase();
+  const rest =
+    firstSpace === -1 ? "" : trimmed.slice(firstSpace + 1).trim();
+
+  if (!subcommand && ctx.mode === "tui") {
+    const action = await selectAction(ctx, state);
+    if (!action) return;
+    if (action === "browse") {
+      await handleBrowse(pi, state, ctx, options);
+      return;
+    }
+    subcommand = action;
+  }
+
+  switch (subcommand) {
+    case "":
+    case "list":
+    case "status":
+      notify(ctx, formatServerList(state), "info");
+      return;
+    case "use":
+      await handleUse(pi, state, ctx, rest);
+      return;
+    case "refresh":
+      await handleRefresh(pi, state, ctx, options);
+      return;
+    case "add":
+      await handleAdd(pi, state, ctx, options);
+      return;
+    case "edit":
+      await handleEdit(pi, state, ctx, rest, options);
+      return;
+    case "remove":
+      await handleRemove(pi, state, ctx, rest, options);
+      return;
+    case "load":
+      await handleModelLifecycle(pi, state, ctx, "load", rest, options);
+      return;
+    case "unload":
+      await handleModelLifecycle(pi, state, ctx, "unload", rest, options);
+      return;
+    default:
+      notify(ctx,
+        `Unknown /basalt subcommand "${subcommand}".\n${USAGE_TEXT}`,
+        "warning",
+      );
+      return;
+  }
 }

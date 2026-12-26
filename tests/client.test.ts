@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createServer, type Server } from "node:http";
 import { describe, it } from "node:test";
 import {
   BasaltClientError,
@@ -158,6 +159,79 @@ describe("fetchHealth", () => {
       },
     );
   });
+
+  it("classifies timeout errors raised while reading the body as timeout", async () => {
+    const makeResponse = (error: DOMException): Response =>
+      ({
+        ok: true,
+        status: 200,
+        json: async () => {
+          throw error;
+        },
+      }) as unknown as Response;
+
+    for (const name of ["TimeoutError", "AbortError"]) {
+      await assert.rejects(
+        () =>
+          fetchHealth("http://localhost:8080", {
+            timeoutMs: 100,
+            fetchImpl: async () => makeResponse(new DOMException("timed out", name)),
+          }),
+        (err: unknown) => {
+          assert.ok(err instanceof BasaltClientError);
+          assert.equal(err.code, "timeout");
+          return true;
+        },
+      );
+    }
+  });
+});
+
+describe("redirect hardening", () => {
+  it("refuses redirects so credentials never reach the redirect target", async () => {
+    let redirectHits = 0;
+    let targetHits = 0;
+    const server: Server = createServer((req, res) => {
+      // fetchHealth appends /health, so match any path under /redirect.
+      if (req.url?.startsWith("/redirect")) {
+        redirectHits += 1;
+        res.writeHead(302, { Location: "/target" });
+        res.end();
+        return;
+      }
+      if (req.url === "/target") {
+        targetHits += 1;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: "ok" }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    const port = typeof address === "object" && address !== null ? address.port : 0;
+
+    try {
+      await assert.rejects(
+        () =>
+          fetchHealth(`http://127.0.0.1:${port}/redirect`, {
+            fetchImpl: globalThis.fetch,
+          }),
+        (err: unknown) => {
+          assert.ok(err instanceof BasaltClientError);
+          assert.equal(err.code, "network");
+          return true;
+        },
+      );
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+
+    assert.equal(redirectHits, 1);
+    // The redirect target must never be contacted.
+    assert.equal(targetHits, 0);
+  });
 });
 
 describe("fetchModels", () => {
@@ -252,6 +326,110 @@ describe("fetchModels", () => {
       },
     );
   });
+
+  it("resolves header secret references and skips unresolved ones", async () => {
+    let seenHeaders = new Headers();
+
+    await fetchModels(
+      {
+        name: "gpu",
+        baseUrl: "https://gpu.example.com",
+        apiKey: "$TEST_API_KEY",
+        headers: {
+          "X-Token": "$TEST_TOKEN",
+          "X-Missing": "$BASALT_TEST_UNSET_TOKEN",
+          "X-Client": "pi",
+        },
+      },
+      {
+        env: { TEST_API_KEY: "secret-abc", TEST_TOKEN: "hdr-token" },
+        fetchImpl: async (_input, init) => {
+          seenHeaders = new Headers(init?.headers);
+          return jsonResponse({ data: [] });
+        },
+      },
+    );
+
+    assert.equal(seenHeaders.get("authorization"), "Bearer secret-abc");
+    assert.equal(seenHeaders.get("x-token"), "hdr-token");
+    assert.equal(seenHeaders.get("x-client"), "pi");
+    assert.equal(seenHeaders.get("x-missing"), null);
+  });
+
+  it("keeps literal and malformed reference header values as-is", async () => {
+    let seenHeaders = new Headers();
+
+    await fetchModels(
+      {
+        name: "gpu",
+        baseUrl: "https://gpu.example.com",
+        headers: { "X-Weird": "$bad key" },
+      },
+      {
+        env: {},
+        fetchImpl: async (_input, init) => {
+          seenHeaders = new Headers(init?.headers);
+          return jsonResponse({ data: [] });
+        },
+      },
+    );
+
+    assert.equal(seenHeaders.get("x-weird"), "$bad key");
+  });
+
+  it("redacts resolved literal header values from network errors", async () => {
+    const headerSecret = "hdr-literal-secret-123";
+    await assert.rejects(
+      () =>
+        fetchModels(
+          {
+            name: "gpu",
+            baseUrl: "https://gpu.example.com",
+            apiKey: "$TEST_API_KEY",
+            headers: { "X-Token": headerSecret },
+          },
+          {
+            env: { TEST_API_KEY: "secret-abc" },
+            fetchImpl: async () => {
+              throw new Error(`boom ${headerSecret} and secret-abc`);
+            },
+          },
+        ),
+      (err: unknown) => {
+        assert.ok(err instanceof BasaltClientError);
+        assert.equal(err.code, "network");
+        assert.equal(err.message.includes(headerSecret), false);
+        assert.equal(err.message.includes("secret-abc"), false);
+        return true;
+      },
+    );
+  });
+
+  it("does not redact short header values from messages", async () => {
+    await assert.rejects(
+      () =>
+        fetchModels(
+          {
+            name: "gpu",
+            baseUrl: "https://gpu.example.com",
+            apiKey: "$TEST_API_KEY",
+            headers: { "X-Env": "dev" },
+          },
+          {
+            env: { TEST_API_KEY: "secret-abc" },
+            fetchImpl: async () => {
+              throw new Error("device error on dev lane");
+            },
+          },
+        ),
+      (err: unknown) => {
+        assert.ok(err instanceof BasaltClientError);
+        assert.equal(err.code, "network");
+        assert.match(err.message, /device error on dev lane/);
+        return true;
+      },
+    );
+  });
 });
 
 describe("loadModel and unloadModel", () => {
@@ -302,5 +480,35 @@ describe("loadModel and unloadModel", () => {
     assert.equal(seenUrl, "http://localhost:8080/v1/unload");
     assert.deepEqual(JSON.parse(seenBody), {});
     assert.deepEqual(res, { unloaded: true });
+  });
+
+  it("resolves header secret references on load and unload requests", async () => {
+    let seenLoadHeaders = new Headers();
+    let seenUnloadHeaders = new Headers();
+    const serverWithHeaders: BasaltServerConfig = {
+      name: "gpu",
+      baseUrl: "http://localhost:8080/v1",
+      apiKey: "$KEY",
+      headers: { "X-Token": "$HDR_TOKEN" },
+    };
+
+    await loadModel(serverWithHeaders, "qwen-3", {
+      env: { KEY: "tok-1", HDR_TOKEN: "hdr-secret" },
+      fetchImpl: async (_input, init) => {
+        seenLoadHeaders = new Headers(init?.headers);
+        return jsonResponse({ loaded: true });
+      },
+    });
+    await unloadModel(serverWithHeaders, "qwen-3", {
+      env: { KEY: "tok-1", HDR_TOKEN: "hdr-secret" },
+      fetchImpl: async (_input, init) => {
+        seenUnloadHeaders = new Headers(init?.headers);
+        return jsonResponse({ unloaded: true });
+      },
+    });
+
+    assert.equal(seenLoadHeaders.get("x-token"), "hdr-secret");
+    assert.equal(seenLoadHeaders.get("authorization"), "Bearer tok-1");
+    assert.equal(seenUnloadHeaders.get("x-token"), "hdr-secret");
   });
 });

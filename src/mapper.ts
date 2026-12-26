@@ -156,11 +156,92 @@ export function buildThinkingLevelMap(
   return map;
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function asObject(value: unknown): Record<string, unknown> | undefined {
+  return isPlainObject(value) ? value : undefined;
+}
+
+// Non-empty string only; whitespace-only values do not count as present.
+function asNonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() !== "" ? value : undefined;
+}
+
+function asFiniteNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+// Keeps only string entries; non-string junk in arrays is dropped.
+function asStringArray(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  return value.filter((entry): entry is string => typeof entry === "string");
+}
+
+/**
+ * Normalises one untrusted `/v1/models` row into a `BasaltModelRow`.
+ * Returns `null` when the row is not a plain object or has no valid id, so
+ * callers can drop it. All other fields are normalised: wrong types become
+ * missing/defaults instead of throwing later in the mapping pipeline.
+ */
+function normalizeModelRow(value: unknown): BasaltModelRow | null {
+  if (!isPlainObject(value)) return null;
+  const id = asNonEmptyString(value.id);
+  if (id === undefined) return null;
+
+  const row: BasaltModelRow = { id };
+
+  const parent = asNonEmptyString(value.parent);
+  if (parent !== undefined) row.parent = parent;
+
+  const status = asObject(value.status);
+  const statusValue = asNonEmptyString(status?.value) ?? "loaded";
+  const statusError = typeof status?.error === "string" ? status.error : undefined;
+  row.status = statusError === undefined ? { value: statusValue } : { value: statusValue, error: statusError };
+
+  if (value.asleep === true) row.asleep = true;
+
+  const contextLength = asFiniteNumber(value.context_length);
+  if (contextLength !== undefined) row.context_length = contextLength;
+
+  const meta = asObject(value.meta);
+  const nCtx = asFiniteNumber(meta?.n_ctx);
+  if (nCtx !== undefined) row.meta = { n_ctx: nCtx };
+
+  const architecture = asObject(value.architecture);
+  const inputModalities = asStringArray(architecture?.input_modalities)?.map((m) => m.toLowerCase());
+  if (inputModalities !== undefined) {
+    row.architecture = { input_modalities: inputModalities };
+  }
+
+  const reasoning = asObject(value.reasoning);
+  const supportedEfforts = asStringArray(reasoning?.supported_efforts);
+  if (supportedEfforts !== undefined || typeof reasoning?.default_effort === "string") {
+    row.reasoning = {
+      ...(supportedEfforts !== undefined ? { supported_efforts: supportedEfforts } : {}),
+      ...(typeof reasoning?.default_effort === "string"
+        ? { default_effort: reasoning.default_effort }
+        : {}),
+    };
+  }
+
+  const running = asFiniteNumber(value.running);
+  if (running !== undefined) row.running = running;
+  const queued = asFiniteNumber(value.queued);
+  if (queued !== undefined) row.queued = queued;
+
+  return row;
+}
+
 export function mapBasaltModel(
-  row: BasaltModelRow,
+  row: unknown,
   server: BasaltServerConfig,
 ): MappedBasaltModel | null {
-  const status = row.status?.value ?? "loaded";
+  const normalized = normalizeModelRow(row);
+  if (normalized === null) return null;
+
+  const status = normalized.status?.value ?? "loaded";
   if (status === "failed") {
     return null;
   }
@@ -168,18 +249,17 @@ export function mapBasaltModel(
     return null;
   }
 
-  const override = server.modelOverrides?.[row.id];
+  const override = server.modelOverrides?.[normalized.id];
   const contextWindow =
     (override?.contextWindow && override.contextWindow > 0 ? override.contextWindow : undefined) ??
-    (row.context_length && row.context_length > 0 ? row.context_length : undefined) ??
-    (row.meta?.n_ctx && row.meta.n_ctx > 0 ? row.meta.n_ctx : undefined) ??
+    (normalized.context_length && normalized.context_length > 0 ? normalized.context_length : undefined) ??
+    (normalized.meta?.n_ctx && normalized.meta.n_ctx > 0 ? normalized.meta.n_ctx : undefined) ??
     DEFAULT_CONTEXT_WINDOW;
 
   const maxTokens = computeMaxTokens(contextWindow, server.maxTokensCap, override?.maxTokens);
 
-  const rawModalities = (row.architecture?.input_modalities ?? ["text"]).map((m) =>
-    m.toLowerCase(),
-  );
+  // Modalities are already lower-cased strings; unknown entries are ignored.
+  const rawModalities = normalized.architecture?.input_modalities ?? ["text"];
   const hasImage = rawModalities.includes("image");
   const hasVideo = rawModalities.includes("video");
   const input: PiModelInputModality[] = ["text"];
@@ -190,8 +270,8 @@ export function mapBasaltModel(
     input.push("video");
   }
 
-  const supportedEfforts = row.reasoning?.supported_efforts ?? [];
-  const defaultEffort = row.reasoning?.default_effort ?? null;
+  const supportedEfforts = normalized.reasoning?.supported_efforts ?? [];
+  const defaultEffort = normalized.reasoning?.default_effort ?? null;
   const thinkingLevelMap = buildThinkingLevelMap(supportedEfforts);
   const reasoning =
     override?.reasoning !== undefined
@@ -204,9 +284,9 @@ export function mapBasaltModel(
       ? { supportsStore: false, supportsDeveloperRole: true }
       : undefined;
 
-  const asleep = row.asleep === true;
+  const asleep = normalized.asleep === true;
   const config: PiProviderChatModelConfig = {
-    id: row.id,
+    id: normalized.id,
     name:
       override?.name ??
       formatModelDisplayName({
@@ -234,21 +314,21 @@ export function mapBasaltModel(
   }
 
   return {
-    raw: row,
+    raw: normalized,
     config,
     hasVideo,
     hasImage,
     supportedEfforts,
     defaultEffort,
     status,
-    statusError: row.status?.error,
-    asleep: row.asleep === true,
-    parent: row.parent,
+    statusError: normalized.status?.error,
+    asleep,
+    parent: normalized.parent,
   };
 }
 
 export function mapBasaltModels(
-  rows: BasaltModelRow[],
+  rows: unknown[],
   server: BasaltServerConfig,
 ): {
   mapped: MappedBasaltModel[];
@@ -258,13 +338,16 @@ export function mapBasaltModels(
   const mapped: MappedBasaltModel[] = [];
   const skippedFailed: BasaltModelRow[] = [];
 
-  for (const row of rows) {
-    const status = row.status?.value ?? "loaded";
+  for (const entry of rows) {
+    const normalized = normalizeModelRow(entry);
+    // Rows without a plain-object shape or a valid id are dropped silently.
+    if (normalized === null) continue;
+    const status = normalized.status?.value ?? "loaded";
     if (status === "failed") {
-      skippedFailed.push(row);
+      skippedFailed.push(normalized);
       continue;
     }
-    const item = mapBasaltModel(row, server);
+    const item = mapBasaltModel(normalized, server);
     if (item !== null) {
       mapped.push(item);
     }

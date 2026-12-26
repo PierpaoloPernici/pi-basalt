@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import {
   fchmodSync,
   closeSync,
+  fsyncSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -44,12 +45,46 @@ export function normalizeBaseUrl(url: string): string {
     );
   }
 
+  // Embedded credentials (https://user:pass@host) are rejected instead of being
+  // silently dropped, so configured secrets are never lost without an error.
+  if (parsed.username || parsed.password) {
+    throw new Error(
+      "Invalid Basalt base URL: credentials are not allowed in the URL",
+    );
+  }
+
   let pathname = parsed.pathname.replace(/\/+$/, "");
   if (pathname.endsWith("/v1")) {
     pathname = pathname.slice(0, -3).replace(/\/+$/, "");
   }
 
   return `${parsed.origin}${pathname}`;
+}
+
+/**
+ * Returns true when the base URL would send credentials over plain HTTP: the
+ * protocol is http: and the host is not loopback (localhost, *.localhost,
+ * 127.0.0.0/8, ::1). Invalid URLs are treated as safe (false).
+ */
+export function isInsecureRemoteBaseUrl(baseUrl: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(baseUrl.trim());
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:") {
+    return false;
+  }
+  // IPv6 hostnames keep their brackets in URL.hostname.
+  const host = parsed.hostname.toLowerCase().replace(/^\[(.*)\]$/, "$1");
+  if (host === "localhost" || host.endsWith(".localhost")) {
+    return false;
+  }
+  if (/^127\./.test(host) || host === "::1") {
+    return false;
+  }
+  return true;
 }
 
 const EXACT_ENV_BRACED_RE = /^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$/;
@@ -121,7 +156,7 @@ export function resolveSecretValue(
   return trimmed;
 }
 
-function readConfigFile(filePath: string): BasaltConfigFile | null {
+export function readConfigFile(filePath: string): BasaltConfigFile | null {
   let raw: string;
   try {
     raw = readFileSync(filePath, "utf8");
@@ -154,6 +189,9 @@ function readConfigFile(filePath: string): BasaltConfigFile | null {
   }
 
   const servers: BasaltServerConfig[] = [];
+  // Provider IDs are trimmed, so names that differ only by surrounding
+  // whitespace would collapse onto the same provider ID within one file.
+  const seenNames = new Map<string, number>();
   for (let i = 0; i < record.servers.length; i++) {
     const item = record.servers[i];
     if (typeof item !== "object" || item === null || Array.isArray(item)) {
@@ -166,6 +204,81 @@ function readConfigFile(filePath: string): BasaltConfigFile | null {
       throw new Error(
         `Invalid Basalt config file (${filePath}): servers[${i}].name must be a non-empty string`,
       );
+    }
+    const trimmedName = server.name.trim();
+    const previousIndex = seenNames.get(trimmedName);
+    if (previousIndex !== undefined) {
+      throw new Error(
+        `Invalid Basalt config file (${filePath}): servers[${i}].name conflicts with servers[${previousIndex}].name`,
+      );
+    }
+    seenNames.set(trimmedName, i);
+    // baseUrl is optional on project entries that only override global fields,
+    // but when present it must normalize cleanly. Error messages never echo it.
+    if (Object.hasOwn(server, "baseUrl")) {
+      if (typeof server.baseUrl !== "string" || !server.baseUrl.trim()) {
+        throw new Error(
+          `Invalid Basalt config file (${filePath}): servers[${i}].baseUrl must be a non-empty string`,
+        );
+      }
+      try {
+        normalizeBaseUrl(server.baseUrl);
+      } catch {
+        throw new Error(
+          `Invalid Basalt config file (${filePath}): servers[${i}].baseUrl is not a valid http(s) URL`,
+        );
+      }
+    }
+    if (server.maxTokensCap !== undefined &&
+      (!Number.isSafeInteger(server.maxTokensCap) || server.maxTokensCap < 1)) {
+      throw new Error(
+        `Invalid Basalt config file (${filePath}): servers[${i}].maxTokensCap must be a positive integer`,
+      );
+    }
+    if (server.timeoutMs !== undefined &&
+      (!Number.isInteger(server.timeoutMs) || server.timeoutMs < 1 || server.timeoutMs > 2_147_483_647)) {
+      throw new Error(
+        `Invalid Basalt config file (${filePath}): servers[${i}].timeoutMs must be an integer between 1 and 2147483647`,
+      );
+    }
+    if (server.enabled !== undefined && typeof server.enabled !== "boolean") {
+      throw new Error(
+        `Invalid Basalt config file (${filePath}): servers[${i}].enabled must be a boolean`,
+      );
+    }
+    if (Object.hasOwn(server, "modelOverrides")) {
+      const overrides: unknown = server.modelOverrides;
+      if (typeof overrides !== "object" || overrides === null || Array.isArray(overrides)) {
+        throw new Error(
+          `Invalid Basalt config file (${filePath}): servers[${i}].modelOverrides must be an object of model override entries`,
+        );
+      }
+      for (const [modelId, entry] of Object.entries(overrides as Record<string, unknown>)) {
+        if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+          throw new Error(
+            `Invalid Basalt config file (${filePath}): servers[${i}].modelOverrides.${modelId} must be an object`,
+          );
+        }
+        const override = entry as Record<string, unknown>;
+        for (const field of ["maxTokens", "contextWindow"] as const) {
+          const value = override[field];
+          if (value !== undefined && (!Number.isInteger(value) || value < 1)) {
+            throw new Error(
+              `Invalid Basalt config file (${filePath}): servers[${i}].modelOverrides.${modelId}.${field} must be a positive integer`,
+            );
+          }
+        }
+        if (override.reasoning !== undefined && typeof override.reasoning !== "boolean") {
+          throw new Error(
+            `Invalid Basalt config file (${filePath}): servers[${i}].modelOverrides.${modelId}.reasoning must be a boolean`,
+          );
+        }
+        if (override.name !== undefined && typeof override.name !== "string") {
+          throw new Error(
+            `Invalid Basalt config file (${filePath}): servers[${i}].modelOverrides.${modelId}.name must be a string`,
+          );
+        }
+      }
     }
     if (server.loadOnSelect !== undefined && !["ask", "always", "lazy"].includes(server.loadOnSelect)) {
       throw new Error(`Invalid servers[${i}].loadOnSelect in ${filePath}. Expected ask, always or lazy.`);
@@ -282,21 +395,57 @@ export function saveGlobalConfig(
     dir,
     `.${path.basename(target)}.${process.pid}.${randomUUID()}.tmp`,
   );
+  // Keep additional top-level keys the user may have added to the file;
+  // "servers" always comes from the argument. Spreading config preserves any
+  // toJSON/serialization behaviour the caller relies on.
+  const preserved = readUnknownTopLevelKeys(target);
+  const payload = { ...config, ...preserved, servers: config.servers };
   let created = false;
   try {
     const fd = openSync(tmpPath, "wx", 0o600);
     created = true;
     try {
       fchmodSync(fd, 0o600);
-      writeFileSync(fd, JSON.stringify(config, null, 2) + "\n", "utf8");
+      writeFileSync(fd, JSON.stringify(payload, null, 2) + "\n", "utf8");
+      fsyncSync(fd);
     } finally {
       closeSync(fd);
     }
     renameSync(tmpPath, target);
   } catch {
-    if (created) rmSync(tmpPath, { force: true });
+    // Cleanup must never mask the safe write-failure error below.
+    if (created) {
+      try {
+        rmSync(tmpPath, { force: true });
+      } catch {
+        // Ignore cleanup failures.
+      }
+    }
     throw new Error(`Failed to write Basalt config file: ${target}`);
   }
+}
+
+/**
+ * Reads the target config file and returns all top-level keys except
+ * "servers". Missing, unreadable or malformed files simply preserve nothing.
+ */
+function readUnknownTopLevelKeys(filePath: string): Record<string, unknown> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(filePath, "utf8"));
+  } catch {
+    return {};
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return {};
+  }
+  const extras: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+    if (key !== "servers") {
+      extras[key] = value;
+    }
+  }
+  return extras;
 }
 
 export function upsertServer(

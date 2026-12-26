@@ -179,6 +179,8 @@ export interface ServerSyncResult {
   syncToken?: symbol;
   server: BasaltServerConfig;
   ok: boolean;
+  /** True when a newer sync/removal disabled this request: not a failure. */
+  superseded?: boolean;
   error?: string;
   errorCode?: BasaltClientErrorCode;
   latencyMs: number;
@@ -191,6 +193,8 @@ export interface ServerSyncResult {
 
 export interface BasaltRuntimeState {
   syncTokens?: Map<string, symbol>;
+  /** Last registered configuration digest (SHA-256) per provider ID, to skip unchanged re-registration. */
+  providerSignatures?: Map<string, string>;
   results: Map<string, ServerSyncResult>;
   registeredProviders: Set<string>;
 }

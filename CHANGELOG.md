@@ -6,11 +6,28 @@
 
 - Keep literal API keys hidden in edit prompts and errors, including keys beginning with a dollar sign.
 - Save configuration atomically with mode `0600` and reject invalid API key and header types without printing their values.
+- Never follow HTTP redirects on server requests, so configured header secrets cannot leak to a redirect target.
+- Resolve `$ENV_VAR` / `!command` references in `headers` values and redact literal header secrets from error messages.
+- Reject base URLs that embed credentials instead of silently dropping them, and warn about plain `http://` credentials for remote hosts before any validation request is sent.
+- Validate `baseUrl`, duplicate server names, `maxTokensCap`, `timeoutMs`, `enabled` and `modelOverrides` when reading config files.
+- Store only a SHA-256 digest of the last registered provider config in runtime state instead of a copy of its credentials.
 
 ### Fixed
 
 - Ignore outdated sync responses after a newer sync, removal or disablement.
 - Track model loads by endpoint and apply the load deadline across requests and readiness checks.
+- Report a timeout that fires while reading a response body as a timeout instead of invalid JSON.
+- Refuse `/basalt add` for an existing server name instead of overwriting its settings and credentials, and reject invalid server names.
+- Refuse `/basalt edit` and `/basalt remove` for project-only servers instead of writing a shadowed global duplicate or reporting "not found".
+- Report superseded refreshes neutrally and stay quiet when a background load is superseded, instead of showing a false failure or readiness warning; stale requests that fail after a newer sync are marked superseded too, and `/basalt add`, `/basalt edit` and `/basalt unload` report a superseded validation/refresh neutrally instead of offering to save outdated settings or showing an error.
+- Fsync config writes before rename, preserve unknown top-level config keys, and never mask write-failure errors during temp-file cleanup.
+- Normalise or drop malformed `/v1/models` rows instead of throwing during mapping.
+- Report command errors such as invalid config files as notifications instead of rejecting the command handler.
+
+### Added
+
+- Skip re-registering a Pi provider when discovery returns an identical provider config and model list.
+- Require Node `>=22.18` in `engines`, add `npm run test:coverage` and `npm run pack:check`, and run tests plus tarball content verification (required files present, tests and unused SVG assets excluded) in GitHub Actions on Node 22 and 24.
 
 ## [0.2.0] - 2026-12-26
 

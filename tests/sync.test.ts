@@ -264,6 +264,54 @@ describe("sync", () => {
 describe("overlapping syncs", () => {
   const server = { name: "gpu", baseUrl: "http://localhost" };
 
+  it("marks a stale discovery as superseded instead of failing", async () => {
+    const { pi, registered, unregisterCalls } = createMockPi();
+    const state = createRuntimeState();
+    let finish!: (response: Response) => void;
+    const pending = syncServer(pi, server, state, {
+      fetchImpl: () => new Promise<Response>((resolve) => { finish = resolve; }),
+    });
+    const latest = await syncServer(pi, server, state, {
+      fetchImpl: async () => jsonResponse({ data: [{ id: "new" }] }),
+    });
+    finish(jsonResponse({ data: [{ id: "old" }] }));
+    const stale = await pending;
+
+    assert.equal(stale.ok, false);
+    assert.equal(stale.superseded, true);
+    assert.equal(stale.error, "Sync superseded");
+    assert.equal(state.results.get(server.name), latest);
+
+    // A superseded result must never unregister the newer provider or
+    // replace its result.
+    recordSyncFailure(pi, state, stale);
+    assert.equal(state.results.get(server.name), latest);
+    assert.deepEqual(unregisterCalls, []);
+    assert.ok(registered.has(server.name));
+  });
+
+  it("marks a stale failure as superseded too", async () => {
+    const { pi, registered } = createMockPi();
+    const state = createRuntimeState();
+    let fail!: (error: unknown) => void;
+    const pending = syncServer(pi, server, state, {
+      fetchImpl: () => new Promise<Response>((_resolve, reject) => { fail = reject; }),
+    });
+    const latest = await syncServer(pi, server, state, {
+      fetchImpl: async () => jsonResponse({ data: [{ id: "new" }] }),
+    });
+    fail(new TypeError("fetch failed"));
+    const stale = await pending;
+
+    assert.equal(stale.ok, false);
+    assert.equal(stale.superseded, true);
+    assert.equal(stale.error, "Sync superseded");
+    assert.equal(state.results.get(server.name), latest);
+    recordSyncFailure(pi, state, stale);
+    assert.equal(state.results.get(server.name), latest);
+    assert.ok(registered.has(server.name));
+  });
+
   it("ignores an older failure after a successful refresh", async () => {
     const { pi, registered } = createMockPi();
     const state = createRuntimeState();
@@ -301,4 +349,110 @@ describe("overlapping syncs", () => {
       assert.equal(state.results.size, 0);
     });
   }
+});
+
+describe("provider registration signatures", () => {
+  it("skips registerProvider when the server config and models are unchanged", async () => {
+    const mock = createMockPi();
+    const state = createRuntimeState();
+    const gpu: BasaltServerConfig = { name: "gpu", baseUrl: "http://gpu:8080" };
+    const sameModels = async () => jsonResponse({ data: [{ id: "m1" }] });
+
+    const first = await syncServer(mock.pi, gpu, state, { fetchImpl: sameModels });
+    assert.equal(first.ok, true);
+    assert.equal(mock.registerCalls.length, 1);
+
+    // Identical config and models: registration is skipped.
+    const second = await syncServer(mock.pi, gpu, state, { fetchImpl: sameModels });
+    assert.equal(second.ok, true);
+    assert.equal(mock.registerCalls.length, 1);
+
+    // Changed models: the provider is registered again.
+    await syncServer(mock.pi, gpu, state, {
+      fetchImpl: async () => jsonResponse({ data: [{ id: "m1" }, { id: "m2" }] }),
+    });
+    assert.equal(mock.registerCalls.length, 2);
+
+    // Changed server fields with identical models: registered again.
+    await syncServer(mock.pi, { ...gpu, baseUrl: "http://gpu2:8080" }, state, {
+      fetchImpl: sameModels,
+    });
+    assert.equal(mock.registerCalls.length, 3);
+  });
+
+  it("stores only a digest of the provider config, never credentials", async () => {
+    const mock = createMockPi();
+    const state = createRuntimeState();
+    const gpu: BasaltServerConfig = {
+      name: "gpu",
+      baseUrl: "http://gpu:8080",
+      apiKey: "super-secret-api-key",
+      headers: { "X-Token": "super-secret-header" },
+    };
+    await syncServer(mock.pi, gpu, state, {
+      fetchImpl: async () => jsonResponse({ data: [{ id: "m1" }] }),
+    });
+    const signature = state.providerSignatures?.get("gpu") ?? "";
+    assert.match(signature, /^[0-9a-f]{64}$/);
+    assert.equal(signature.includes("super-secret"), false);
+  });
+
+  it("re-registers after a failure even when the discovered models are unchanged", async () => {
+    const mock = createMockPi();
+    const state = createRuntimeState();
+    const gpu: BasaltServerConfig = { name: "gpu", baseUrl: "http://gpu:8080" };
+    const models = async () => jsonResponse({ data: [{ id: "m1" }] });
+
+    await syncServer(mock.pi, gpu, state, { fetchImpl: models });
+    assert.equal(mock.registerCalls.length, 1);
+
+    await syncServer(mock.pi, gpu, state, {
+      fetchImpl: async () => {
+        throw new TypeError("fetch failed");
+      },
+    });
+    assert.deepEqual(mock.unregisterCalls, ["gpu"]);
+    assert.equal(state.providerSignatures?.has("gpu"), false);
+
+    // The stored signature was dropped on failure, so recovery registers again.
+    await syncServer(mock.pi, gpu, state, { fetchImpl: models });
+    assert.equal(mock.registerCalls.length, 2);
+    assert.ok(mock.registered.has("gpu"));
+  });
+
+  it("drops stored signatures when providers are removed or disabled", async () => {
+    const mock = createMockPi();
+    const state = createRuntimeState();
+    const tmp = makeTempConfigPath();
+    tempDirs.push(tmp.dir);
+    writeConfig(tmp.globalPath, {
+      servers: [
+        { name: "keep", baseUrl: "http://keep:8080" },
+        { name: "drop", baseUrl: "http://drop:8080" },
+      ],
+    });
+    const fetchImpl: typeof fetch = async () => jsonResponse({ data: [{ id: "m" }] });
+
+    await syncAllServers(mock.pi, state, {
+      globalPath: tmp.globalPath,
+      projectPath: tmp.projectPath,
+      fetchImpl,
+    });
+    assert.equal(state.providerSignatures?.size, 2);
+
+    // Removal drops the signature.
+    removeAndUnregisterServer(mock.pi, "drop", state, tmp.globalPath);
+    assert.equal(state.providerSignatures?.has("drop"), false);
+
+    // Stale cleanup drops signatures of removed servers.
+    writeConfig(tmp.globalPath, {
+      servers: [{ name: "keep", baseUrl: "http://keep:8080" }],
+    });
+    await syncAllServers(mock.pi, state, {
+      globalPath: tmp.globalPath,
+      projectPath: tmp.projectPath,
+      fetchImpl,
+    });
+    assert.deepEqual(Array.from(state.providerSignatures?.keys() ?? []), ["keep"]);
+  });
 });

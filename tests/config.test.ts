@@ -15,8 +15,10 @@ import { describe, it } from "node:test";
 import {
   DEFAULT_GLOBAL_CONFIG_PATH,
   getProjectConfigPath,
+  isInsecureRemoteBaseUrl,
   loadConfig,
   normalizeBaseUrl,
+  readConfigFile,
   removeServer,
   resolveSecretValue,
   saveGlobalConfig,
@@ -91,6 +93,47 @@ describe("normalizeBaseUrl", () => {
     assert.throws(() => normalizeBaseUrl("not-a-url"));
     assert.throws(() => normalizeBaseUrl("ftp://gpu.example.com"));
     assert.throws(() => normalizeBaseUrl("file:///tmp/socket"));
+  });
+
+  it("rejects URLs with embedded credentials instead of dropping them", () => {
+    assert.throws(
+      () => normalizeBaseUrl("https://user:pass@gpu.example.com"),
+      /credentials are not allowed in the URL/,
+    );
+    assert.throws(
+      () => normalizeBaseUrl("http://user@gpu.example.com:8080/v1"),
+      /credentials are not allowed in the URL/,
+    );
+    // Clean URLs still work and keep normalisation behaviour.
+    assert.equal(
+      normalizeBaseUrl("https://gpu.example.com/basalt/v1/"),
+      "https://gpu.example.com/basalt",
+    );
+  });
+});
+
+describe("isInsecureRemoteBaseUrl", () => {
+  it("treats plain-HTTP non-loopback URLs as insecure", () => {
+    assert.equal(isInsecureRemoteBaseUrl("http://gpu.example"), true);
+    assert.equal(isInsecureRemoteBaseUrl("http://gpu.example.com:8080/v1"), true);
+    assert.equal(isInsecureRemoteBaseUrl("http://10.0.0.5:8080"), true);
+    assert.equal(isInsecureRemoteBaseUrl("http://0.0.0.0:8080"), true);
+  });
+
+  it("treats loopback hosts as secure", () => {
+    assert.equal(isInsecureRemoteBaseUrl("http://localhost:8080"), false);
+    assert.equal(isInsecureRemoteBaseUrl("http://sub.localhost"), false);
+    assert.equal(isInsecureRemoteBaseUrl("http://127.0.0.1:9000"), false);
+    assert.equal(isInsecureRemoteBaseUrl("http://127.9.9.9"), false);
+    assert.equal(isInsecureRemoteBaseUrl("http://[::1]:8080"), false);
+    assert.equal(isInsecureRemoteBaseUrl("http://::1"), false);
+  });
+
+  it("treats https and invalid URLs as not insecure", () => {
+    assert.equal(isInsecureRemoteBaseUrl("https://gpu.example"), false);
+    assert.equal(isInsecureRemoteBaseUrl("ftp://gpu.example"), false);
+    assert.equal(isInsecureRemoteBaseUrl("not-a-url"), false);
+    assert.equal(isInsecureRemoteBaseUrl(""), false);
   });
 });
 
@@ -328,6 +371,123 @@ describe("loadConfig", () => {
   });
 });
 
+describe("readConfigFile validation", () => {
+  it("returns null for missing files and parses valid files", () => {
+    withTempDir((dir) => {
+      const missing = path.join(dir, "none.json");
+      assert.equal(readConfigFile(missing), null);
+
+      const globalPath = path.join(dir, "global.json");
+      const server: BasaltServerConfig = {
+        name: "gpu",
+        baseUrl: "https://gpu.example",
+        apiKey: "$GPU_KEY",
+      };
+      saveGlobalConfig({ servers: [server] }, globalPath);
+      assert.deepEqual(readConfigFile(globalPath), { servers: [server] });
+    });
+  });
+
+  it("rejects missing, empty or malformed baseUrl values", () => {
+    withTempDir((dir) => {
+      const globalPath = path.join(dir, "global.json");
+      for (const baseUrl of ["", "   ", 42, null, "not-a-url", "ftp://gpu.example"]) {
+        writeFileSync(globalPath, JSON.stringify({
+          servers: [{ name: "gpu", baseUrl }],
+        }));
+        assert.throws(() => readConfigFile(globalPath), (error) => {
+          assert.ok(error instanceof Error);
+          assert.match(error.message, /servers\[0\]\.baseUrl/);
+          return true;
+        });
+      }
+      // baseUrl is optional for project-only overrides of global entries.
+      writeFileSync(globalPath, JSON.stringify({ servers: [{ name: "gpu" }] }));
+      assert.deepEqual(readConfigFile(globalPath)?.servers, [{ name: "gpu" }]);
+    });
+  });
+
+  it("rejects duplicate server names and names colliding after trim", () => {
+    withTempDir((dir) => {
+      const globalPath = path.join(dir, "global.json");
+      writeFileSync(globalPath, JSON.stringify({
+        servers: [
+          { name: "gpu", baseUrl: "http://a:8080" },
+          { name: "gpu", baseUrl: "http://b:8080" },
+        ],
+      }));
+      assert.throws(
+        () => readConfigFile(globalPath),
+        /servers\[1\]\.name conflicts with servers\[0\]\.name/,
+      );
+
+      writeFileSync(globalPath, JSON.stringify({
+        servers: [
+          { name: " gpu ", baseUrl: "http://a:8080" },
+          { name: "gpu", baseUrl: "http://b:8080" },
+        ],
+      }));
+      assert.throws(
+        () => readConfigFile(globalPath),
+        /servers\[1\]\.name conflicts with servers\[0\]\.name/,
+      );
+    });
+  });
+
+  it("rejects invalid optional field types without echoing values", () => {
+    withTempDir((dir) => {
+      const globalPath = path.join(dir, "global.json");
+      const read = (server: Record<string, unknown>) => {
+        writeFileSync(globalPath, JSON.stringify({ servers: [{ name: "gpu", baseUrl: "https://gpu.example", ...server }] }));
+        return readConfigFile(globalPath);
+      };
+
+      for (const maxTokensCap of [0, -3, 1.5, "4096"]) {
+        assert.throws(() => read({ maxTokensCap }), /maxTokensCap must be a positive integer/);
+      }
+      for (const timeoutMs of [0, -1, 1.2, 2_147_483_648, "5000"]) {
+        assert.throws(() => read({ timeoutMs }), /timeoutMs must be an integer between 1 and 2147483647/);
+      }
+      for (const enabled of ["yes", 1, null]) {
+        assert.throws(() => read({ enabled }), /enabled must be a boolean/);
+      }
+      for (const modelOverrides of [
+        "nope",
+        ["x"],
+        { qwen: 5 },
+        { qwen: { maxTokens: 0 } },
+        { qwen: { contextWindow: -1 } },
+        { qwen: { reasoning: "yes" } },
+        { qwen: { name: 7 } },
+      ]) {
+        assert.throws(() => read({ modelOverrides }), /modelOverrides/);
+      }
+    });
+  });
+
+  it("accepts fully specified valid server entries", () => {
+    withTempDir((dir) => {
+      const globalPath = path.join(dir, "global.json");
+      const server = {
+        name: "gpu",
+        baseUrl: "https://gpu.example/v1",
+        apiKey: "$GPU_KEY",
+        headers: { "X-Token": "$GPU_TOKEN" },
+        enabled: true,
+        maxTokensCap: 4096,
+        timeoutMs: 5000,
+        loadOnSelect: "lazy",
+        loadTimeoutMs: 180000,
+        modelOverrides: {
+          "qwen-3": { maxTokens: 1000, contextWindow: 32_000, reasoning: true, name: "Qwen 3" },
+        },
+      };
+      writeFileSync(globalPath, JSON.stringify({ servers: [server] }));
+      assert.deepEqual(readConfigFile(globalPath), { servers: [server] });
+    });
+  });
+});
+
 describe("saveGlobalConfig, upsertServer, removeServer", () => {
   it("creates parent directories and sets 0o600 permissions", () => {
     withTempDir((dir) => {
@@ -505,6 +665,45 @@ describe("atomic saveGlobalConfig", () => {
         "gpu",
         "beta",
       ]);
+    });
+  });
+
+  it("preserves unknown top-level keys across saves", () => {
+    withTempDir((dir) => {
+      const globalPath = path.join(dir, "basalt.json");
+      writeFileSync(globalPath, JSON.stringify({
+        servers: [{ name: "old", baseUrl: "http://old:8080" }],
+        schemaVersion: 2,
+        custom: { theme: "dark" },
+      }));
+
+      upsertServer({ name: "gpu", baseUrl: "https://gpu.example" }, globalPath);
+      const saved = JSON.parse(readFileSync(globalPath, "utf8")) as Record<string, unknown>;
+      assert.deepEqual(saved.servers, [
+        { name: "old", baseUrl: "http://old:8080" },
+        { name: "gpu", baseUrl: "https://gpu.example" },
+      ]);
+      assert.equal(saved.schemaVersion, 2);
+      assert.deepEqual(saved.custom, { theme: "dark" });
+
+      // Later saves keep preserving them; "servers" always comes from the argument.
+      saveGlobalConfig({ servers: [] }, globalPath);
+      const again = JSON.parse(readFileSync(globalPath, "utf8")) as Record<string, unknown>;
+      assert.deepEqual(again.servers, []);
+      assert.equal(again.schemaVersion, 2);
+      assert.deepEqual(again.custom, { theme: "dark" });
+      assert.deepEqual(readdirSync(dir), ["basalt.json"]);
+    });
+  });
+
+  it("ignores malformed existing files when preserving unknown keys", () => {
+    withTempDir((dir) => {
+      const globalPath = path.join(dir, "basalt.json");
+      writeFileSync(globalPath, "{ not json");
+      saveGlobalConfig({ servers: [{ name: "gpu", baseUrl: "https://gpu.example" }] }, globalPath);
+      assert.deepEqual(JSON.parse(readFileSync(globalPath, "utf8")), {
+        servers: [{ name: "gpu", baseUrl: "https://gpu.example" }],
+      });
     });
   });
 

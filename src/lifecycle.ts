@@ -94,6 +94,9 @@ export function createLifecycle(
           const latest = state.results.get(name)?.server ?? server;
           const result = await syncServer(pi, latest, state, { ...request, deferFailure: true });
           if (!active()) return;
+          // A newer sync (refresh, add/edit or another load) took over the
+          // server state: stay quiet instead of warning about readiness.
+          if (result.superseded) return;
           if (expired() || !result.ok) break;
           const phase = statusOf([...result.models.map((m) => m.raw), ...result.skippedFailed], base, id);
           if (phase === "unknown") break;

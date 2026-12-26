@@ -336,6 +336,133 @@ describe("mapBasaltModels", () => {
   });
 });
 
+describe("defensive model row mapping", () => {
+  it("drops rows that are not plain objects or have no valid id", () => {
+    assert.equal(mapBasaltModel(undefined, baseServer), null);
+    assert.equal(mapBasaltModel(null, baseServer), null);
+    assert.equal(mapBasaltModel("qwen", baseServer), null);
+    assert.equal(mapBasaltModel(42, baseServer), null);
+    assert.equal(mapBasaltModel([], baseServer), null);
+    assert.equal(mapBasaltModel({}, baseServer), null);
+    assert.equal(mapBasaltModel({ id: "" }, baseServer), null);
+    assert.equal(mapBasaltModel({ id: "   " }, baseServer), null);
+    assert.equal(mapBasaltModel({ id: 7 }, baseServer), null);
+    assert.equal(mapBasaltModel({ id: { name: "qwen" } }, baseServer), null);
+  });
+
+  it("never throws on malformed field types and falls back to defaults", () => {
+    const mapped = mapBasaltModel(
+      {
+        id: "junky",
+        status: { value: 5, error: { message: "oops" } },
+        asleep: "yes",
+        parent: 12,
+        context_length: "16384",
+        meta: { n_ctx: "65536" },
+        architecture: { input_modalities: ["IMAGE", 3, null, "video"] },
+        reasoning: { supported_efforts: "high", default_effort: 2 },
+        running: "3",
+        queued: Number.NaN,
+      },
+      baseServer,
+    );
+    assert.ok(mapped);
+    assert.equal(mapped.status, "loaded");
+    assert.equal(mapped.statusError, undefined);
+    assert.equal(mapped.asleep, false);
+    assert.equal(mapped.parent, undefined);
+    assert.equal(mapped.config.id, "junky");
+    assert.equal(mapped.config.contextWindow, DEFAULT_CONTEXT_WINDOW);
+    assert.equal(mapped.config.maxTokens, computeMaxTokens(DEFAULT_CONTEXT_WINDOW));
+    assert.deepEqual(mapped.supportedEfforts, []);
+    assert.equal(mapped.defaultEffort, null);
+    assert.equal(mapped.config.reasoning, false);
+    // Non-string modality entries are dropped; the string ones still count.
+    assert.equal(mapped.hasImage, true);
+    assert.equal(mapped.hasVideo, true);
+    assert.deepEqual(mapped.config.input, ["text", "image"]);
+    // Wrongly typed numbers never reach the raw row.
+    assert.equal(mapped.raw.running, undefined);
+    assert.equal(mapped.raw.queued, undefined);
+    assert.equal(mapped.raw.context_length, undefined);
+  });
+
+  it("normalises non-iterable reasoning and status fields without throwing", () => {
+    const mapped = mapBasaltModel(
+      {
+        id: "odd-reasoning",
+        status: { value: "  ", error: 9 },
+        reasoning: { supported_efforts: 123, default_effort: null },
+      },
+      baseServer,
+    );
+    assert.ok(mapped);
+    assert.equal(mapped.status, "loaded");
+    assert.equal(mapped.statusError, undefined);
+    assert.deepEqual(mapped.supportedEfforts, []);
+    assert.equal(mapped.defaultEffort, null);
+
+    const iterated = mapBasaltModel(
+      { id: "mixed", reasoning: { supported_efforts: ["high", 4, null, "low"] } },
+      baseServer,
+    );
+    assert.ok(iterated);
+    assert.deepEqual(iterated.supportedEfforts, ["high", "low"]);
+    assert.equal(iterated.config.reasoning, true);
+  });
+
+  it("keeps valid nested values: finite numbers, asleep, parent, modalities", () => {
+    const mapped = mapBasaltModel(
+      {
+        id: "valid",
+        parent: "base-model",
+        asleep: true,
+        context_length: 8192,
+        meta: { n_ctx: 4096 },
+        architecture: { input_modalities: ["Text", "IMAGE"] },
+        reasoning: { supported_efforts: ["none"], default_effort: "none" },
+        running: 2,
+        queued: 0,
+      },
+      baseServer,
+    );
+    assert.ok(mapped);
+    assert.equal(mapped.parent, "base-model");
+    assert.equal(mapped.asleep, true);
+    assert.equal(mapped.config.contextWindow, 8192);
+    assert.equal(mapped.defaultEffort, "none");
+    assert.equal(mapped.raw.running, 2);
+    assert.equal(mapped.raw.queued, 0);
+    assert.equal(mapped.raw.meta?.n_ctx, 4096);
+    assert.deepEqual(mapped.raw.architecture?.input_modalities, ["text", "image"]);
+  });
+
+  it("mapBasaltModels drops malformed rows and keeps skippedFailed to valid ids only", () => {
+    const res = mapBasaltModels(
+      [
+        { id: "ok" },
+        "garbage",
+        null,
+        42,
+        { id: "bad", status: { value: "failed", error: "boom" } },
+        { status: { value: "failed" } },
+        { id: "", status: { value: "failed" } },
+        { id: "parked", status: { value: "unloaded" } },
+      ],
+      { ...baseServer, includeUnloaded: false },
+    );
+    assert.deepEqual(
+      res.mapped.map((m) => m.config.id),
+      ["ok"],
+    );
+    assert.deepEqual(
+      res.skippedFailed.map((m) => m.id),
+      ["bad"],
+    );
+    assert.equal(res.hasStarting, false);
+  });
+});
+
 describe("buildProviderConfig", () => {
   it("builds URLs for all 3 API protocols and sets authHeader correctly", () => {
     const mapped = mapBasaltModels([{ id: "m1" }], baseServer).mapped;
