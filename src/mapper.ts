@@ -231,6 +231,9 @@ function normalizeModelRow(value: unknown): BasaltModelRow | null {
   const queued = asFiniteNumber(value.queued);
   if (queued !== undefined) row.queued = queued;
 
+  const parkedMib = asFiniteNumber(value.parked_mib);
+  if (parkedMib !== undefined) row.parked_mib = parkedMib;
+
   return row;
 }
 

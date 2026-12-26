@@ -363,6 +363,7 @@ describe("defensive model row mapping", () => {
         reasoning: { supported_efforts: "high", default_effort: 2 },
         running: "3",
         queued: Number.NaN,
+        parked_mib: "512",
       },
       baseServer,
     );
@@ -384,6 +385,7 @@ describe("defensive model row mapping", () => {
     // Wrongly typed numbers never reach the raw row.
     assert.equal(mapped.raw.running, undefined);
     assert.equal(mapped.raw.queued, undefined);
+    assert.equal(mapped.raw.parked_mib, undefined);
     assert.equal(mapped.raw.context_length, undefined);
   });
 
@@ -423,6 +425,7 @@ describe("defensive model row mapping", () => {
         reasoning: { supported_efforts: ["none"], default_effort: "none" },
         running: 2,
         queued: 0,
+        parked_mib: 1536,
       },
       baseServer,
     );
@@ -433,6 +436,7 @@ describe("defensive model row mapping", () => {
     assert.equal(mapped.defaultEffort, "none");
     assert.equal(mapped.raw.running, 2);
     assert.equal(mapped.raw.queued, 0);
+    assert.equal(mapped.raw.parked_mib, 1536);
     assert.equal(mapped.raw.meta?.n_ctx, 4096);
     assert.deepEqual(mapped.raw.architecture?.input_modalities, ["text", "image"]);
   });

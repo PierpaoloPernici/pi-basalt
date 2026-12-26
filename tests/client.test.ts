@@ -8,6 +8,7 @@ import {
   BasaltClientError,
   buildAuthHeaders,
   fetchHealth,
+  fetchMetrics,
   fetchModels,
   loadModel,
   unloadModel,
@@ -645,6 +646,203 @@ describe("fetchModels", () => {
         return true;
       },
     );
+  });
+});
+
+describe("fetchMetrics", () => {
+  const server: BasaltServerConfig = {
+    name: "gpu",
+    baseUrl: "https://gpu.example.com/proxy/v1/",
+    apiKey: "$TEST_API_KEY",
+  };
+
+  it("GETs /metrics and parses the JSON body", async () => {
+    let seenUrl = "";
+    let seenMethod = "";
+    const payload = {
+      vram: { total: 24576 },
+      machine: {
+        gpu: {
+          name: "RTX 4090",
+          used_mib: 1024,
+          total_mib: 24576,
+          util_pct: 35,
+          temp_c: 61,
+          power_w: 120.5,
+        },
+      },
+    };
+
+    const result = await fetchMetrics(server, {
+      env: { TEST_API_KEY: "secret-abc" },
+      fetchImpl: async (input, init) => {
+        seenUrl = String(input);
+        seenMethod = init?.method ?? "";
+        return jsonResponse(payload);
+      },
+    });
+
+    // normalizeBaseUrl strips the trailing /v1 segment, as for other endpoints.
+    assert.equal(seenUrl, "https://gpu.example.com/proxy/metrics");
+    assert.equal(seenMethod, "GET");
+    assert.deepEqual(result, payload);
+    assert.equal(result.machine?.gpu?.name, "RTX 4090");
+  });
+
+  it("sends resolved Bearer auth headers without a Prometheus Accept header", async () => {
+    let seenHeaders = new Headers();
+
+    await fetchMetrics(server, {
+      env: { TEST_API_KEY: "secret-abc" },
+      fetchImpl: async (_input, init) => {
+        seenHeaders = new Headers(init?.headers);
+        return jsonResponse({});
+      },
+    });
+
+    assert.equal(seenHeaders.get("authorization"), "Bearer secret-abc");
+    assert.equal(seenHeaders.get("accept"), null);
+  });
+
+  it("throws BasaltClientError(auth) on 401 without leaking the API key", async () => {
+    const secret = "metrics-secret-do-not-leak";
+    await assert.rejects(
+      () =>
+        fetchMetrics(server, {
+          env: { TEST_API_KEY: secret },
+          fetchImpl: async () =>
+            jsonResponse({ error: `bad key ${secret}` }, 401),
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof BasaltClientError);
+        assert.equal(err.code, "auth");
+        assert.equal(err.status, 401);
+        assert.equal(err.message.includes(secret), false);
+        return true;
+      },
+    );
+  });
+
+  it("throws BasaltClientError(timeout) on TimeoutError", async () => {
+    await assert.rejects(
+      () =>
+        fetchMetrics(server, {
+          env: {},
+          fetchImpl: async () => {
+            throw new DOMException("timed out", "TimeoutError");
+          },
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof BasaltClientError);
+        assert.equal(err.code, "timeout");
+        return true;
+      },
+    );
+  });
+
+  it("throws BasaltClientError(invalid_response) on non-JSON bodies", async () => {
+    await assert.rejects(
+      () =>
+        fetchMetrics(server, {
+          env: {},
+          fetchImpl: async () => new Response("not-json", { status: 200 }),
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof BasaltClientError);
+        assert.equal(err.code, "invalid_response");
+        return true;
+      },
+    );
+  });
+
+  it("aborts through the caller signal", async () => {
+    const controller = new AbortController();
+    controller.abort();
+
+    await assert.rejects(
+      () =>
+        fetchMetrics(server, {
+          env: {},
+          signal: controller.signal,
+          fetchImpl: async (_input, init) => {
+            // Honour the combined signal like real fetch does.
+            init?.signal?.throwIfAborted();
+            return jsonResponse({});
+          },
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof BasaltClientError);
+        // Aborts stay classified as timeout; the signal distinguishes them.
+        assert.equal(err.code, "timeout");
+        return true;
+      },
+    );
+    assert.equal(controller.signal.aborted, true);
+  });
+
+  it("uses the timeoutMs option instead of the server timeout", async () => {
+    // Stalls until the request signal aborts, like real fetch does.
+    const stallingFetch: typeof fetch = async (_input, init) => {
+      await new Promise((resolve, reject) => {
+        if (init?.signal?.aborted) {
+          reject(init.signal.reason);
+          return;
+        }
+        const timer = setTimeout(() => resolve(undefined), 5_000);
+        init?.signal?.addEventListener("abort", () => {
+          clearTimeout(timer);
+          reject(init.signal?.reason);
+        }, { once: true });
+      });
+      return jsonResponse({});
+    };
+
+    const started = performance.now();
+    await assert.rejects(
+      () =>
+        fetchMetrics({ ...server, timeoutMs: 60_000 }, {
+          env: {},
+          timeoutMs: 25,
+          fetchImpl: stallingFetch,
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof BasaltClientError);
+        assert.equal(err.code, "timeout");
+        return true;
+      },
+    );
+    assert.ok(
+      performance.now() - started < 1_000,
+      "the option timeout wins over the 60s server timeout",
+    );
+  });
+
+  it("falls back to the server timeout when timeoutMs is not given", async () => {
+    const stallingFetch: typeof fetch = async (_input, init) => {
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => resolve(undefined), 5_000);
+        init?.signal?.addEventListener("abort", () => {
+          clearTimeout(timer);
+          reject(init.signal?.reason);
+        }, { once: true });
+      });
+      return jsonResponse({});
+    };
+
+    const started = performance.now();
+    await assert.rejects(
+      () =>
+        fetchMetrics({ ...server, timeoutMs: 25 }, {
+          env: {},
+          fetchImpl: stallingFetch,
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof BasaltClientError);
+        assert.equal(err.code, "timeout");
+        return true;
+      },
+    );
+    assert.ok(performance.now() - started < 1_000);
   });
 });
 

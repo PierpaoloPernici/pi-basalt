@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Added
+
+- Add `/basalt ping` to probe `/health` on every enabled configured server in parallel, reporting latency, loading state, the served model and short error labels (`timeout`, `HTTP 401`, `network error`, `aborted`).
+- Add `/basalt doctor`, a read-only diagnostic report covering global and project config files, `BASALT_URL` fallback, per-server origin and credential kind (`literal (hidden)`, env reference set or missing, `!command` references not executed), insecure plain-HTTP warnings, health probes (disabled servers skipped), model counts, provider registration and the Node version requirement.
+- Show GPU memory, VRAM reserve, temperature and utilization from `/metrics` in `/basalt status`, plus `parked` MiB per model; `/metrics` failures degrade to `VRAM unavailable (<reason>)` without blocking the list, and `list` stays fast without metrics.
+- Report throttled, strictly increasing load progress (`Loading "server/id"… 45%`) from `/health` during explicit model loads, clamped to 0-100% and bounded so the progress probe never delays readiness confirmation or fails the load.
+
 ### Fixed
 
 - Keep the readiness poll timer referenced so a pending model load never lets a headless process exit early; this also stops Node 22 CI runs from being cancelled when the event loop empties during the wait.

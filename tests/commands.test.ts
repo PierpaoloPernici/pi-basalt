@@ -432,7 +432,13 @@ describe("registerBasaltCommand", () => {
     await mock.commandHandler!("", menu.ctx);
     const [main, servers, returned] = menu.selectPrompts;
     assert.match(main.prompt, /Basalt · No servers configured/);
-    assert.deepEqual(main.options, ["Server status", "Refresh models", "Manage servers"]);
+    assert.deepEqual(main.options, [
+      "Server status",
+      "Ping servers",
+      "Refresh models",
+      "Manage servers",
+      "Run doctor",
+    ]);
     assert.deepEqual(servers.options, ["Add server", "Edit server", "Remove server", "Back"]);
     assert.deepEqual(main, returned);
     assert.match(menu.notifications[0].msg, /No Basalt servers/);
@@ -1817,5 +1823,918 @@ describe("registerBasaltCommand", () => {
     await mock.commandHandler("edit gpu", editCtx.ctx);
     assert.equal(editCtx.notifications[0]?.level, "error");
     assert.match(editCtx.notifications[0]?.msg ?? "", /Basalt command failed/);
+  });
+});
+
+describe("/basalt ping", () => {
+  it("probes configured servers in order and reports one line per server", async () => {
+    const paths = createTempPaths();
+    fs.writeFileSync(paths.globalPath, JSON.stringify({
+      servers: [
+        { name: "alpha", baseUrl: "http://alpha.example:8080" },
+        { name: "beta", baseUrl: "http://beta.example:8080" },
+        { name: "gamma", baseUrl: "http://gamma.example:8080" },
+      ],
+    }));
+
+    const healthPaths: string[] = [];
+    const fetchImpl: typeof fetch = async (input) => {
+      const parsed = new URL(String(input));
+      healthPaths.push(parsed.pathname);
+      if (parsed.hostname === "alpha.example") {
+        return jsonResponse({ status: "ok", model: "Qwen4-pi", loaded: true });
+      }
+      if (parsed.hostname === "beta.example") {
+        return jsonResponse({ loading: true });
+      }
+      return jsonResponse({}, 401);
+    };
+
+    const mock = createMockPi();
+    // Empty runtime state: ping must fall back to the loaded config.
+    const state = createRuntimeState();
+    registerBasaltCommand(mock.api, state, { ...paths, env: {}, fetchImpl });
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx();
+    await mock.commandHandler("ping", ctx.ctx);
+
+    assert.equal(ctx.notifications.length, 1);
+    // gamma failed but not every server did, so the report stays info-level.
+    assert.equal(ctx.notifications[0]?.level, "info");
+    const msg = ctx.notifications[0]?.msg ?? "";
+    const idxAlpha = msg.indexOf("alpha:");
+    const idxBeta = msg.indexOf("beta:");
+    const idxGamma = msg.indexOf("gamma:");
+    assert.ok(idxAlpha >= 0 && idxAlpha < idxBeta && idxBeta < idxGamma, "configured order preserved");
+    assert.match(msg, /alpha: ok · \d+ms · model Qwen4-pi · loaded/);
+    assert.match(msg, /beta: ok · \d+ms · loading/);
+    assert.match(msg, /gamma: HTTP 401/);
+    assert.deepEqual(healthPaths, ["/health", "/health", "/health"]);
+  });
+
+  it("classifies failures and warns when every server fails", async () => {
+    const paths = createTempPaths();
+    fs.writeFileSync(paths.globalPath, JSON.stringify({
+      servers: [
+        { name: "slow", baseUrl: "http://slow.example:8080", timeoutMs: 100 },
+        { name: "down", baseUrl: "http://down.example:8080" },
+        { name: "denied", baseUrl: "http://denied.example:8080" },
+      ],
+    }));
+
+    const fetchImpl: typeof fetch = async (input) => {
+      const host = new URL(String(input)).hostname;
+      if (host === "slow.example") throw new DOMException("timed out", "TimeoutError");
+      if (host === "down.example") throw new TypeError("fetch failed");
+      return jsonResponse({}, 403);
+    };
+
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, createRuntimeState(), { ...paths, env: {}, fetchImpl });
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx();
+    await mock.commandHandler("ping", ctx.ctx);
+
+    assert.equal(ctx.notifications.length, 1);
+    assert.equal(ctx.notifications[0]?.level, "warning");
+    const msg = ctx.notifications[0]?.msg ?? "";
+    assert.match(msg, /slow: timeout/);
+    assert.match(msg, /down: network error/);
+    assert.match(msg, /denied: HTTP 403/);
+  });
+
+  it("reports aborted probes neutrally when the command signal is aborted", async () => {
+    const paths = createTempPaths();
+    fs.writeFileSync(paths.globalPath, JSON.stringify({
+      servers: [{ name: "gpu", baseUrl: "http://gpu.example:8080" }],
+    }));
+
+    const controller = new AbortController();
+    controller.abort();
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, createRuntimeState(), {
+      ...paths,
+      env: {},
+      signal: controller.signal,
+      fetchImpl: async () => jsonResponse({ status: "ok" }),
+    });
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx();
+    await mock.commandHandler("ping", ctx.ctx);
+
+    assert.equal(ctx.notifications.length, 1);
+    assert.equal(ctx.notifications[0]?.level, "info");
+    assert.match(ctx.notifications[0]?.msg ?? "", /gpu: aborted/);
+    assert.doesNotMatch(ctx.notifications[0]?.msg ?? "", /timeout|failed|error/i);
+  });
+
+  it("reports no servers when nothing is configured", async () => {
+    const paths = createTempPaths();
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, createRuntimeState(), { ...paths, env: {} });
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx();
+    await mock.commandHandler("ping", ctx.ctx);
+
+    assert.equal(ctx.notifications.length, 1);
+    assert.equal(ctx.notifications[0]?.level, "info");
+    assert.match(
+      ctx.notifications[0]?.msg ?? "",
+      /No Basalt servers configured\. Run \/basalt add or set BASALT_URL\./,
+    );
+  });
+
+  it("prefers the loaded config and excludes disabled servers", async () => {
+    const paths = createTempPaths();
+    fs.writeFileSync(paths.globalPath, JSON.stringify({
+      servers: [
+        { name: "alpha", baseUrl: "http://alpha.example:8080" },
+        { name: "off", baseUrl: "http://off.example:8080", enabled: false },
+      ],
+    }));
+    // Runtime state must not shadow the config.
+    const state = createRuntimeState();
+    state.results.set("stale", {
+      server: { name: "stale", baseUrl: "http://stale.example:8080" },
+      ok: true,
+      latencyMs: 5,
+      models: [],
+      skippedFailed: [],
+      hasStarting: false,
+      registeredCount: 0,
+      syncedAt: Date.now(),
+    });
+
+    const probedHosts: string[] = [];
+    const fetchImpl: typeof fetch = async (input) => {
+      probedHosts.push(new URL(String(input)).hostname);
+      return jsonResponse({ status: "ok" });
+    };
+
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, state, { ...paths, env: {}, fetchImpl });
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx();
+    await mock.commandHandler("ping", ctx.ctx);
+
+    assert.deepEqual(probedHosts, ["alpha.example"], "only enabled config servers are probed");
+    const msg = ctx.notifications[0]?.msg ?? "";
+    assert.match(msg, /alpha: ok · \d+ms/);
+    assert.doesNotMatch(msg, /off|stale/);
+  });
+
+  it("falls back to runtime state only when the config cannot be loaded, excluding disabled servers and api keys", async () => {
+    const paths = createTempPaths();
+    fs.writeFileSync(paths.globalPath, JSON.stringify({
+      servers: [{ name: "cfg", baseUrl: "http://cfg.example:8080" }],
+    }));
+    // A project entry with credentials makes loadConfig throw.
+    fs.writeFileSync(paths.projectPath, JSON.stringify({
+      servers: [{ name: "proj", baseUrl: "https://proj.example.com", apiKey: "nope" }],
+    }));
+
+    const secret = "sk-ping-secret-123456";
+    const state = createRuntimeState();
+    state.results.set("local", {
+      server: { name: "local", baseUrl: "http://127.0.0.1:8080", apiKey: secret },
+      ok: true,
+      latencyMs: 5,
+      models: [],
+      skippedFailed: [],
+      hasStarting: false,
+      registeredCount: 0,
+      syncedAt: Date.now(),
+    });
+    state.results.set("off", {
+      server: { name: "off", baseUrl: "http://off.example:8080", enabled: false },
+      ok: true,
+      latencyMs: 5,
+      models: [],
+      skippedFailed: [],
+      hasStarting: false,
+      registeredCount: 0,
+      syncedAt: Date.now(),
+    });
+
+    const probedHosts: string[] = [];
+    const fetchImpl: typeof fetch = async (input) => {
+      probedHosts.push(new URL(String(input)).hostname);
+      return jsonResponse({ status: "ok", model: "m1", loaded: true });
+    };
+
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, state, { ...paths, env: {}, fetchImpl });
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx();
+    await mock.commandHandler("ping", ctx.ctx);
+
+    // Only the enabled runtime-state server is probed: disabled entries and
+    // config-only servers are excluded.
+    assert.deepEqual(probedHosts, ["127.0.0.1"]);
+    const msg = ctx.notifications[0]?.msg ?? "";
+    assert.match(msg, /local: ok · \d+ms · model m1 · loaded/);
+    assert.doesNotMatch(msg, /off|cfg/);
+    assert.equal(msg.includes(secret), false, "api keys are never echoed");
+  });
+
+  it("clamps and sanitizes malformed health bodies without throwing", async () => {
+    const paths = createTempPaths();
+    fs.writeFileSync(paths.globalPath, JSON.stringify({
+      servers: [
+        { name: "weird", baseUrl: "http://weird.example:8080" },
+        { name: "junk", baseUrl: "http://junk.example:8080" },
+      ],
+    }));
+
+    const fetchImpl: typeof fetch = async (input) => {
+      const host = new URL(String(input)).hostname;
+      if (host === "weird.example") {
+        // Control characters, an overlong status, and non-string model/flags.
+        return jsonResponse({
+          status: `ok\r\n${"x".repeat(200)}\u0000tail`,
+          model: 42,
+          loaded: "yes",
+        });
+      }
+      // Non-string status falls back to "ok".
+      return jsonResponse({ status: 123, model: null });
+    };
+
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, createRuntimeState(), { ...paths, env: {}, fetchImpl });
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx();
+    await mock.commandHandler("ping", ctx.ctx);
+
+    assert.equal(ctx.notifications.length, 1);
+    const msg = ctx.notifications[0]?.msg ?? "";
+    // Exactly one line per server: no control characters or newlines leak.
+    assert.equal(msg.split("\n").length, 2);
+    assert.equal(/[\x00-\x08\x0b-\x1f\x7f\t\r]/.test(msg), false);
+    // The echoed status is capped and the non-string model is dropped.
+    assert.match(msg, /weird: ok x+ · \d+ms/);
+    assert.equal(msg.includes("x".repeat(100)), false, "status capped to 80 chars");
+    assert.doesNotMatch(msg, /model|loaded/);
+    assert.match(msg, /junk: ok · \d+ms/);
+  });
+
+  it("bounds probe concurrency to 4", async () => {
+    const paths = createTempPaths();
+    const servers = ["s1", "s2", "s3", "s4", "s5", "s6", "s7"].map((name) => ({
+      name,
+      baseUrl: `http://${name}.example:8080`,
+    }));
+    fs.writeFileSync(paths.globalPath, JSON.stringify({ servers }));
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const fetchImpl: typeof fetch = async () => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      inFlight -= 1;
+      return jsonResponse({ status: "ok" });
+    };
+
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, createRuntimeState(), { ...paths, env: {}, fetchImpl });
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx();
+    await mock.commandHandler("ping", ctx.ctx);
+
+    assert.ok(maxInFlight <= 4, `concurrency bounded to 4 (saw ${maxInFlight})`);
+    assert.equal((ctx.notifications[0]?.msg ?? "").split("\n").length, 7);
+  });
+});
+
+describe("/basalt doctor", () => {
+  function healthyFetch(): typeof fetch {
+    return async () => jsonResponse({ status: "ok", model: "qwen", loaded: true });
+  }
+
+  it("reports config files, BASALT_URL, servers, credentials and health", async () => {
+    const paths = createTempPaths();
+    fs.writeFileSync(paths.globalPath, JSON.stringify({
+      servers: [
+        {
+          name: "gpu",
+          baseUrl: "https://gpu.example.com",
+          apiKey: "$GPU_KEY",
+          headers: { "X-Custom": "literal-header-value" },
+        },
+        { name: "offline", baseUrl: "http://127.0.0.1:9" },
+      ],
+    }));
+    fs.writeFileSync(paths.projectPath, JSON.stringify({
+      servers: [{ name: "proj", baseUrl: "https://proj.example.com" }],
+    }));
+
+    const gpuServer = { name: "gpu", baseUrl: "https://gpu.example.com" };
+    const state = createRuntimeState();
+    state.results.set("gpu", {
+      server: gpuServer,
+      ok: true,
+      latencyMs: 5,
+      models: [makeModel({ id: "qwen", status: "loaded" })],
+      skippedFailed: [],
+      hasStarting: false,
+      registeredCount: 1,
+      syncedAt: Date.now(),
+    });
+    state.registeredProviders.add("gpu");
+
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, state, {
+      ...paths,
+      env: { GPU_KEY: "env-secret-value" },
+      fetchImpl: healthyFetch(),
+    });
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx();
+    await mock.commandHandler("doctor", ctx.ctx);
+
+    assert.equal(ctx.notifications.length, 1);
+    assert.equal(ctx.notifications[0]?.level, "info");
+    const msg = ctx.notifications[0]?.msg ?? "";
+    assert.ok(msg.includes(paths.globalPath), "global config path reported");
+    assert.ok(msg.includes(paths.projectPath), "project config path reported");
+    assert.match(msg, /Global config .*: found/);
+    assert.match(msg, /Project config .*: found/);
+    assert.match(msg, /BASALT_URL fallback: absent/);
+    assert.match(msg, /gpu \(global, enabled\): apiKey reference resolved \(env set\); header "X-Custom" literal \(hidden\)/);
+    assert.match(msg, /offline \(global, enabled\): no credentials/);
+    assert.match(msg, /proj \(project, enabled\): no credentials/);
+    assert.match(msg, /gpu: health ok · \d+ms; 1 model discovered; provider registered/);
+    assert.match(msg, /Node v[\d.]+: ok \(requires >=22\.18\)/);
+    // Secret values and reference syntax must never be echoed.
+    assert.equal(msg.includes("env-secret-value"), false);
+    assert.equal(msg.includes("literal-header-value"), false);
+    assert.equal(msg.includes("$GPU_KEY"), false);
+  });
+
+  it("flags unresolved secret references with a warning level", async () => {
+    const paths = createTempPaths();
+    fs.writeFileSync(paths.globalPath, JSON.stringify({
+      servers: [{ name: "gpu", baseUrl: "https://gpu.example.com", apiKey: "$MISSING_KEY" }],
+    }));
+
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, createRuntimeState(), {
+      ...paths,
+      env: {},
+      fetchImpl: healthyFetch(),
+    });
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx();
+    await mock.commandHandler("doctor", ctx.ctx);
+
+    assert.equal(ctx.notifications.length, 1);
+    assert.equal(ctx.notifications[0]?.level, "warning");
+    assert.match(ctx.notifications[0]?.msg ?? "", /gpu \(global, enabled\): apiKey reference unresolved \(env missing\)/);
+  });
+
+  it("never executes !command secret references", async () => {
+    const paths = createTempPaths();
+    const marker = path.join(paths.dir, "doctor-executed-marker.txt");
+    fs.writeFileSync(paths.globalPath, JSON.stringify({
+      servers: [{
+        name: "gpu",
+        baseUrl: "https://gpu.example.com",
+        apiKey: `!echo executed > ${marker}`,
+        headers: { "X-Token": `!echo executed2 > ${marker}` },
+      }],
+    }));
+
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, createRuntimeState(), {
+      ...paths,
+      env: {},
+      fetchImpl: healthyFetch(),
+    });
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx();
+    await mock.commandHandler("doctor", ctx.ctx);
+
+    // The marker file must never appear: doctor classifies references only.
+    assert.equal(fs.existsSync(marker), false, "!command secrets are never run");
+    const msg = ctx.notifications[0]?.msg ?? "";
+    assert.match(msg, /apiKey command reference \(not run\)/);
+    assert.match(msg, /header "X-Token" command reference \(not run\)/);
+    // Command references are not failures on their own.
+    assert.equal(ctx.notifications[0]?.level, "info");
+  });
+
+  it("labels env-set vs env-missing references", async () => {
+    const paths = createTempPaths();
+    fs.writeFileSync(paths.globalPath, JSON.stringify({
+      servers: [{
+        name: "gpu",
+        baseUrl: "https://gpu.example.com",
+        apiKey: "$SET_KEY",
+        headers: { "X-Tok": "$MISSING_TOK" },
+      }],
+    }));
+
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, createRuntimeState(), {
+      ...paths,
+      env: { SET_KEY: "present-value" },
+      fetchImpl: healthyFetch(),
+    });
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx();
+    await mock.commandHandler("doctor", ctx.ctx);
+
+    assert.equal(ctx.notifications[0]?.level, "warning", "an unresolved reference fails doctor");
+    const msg = ctx.notifications[0]?.msg ?? "";
+    assert.match(msg, /apiKey reference resolved \(env set\)/);
+    assert.match(msg, /header "X-Tok" reference unresolved \(env missing\)/);
+    assert.equal(msg.includes("present-value"), false, "resolved values are never printed");
+  });
+
+  it("does not probe disabled servers and skips their health", async () => {
+    const paths = createTempPaths();
+    fs.writeFileSync(paths.globalPath, JSON.stringify({
+      servers: [
+        { name: "gpu", baseUrl: "https://gpu.example.com" },
+        { name: "off", baseUrl: "http://off.example:8080", enabled: false },
+      ],
+    }));
+
+    const probedHosts: string[] = [];
+    const fetchImpl: typeof fetch = async (input) => {
+      probedHosts.push(new URL(String(input)).hostname);
+      return jsonResponse({ status: "ok" });
+    };
+
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, createRuntimeState(), { ...paths, env: {}, fetchImpl });
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx();
+    await mock.commandHandler("doctor", ctx.ctx);
+
+    assert.deepEqual(probedHosts, ["gpu.example.com"], "disabled servers are never probed");
+    const msg = ctx.notifications[0]?.msg ?? "";
+    assert.match(msg, /off \(global, disabled\): no credentials/);
+    assert.match(msg, /off: health skipped \(disabled\)/);
+    // A disabled server alone must not fail doctor.
+    assert.equal(ctx.notifications[0]?.level, "info");
+  });
+
+  it("reports servers that were never synced", async () => {
+    const paths = createTempPaths();
+    fs.writeFileSync(paths.globalPath, JSON.stringify({
+      servers: [{ name: "gpu", baseUrl: "https://gpu.example.com" }],
+    }));
+
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, createRuntimeState(), {
+      ...paths,
+      env: {},
+      fetchImpl: healthyFetch(),
+    });
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx();
+    await mock.commandHandler("doctor", ctx.ctx);
+
+    const msg = ctx.notifications[0]?.msg ?? "";
+    assert.match(msg, /gpu: health ok · \d+ms; not synced yet; run \/basalt refresh/);
+  });
+
+  it("flags an invalid BASALT_URL without echoing the value", async () => {
+    const paths = createTempPaths();
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, createRuntimeState(), {
+      ...paths,
+      env: { BASALT_URL: "not a url at all" },
+      fetchImpl: healthyFetch(),
+    });
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx();
+    await mock.commandHandler("doctor", ctx.ctx);
+
+    assert.equal(ctx.notifications.length, 1);
+    assert.equal(ctx.notifications[0]?.level, "warning");
+    const msg = ctx.notifications[0]?.msg ?? "";
+    assert.match(msg, /BASALT_URL fallback: present \(invalid URL\)/);
+    assert.equal(msg.includes("not a url"), false, "the raw value is never echoed");
+  });
+
+  it("fails on unexpected health statuses but tolerates loading/starting", async () => {
+    const paths = createTempPaths();
+    fs.writeFileSync(paths.globalPath, JSON.stringify({
+      servers: [
+        { name: "degraded", baseUrl: "http://degraded.example:8080" },
+        { name: "booting", baseUrl: "http://booting.example:8080" },
+      ],
+    }));
+
+    const fetchImpl: typeof fetch = async (input) => {
+      const host = new URL(String(input)).hostname;
+      if (host === "degraded.example") return jsonResponse({ status: "degraded" });
+      return jsonResponse({ status: "starting" });
+    };
+
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, createRuntimeState(), { ...paths, env: {}, fetchImpl });
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx();
+    await mock.commandHandler("doctor", ctx.ctx);
+
+    assert.equal(ctx.notifications[0]?.level, "warning", "a non-ok status fails doctor");
+    const msg = ctx.notifications[0]?.msg ?? "";
+    assert.match(msg, /degraded: health degraded · \d+ms/);
+    assert.match(msg, /booting: health starting · \d+ms/);
+  });
+
+  it("treats loading health statuses as healthy", async () => {
+    const paths = createTempPaths();
+    fs.writeFileSync(paths.globalPath, JSON.stringify({
+      servers: [{ name: "booting", baseUrl: "http://booting.example:8080" }],
+    }));
+
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, createRuntimeState(), {
+      ...paths,
+      env: {},
+      fetchImpl: async () => jsonResponse({ status: "loading" }),
+    });
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx();
+    await mock.commandHandler("doctor", ctx.ctx);
+
+    assert.equal(ctx.notifications[0]?.level, "info");
+    assert.match(ctx.notifications[0]?.msg ?? "", /booting: health loading · \d+ms/);
+  });
+
+  it("stays neutral when the command signal is aborted", async () => {
+    const paths = createTempPaths();
+    fs.writeFileSync(paths.globalPath, JSON.stringify({
+      servers: [{ name: "gpu", baseUrl: "https://gpu.example.com" }],
+    }));
+
+    const controller = new AbortController();
+    controller.abort();
+    let healthCalls = 0;
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, createRuntimeState(), {
+      ...paths,
+      env: {},
+      signal: controller.signal,
+      fetchImpl: async () => {
+        healthCalls += 1;
+        return jsonResponse({ status: "ok" });
+      },
+    });
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx();
+    await mock.commandHandler("doctor", ctx.ctx);
+
+    assert.equal(healthCalls, 0, "aborted doctor performs no probes");
+    assert.equal(ctx.notifications.length, 1);
+    assert.equal(ctx.notifications[0]?.level, "info", "aborted work is neutral");
+    const msg = ctx.notifications[0]?.msg ?? "";
+    assert.doesNotMatch(msg, /health/);
+    assert.match(msg, /gpu \(global, enabled\): no credentials/);
+  });
+
+  it("reports invalid config files without throwing", async () => {
+    const paths = createTempPaths();
+    fs.writeFileSync(paths.globalPath, "{ this is not valid json", "utf8");
+
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, createRuntimeState(), {
+      ...paths,
+      env: {},
+      fetchImpl: healthyFetch(),
+    });
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx();
+    await mock.commandHandler("doctor", ctx.ctx);
+
+    assert.equal(ctx.notifications.length, 1);
+    assert.equal(ctx.notifications[0]?.level, "warning");
+    const msg = ctx.notifications[0]?.msg ?? "";
+    assert.match(msg, /Global config .*: invalid/);
+    assert.match(msg, /Invalid JSON/);
+    // The merged server list is unusable: report it and skip per-server output.
+    assert.match(msg, /Server list: invalid \(Invalid JSON/);
+  });
+
+  it("warns about literal credentials over plain HTTP without echoing them", async () => {
+    const paths = createTempPaths();
+    const secret = "sk-literal-doctor-key";
+    fs.writeFileSync(paths.globalPath, JSON.stringify({
+      servers: [{ name: "gpu", baseUrl: "http://gpu.example.com", apiKey: secret }],
+    }));
+
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, createRuntimeState(), {
+      ...paths,
+      env: {},
+      fetchImpl: healthyFetch(),
+    });
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx();
+    await mock.commandHandler("doctor", ctx.ctx);
+
+    assert.equal(ctx.notifications.length, 1);
+    assert.equal(ctx.notifications[0]?.level, "warning");
+    const msg = ctx.notifications[0]?.msg ?? "";
+    assert.match(msg, /gpu \(global, enabled\): apiKey literal \(hidden\)/);
+    assert.match(msg, /Warning: "gpu" sends credentials over plain HTTP \(gpu\.example\.com\)/);
+    assert.equal(msg.includes(secret), false);
+  });
+
+  it("shows only the BASALT_URL host and the fallback server origin", async () => {
+    const paths = createTempPaths();
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, createRuntimeState(), {
+      ...paths,
+      env: { BASALT_URL: "https://user:pass@env.example.com" },
+      fetchImpl: healthyFetch(),
+    });
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx();
+    await mock.commandHandler("doctor", ctx.ctx);
+
+    assert.equal(ctx.notifications.length, 1);
+    const msg = ctx.notifications[0]?.msg ?? "";
+    assert.match(msg, /BASALT_URL fallback: present \(env\.example\.com\)/);
+    assert.match(msg, /basalt \(BASALT_URL, enabled\)/);
+    assert.equal(msg.includes("user:pass"), false, "credentials never echoed");
+  });
+
+  it("warns when the Node version is below the requirement", async () => {
+    const paths = createTempPaths();
+    const originalNodeVersion = process.versions.node;
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, createRuntimeState(), {
+      ...paths,
+      env: {},
+      fetchImpl: healthyFetch(),
+    });
+    assert.ok(mock.commandHandler);
+
+    try {
+      // process.versions.node is read-only but configurable on supported runtimes.
+      Object.defineProperty(process.versions, "node", {
+        value: "20.10.0",
+        configurable: true,
+        writable: false,
+      });
+      const ctx = createMockCtx();
+      await mock.commandHandler("doctor", ctx.ctx);
+      assert.equal(ctx.notifications[0]?.level, "warning");
+      assert.match(ctx.notifications[0]?.msg ?? "", /Node v20\.10\.0: below the required >=22\.18/);
+    } finally {
+      Object.defineProperty(process.versions, "node", {
+        value: originalNodeVersion,
+        configurable: true,
+        writable: false,
+      });
+    }
+  });
+});
+
+describe("/basalt status metrics", () => {
+  function makeStatusState(names: string[], disabledNames: string[] = []): BasaltRuntimeState {
+    const state = createRuntimeState();
+    for (const name of [...names, ...disabledNames]) {
+      state.results.set(name, {
+        server: {
+          name,
+          baseUrl: `http://${name}.example:8080`,
+          ...(disabledNames.includes(name) ? { enabled: false } : {}),
+        },
+        ok: true,
+        latencyMs: 5,
+        models: [makeModel({ id: `${name}-m`, status: "loaded" })],
+        skippedFailed: [],
+        hasStarting: false,
+        registeredCount: 1,
+        syncedAt: Date.now(),
+      });
+    }
+    return state;
+  }
+
+  it("fetches metrics for enabled servers with bounded concurrency", async () => {
+    const state = makeStatusState(["s1", "s2", "s3", "s4", "s5", "s6"], ["off"]);
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const metricsHosts: string[] = [];
+    const fetchImpl: typeof fetch = async (input) => {
+      const parsed = new URL(String(input));
+      if (parsed.pathname === "/metrics") {
+        metricsHosts.push(parsed.hostname);
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        inFlight -= 1;
+        return jsonResponse({
+          machine: { gpu: { used_mib: 18432, total_mib: 24576, temp_c: 43, util_pct: 12 } },
+        });
+      }
+      return jsonResponse({ status: "ok" });
+    };
+
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, state, { env: {}, fetchImpl });
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx();
+    await mock.commandHandler("status", ctx.ctx);
+
+    assert.equal(ctx.notifications.length, 1);
+    assert.equal(ctx.notifications[0]?.level, "info");
+    assert.equal(metricsHosts.length, 6, "disabled servers are skipped");
+    assert.equal(metricsHosts.includes("off.example"), false);
+    assert.ok(maxInFlight <= 4, `concurrency bounded to 4 (saw ${maxInFlight})`);
+    const msg = ctx.notifications[0]?.msg ?? "";
+    assert.match(msg, /VRAM 18\.0\/24\.0 GiB/);
+    assert.match(msg, /43°C/);
+    assert.doesNotMatch(msg, /VRAM unavailable/);
+  });
+
+  it("renders the list gracefully when metrics fail without extra notifications", async () => {
+    const state = makeStatusState(["ok-server", "bad-server"]);
+
+    const fetchImpl: typeof fetch = async (input) => {
+      const parsed = new URL(String(input));
+      if (parsed.pathname === "/metrics") {
+        if (parsed.hostname === "bad-server.example") {
+          return jsonResponse({}, 401);
+        }
+        return jsonResponse({ machine: { gpu: { used_mib: 1024, total_mib: 2048 } } });
+      }
+      return jsonResponse({ status: "ok" });
+    };
+
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, state, { env: {}, fetchImpl });
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx();
+    await mock.commandHandler("status", ctx.ctx);
+
+    // Exactly one notification: metrics failures never emit their own.
+    assert.equal(ctx.notifications.length, 1);
+    assert.equal(ctx.notifications[0]?.level, "info");
+    const msg = ctx.notifications[0]?.msg ?? "";
+    assert.match(msg, /VRAM 1\.0\/2\.0 GiB/);
+    assert.match(msg, /VRAM unavailable \(HTTP 401\)/);
+  });
+
+  it("humanizes metrics failures into short secret-free reasons", async () => {
+    const state = makeStatusState(["http500", "neterr", "timedout", "badsecret"]);
+
+    const fetchImpl: typeof fetch = async (input) => {
+      const parsed = new URL(String(input));
+      if (parsed.pathname !== "/metrics") return jsonResponse({ status: "ok" });
+      switch (parsed.hostname) {
+        case "http500.example":
+          return jsonResponse({}, 500);
+        case "neterr.example":
+          throw new TypeError("boom-socket-detail");
+        case "timedout.example":
+          throw new DOMException("timed out", "TimeoutError");
+        default:
+          return jsonResponse({});
+      }
+    };
+
+    // A failing !command secret resolution never reaches fetch and must
+    // become the generic "error" reason.
+    const server = state.results.get("badsecret");
+    if (server) {
+      server.server.apiKey = "!exit 1";
+    }
+
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, state, { env: {}, fetchImpl });
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx();
+    await mock.commandHandler("status", ctx.ctx);
+
+    assert.equal(ctx.notifications.length, 1);
+    const msg = ctx.notifications[0]?.msg ?? "";
+    assert.match(msg, /VRAM unavailable \(HTTP 500\)/);
+    assert.match(msg, /VRAM unavailable \(network error\)/);
+    assert.match(msg, /VRAM unavailable \(timeout\)/);
+    assert.match(msg, /VRAM unavailable \(error\)/);
+    // Internal failure details must never leak into the rendered reason.
+    assert.equal(msg.includes("boom-socket-detail"), false);
+  });
+
+  it("renders no VRAM lines when the command signal is aborted", async () => {
+    const state = makeStatusState(["gpu"]);
+    const controller = new AbortController();
+    controller.abort();
+
+    let metricsCalls = 0;
+    const fetchImpl: typeof fetch = async (input) => {
+      const parsed = new URL(String(input));
+      if (parsed.pathname === "/metrics") metricsCalls += 1;
+      return jsonResponse({ machine: { gpu: { used_mib: 100, total_mib: 200 } } });
+    };
+
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, state, { env: {}, fetchImpl, signal: controller.signal });
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx();
+    await mock.commandHandler("status", ctx.ctx);
+
+    assert.equal(metricsCalls, 0, "aborted status performs no metrics requests");
+    assert.equal(ctx.notifications.length, 1);
+    assert.doesNotMatch(ctx.notifications[0]?.msg ?? "", /VRAM/);
+    assert.match(ctx.notifications[0]?.msg ?? "", /\[gpu\]/);
+  });
+
+  it("caps the metrics request timeout at 5 seconds", async (t) => {
+    const state = makeStatusState(["slow"]);
+    const slowServer = state.results.get("slow");
+    if (slowServer) {
+      slowServer.server.timeoutMs = 600_000;
+    }
+
+    const observedTimeouts: number[] = [];
+    const originalTimeout = AbortSignal.timeout;
+    t.mock.method(AbortSignal, "timeout", (ms?: number) => {
+      observedTimeouts.push(ms ?? -1);
+      return originalTimeout.call(AbortSignal, ms ?? 5000);
+    });
+
+    const fetchImpl: typeof fetch = async (input) => {
+      const parsed = new URL(String(input));
+      if (parsed.pathname === "/metrics") {
+        return jsonResponse({ machine: { gpu: { used_mib: 100, total_mib: 200 } } });
+      }
+      return jsonResponse({ status: "ok" });
+    };
+
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, state, { env: {}, fetchImpl });
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx();
+    await mock.commandHandler("status", ctx.ctx);
+
+    assert.ok(
+      observedTimeouts.includes(5000),
+      "the metrics request runs with the capped 5000ms timeout",
+    );
+    assert.equal(
+      observedTimeouts.includes(600_000),
+      false,
+      "a long server timeout never reaches the request",
+    );
+    assert.match(ctx.notifications[0]?.msg ?? "", /VRAM 0\.1\/0\.2 GiB/);
+  });
+
+  it("keeps list fast without fetching metrics", async () => {
+    const state = makeStatusState(["fast"]);
+    let metricsCalls = 0;
+    const fetchImpl: typeof fetch = async (input) => {
+      const parsed = new URL(String(input));
+      if (parsed.pathname === "/metrics") metricsCalls += 1;
+      return jsonResponse({ status: "ok" });
+    };
+
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, state, { env: {}, fetchImpl });
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx();
+    await mock.commandHandler("list", ctx.ctx);
+
+    assert.equal(metricsCalls, 0);
+    assert.equal(ctx.notifications.length, 1);
+    assert.equal(ctx.notifications[0]?.level, "info");
+    assert.match(ctx.notifications[0]?.msg ?? "", /\[fast\]/);
   });
 });

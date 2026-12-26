@@ -4,6 +4,7 @@ import {
   formatProviderId,
 } from "./mapper.ts";
 import type {
+  BasaltMetricsResponse,
   BasaltRuntimeState,
   BasaltServerConfig,
   MappedBasaltModel,
@@ -14,6 +15,11 @@ import type {
 export interface ModelEntry {
   server: BasaltServerConfig;
   model: MappedBasaltModel;
+}
+
+export interface ServerStatusExtras {
+  metrics?: BasaltMetricsResponse;
+  metricsError?: string;
 }
 
 export function formatStatusIcon(model: MappedBasaltModel): string {
@@ -202,7 +208,76 @@ export function formatSyncFailure(result: ServerSyncResult): string {
   return `${name}${host}: ${syncProblem(result)}. ${hint}`;
 }
 
-export function formatServerList(state: BasaltRuntimeState): string {
+function finiteNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function formatGiB(mib: number): string {
+  return (mib / 1024).toFixed(1);
+}
+
+// Reads the GPU memory reserve from tolerant metrics.vram shapes
+// (reserve_mib / reserve at the top level, or applied.reserve_mib).
+function readReserveMib(metrics: BasaltMetricsResponse): number | undefined {
+  const vram = metrics.vram;
+  if (typeof vram !== "object" || vram === null) return undefined;
+  const vramRecord = vram as Record<string, unknown>;
+  const applied =
+    typeof vramRecord.applied === "object" && vramRecord.applied !== null
+      ? (vramRecord.applied as Record<string, unknown>)
+      : undefined;
+  const candidates = [vramRecord.reserve_mib, vramRecord.reserve, applied?.reserve_mib];
+  for (const candidate of candidates) {
+    const value = finiteNumber(candidate);
+    if (value !== undefined) return value;
+  }
+  return undefined;
+}
+
+/**
+ * Builds the optional VRAM detail line for a server header from metrics.
+ * Returns `undefined` when nothing can be shown; never throws on bad data.
+ * Out-of-range values are treated as absent: reserve must be >= 0, temp must
+ * lie within -100..200 °C and util within 0..100 %.
+ */
+function formatVramLine(extras: ServerStatusExtras): string | undefined {
+  const error = extras.metricsError;
+  if (typeof error === "string" && error.trim() !== "") {
+    return `  VRAM unavailable (${error})`;
+  }
+  if (extras.metrics === undefined) return undefined;
+
+  try {
+    const parts: string[] = [];
+    const gpu = extras.metrics.machine?.gpu;
+    const used = finiteNumber(gpu?.used_mib);
+    const total = finiteNumber(gpu?.total_mib);
+    if (used !== undefined && used > 0 && total !== undefined && total > 0) {
+      parts.push(`${formatGiB(used)}/${formatGiB(total)} GiB`);
+    }
+    const reserve = readReserveMib(extras.metrics);
+    if (reserve !== undefined && reserve >= 0) {
+      parts.push(`reserve ${reserve} MiB`);
+    }
+    const temp = finiteNumber(gpu?.temp_c);
+    if (temp !== undefined && temp >= -100 && temp <= 200) {
+      parts.push(`${temp}°C`);
+    }
+    const util = finiteNumber(gpu?.util_pct);
+    if (util !== undefined && util >= 0 && util <= 100) {
+      parts.push(`${util}% util`);
+    }
+    if (parts.length === 0) return undefined;
+    return `  VRAM ${parts.join(" · ")}`;
+  } catch {
+    return undefined;
+  }
+}
+
+export function formatServerList(
+  state: BasaltRuntimeState,
+  statusExtras?: Map<string, ServerStatusExtras>,
+): string {
   if (state.results.size === 0) {
     return "No Basalt servers configured. Run /basalt add or set BASALT_URL to get started.";
   }
@@ -224,6 +299,14 @@ export function formatServerList(state: BasaltRuntimeState): string {
       `${idLabel} ${result.server.baseUrl} — ${statusText} (${result.latencyMs}ms, api=${api})`,
     ];
 
+    const serverExtras = statusExtras?.get(result.server.name);
+    if (serverExtras !== undefined) {
+      const vramLine = formatVramLine(serverExtras);
+      if (vramLine !== undefined) {
+        lines.push(vramLine);
+      }
+    }
+
     for (const model of result.models) {
       const icon = formatStatusIcon(model);
       const size = `${formatContextLabel(model.config.contextWindow)}/${formatContextLabel(model.config.maxTokens)}`;
@@ -243,6 +326,11 @@ export function formatServerList(state: BasaltRuntimeState): string {
         extras.push(
           `run=${model.raw.running ?? 0} queue=${model.raw.queued ?? 0}`,
         );
+      }
+      const parkedMib = finiteNumber(model.raw.parked_mib);
+      // Zero parked memory is not worth reporting.
+      if (parkedMib !== undefined && parkedMib > 0) {
+        extras.push(`parked=${parkedMib}MiB`);
       }
       const extrasPart = extras.length > 0 ? `  ${extras.join("  ")}` : "";
 

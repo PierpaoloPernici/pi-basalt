@@ -57,6 +57,21 @@ export interface BasaltHealthResponse {
   message?: string | null;
 }
 
+export interface BasaltMetricsResponse {
+  vram?: Record<string, unknown>;
+  machine?: {
+    gpu?: {
+      name?: string | null;
+      used_mib?: number | null;
+      total_mib?: number | null;
+      util_pct?: number | null;
+      temp_c?: number | null;
+      power_w?: number | null;
+    } | null;
+  } | null;
+  [key: string]: unknown;
+}
+
 export interface BasaltModelOverride {
   maxTokens?: number;
   contextWindow?: number;

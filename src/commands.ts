@@ -1,4 +1,4 @@
-import { fetchHealth, unloadModel } from "./client.ts";
+import { BasaltClientError, fetchHealth, fetchMetrics, unloadModel } from "./client.ts";
 import { getBasaltArgumentCompletions } from "./completions.ts";
 import {
   DEFAULT_GLOBAL_CONFIG_PATH,
@@ -20,6 +20,7 @@ import {
 } from "./sync.ts";
 import type {
   BasaltApiProtocol,
+  BasaltConfigFile,
   BasaltHealthResponse,
   BasaltRuntimeState,
   BasaltServerConfig,
@@ -27,7 +28,7 @@ import type {
   PiExtensionAPI,
   ServerSyncResult,
 } from "./types.ts";
-import type { ModelEntry } from "./ui.ts";
+import type { ModelEntry, ServerStatusExtras } from "./ui.ts";
 import {
   menuTitle,
   notify,
@@ -63,8 +64,10 @@ const MENU_ACTIONS = new Map([
   ["Load model", "load"],
   ["Unload model", "unload"],
   ["Server status", "status"],
+  ["Ping servers", "ping"],
   ["Refresh models", "refresh"],
   ["Manage servers", "manage"],
+  ["Run doctor", "doctor"],
 ]);
 
 const SERVER_ACTIONS = new Map([
@@ -90,7 +93,10 @@ async function selectAction(ctx: PiCommandContext, state: BasaltRuntimeState) {
 
 const USAGE_TEXT = [
   "Usage: /basalt [subcommand]",
-  "  list | status        Show configured servers and discovered models",
+  "  list                 Show configured servers and discovered models (fast)",
+  "  status               Show servers, models and GPU metrics",
+  "  ping                 Probe server health and latency",
+  "  doctor               Run read-only configuration diagnostics",
   "  use [server/model]   Switch the active session model",
   "  refresh              Re-sync all servers and update Pi providers",
   "  add                  Interactive wizard to add a Basalt server",
@@ -221,6 +227,454 @@ async function handleRefresh(
   options?.onRefresh?.();
   const summary = summarizeRefresh(results, previous);
   notify(ctx, summary.message, summary.level);
+}
+
+// --- ping / doctor diagnostics -------------------------------------------
+
+/** Maximum number of servers probed in parallel by ping and doctor. */
+const DIAGNOSTIC_CONCURRENCY = 4;
+
+/**
+ * Maps items through an async worker with bounded parallelism: a fixed pool
+ * of workers pulls indices from a shared counter. Results keep input order;
+ * worker rejections propagate to the caller.
+ */
+async function mapWithConcurrency<T, R>(
+  items: T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const results: R[] = new Array(items.length);
+  let nextIndex = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(limit, items.length) }, async () => {
+      for (;;) {
+        const index = nextIndex++;
+        if (index >= items.length) return;
+        results[index] = await worker(items[index], index);
+      }
+    }),
+  );
+  return results;
+}
+
+interface HealthProbeResult {
+  latencyMs: number;
+  health: BasaltHealthResponse;
+}
+
+interface HealthProbeFailure {
+  error: unknown;
+}
+
+/** Probes GET {baseUrl}/health and measures latency; failures are captured. */
+async function probeServerHealth(
+  server: BasaltServerConfig,
+  options?: BasaltCommandOptions,
+): Promise<HealthProbeResult | HealthProbeFailure> {
+  const startedAt = performance.now();
+  try {
+    const health = await fetchHealth(server.baseUrl, {
+      timeoutMs: server.timeoutMs ?? 5000,
+      fetchImpl: options?.fetchImpl,
+      ...(options?.signal ? { signal: options.signal } : {}),
+    });
+    return {
+      latencyMs: Math.max(0, Math.round(performance.now() - startedAt)),
+      health,
+    };
+  } catch (err) {
+    return { error: err };
+  }
+}
+
+/** Short, secret-free description of a health probe failure. */
+function formatProbeErrorText(err: unknown): string {
+  if (err instanceof BasaltClientError) {
+    switch (err.code) {
+      case "timeout":
+        return "timeout";
+      case "network":
+        return "network error";
+      case "auth":
+        return err.status !== undefined ? `HTTP ${err.status}` : "authentication failed";
+      case "http":
+        return err.status !== undefined ? `HTTP ${err.status}` : "server error";
+      case "invalid_response":
+        return "invalid response";
+      default:
+        return "error";
+    }
+  }
+  return "error";
+}
+
+/**
+ * Sanitizes a value echoed from a server response or config into one line:
+ * non-strings become empty, runs of control characters (including newlines
+ * and tabs) collapse to a single space, and the result is capped at 80
+ * characters. Never throws.
+ */
+function sanitizeEchoText(value: unknown): string {
+  if (typeof value !== "string") return "";
+  return value.replace(/[\x00-\x1f\x7f]+/g, " ").trim().slice(0, 80);
+}
+
+function formatPingLine(server: BasaltServerConfig, probe: HealthProbeResult): string {
+  // Malformed /health bodies must never throw: anything non-object is empty.
+  const health: BasaltHealthResponse =
+    typeof probe.health === "object" && probe.health !== null ? probe.health : {};
+  const parts: string[] = [];
+  const status = sanitizeEchoText(health.status);
+  // A successful probe is "ok" unless the server reports a different status.
+  parts.push(status.length > 0 ? status : "ok");
+  parts.push(`${probe.latencyMs}ms`);
+  const model = sanitizeEchoText(health.model);
+  if (model.length > 0) {
+    parts.push(`model ${model}`);
+  }
+  if (health.loaded === true) {
+    parts.push("loaded");
+  } else if (health.loading === true) {
+    parts.push("loading");
+  }
+  return `${server.name}: ${parts.join(" · ")}`;
+}
+
+/**
+ * Servers to probe: prefer a fresh view of the loaded config, excluding
+ * disabled servers. Runtime state is only a fallback for when the config
+ * cannot be loaded (e.g. a merge conflict); disabled entries are excluded
+ * there too.
+ */
+function resolvePingServers(
+  state: BasaltRuntimeState,
+  options: CommandRuntime,
+): BasaltServerConfig[] {
+  try {
+    const config = loadConfig({
+      globalPath: options.globalPath,
+      projectPath: options.projectPath,
+      env: options.env,
+    });
+    return config.servers.filter((server) => server.enabled !== false);
+  } catch {
+    return Array.from(state.results.values(), (result) => result.server)
+      .filter((server) => server.enabled !== false);
+  }
+}
+
+async function handlePing(
+  state: BasaltRuntimeState,
+  ctx: PiCommandContext,
+  options: CommandRuntime,
+): Promise<void> {
+  const servers = resolvePingServers(state, options);
+  if (servers.length === 0) {
+    notify(ctx, "No Basalt servers configured. Run /basalt add or set BASALT_URL.", "info");
+    return;
+  }
+
+  const abortedBefore = options.signal?.aborted === true;
+  // Bounded pool: a long server list must not open a flood of connections.
+  const probes = abortedBefore
+    ? []
+    : await mapWithConcurrency(servers, DIAGNOSTIC_CONCURRENCY, (server) =>
+        probeServerHealth(server, options));
+  const aborted = abortedBefore || options.signal?.aborted === true;
+
+  const lines: string[] = [];
+  let failures = 0;
+  for (let index = 0; index < servers.length; index++) {
+    const server = servers[index];
+    if (aborted) {
+      // An aborted probe is cancelled work, not a server failure.
+      lines.push(`${server.name}: aborted`);
+      continue;
+    }
+    const probe = probes[index];
+    if ("error" in probe) {
+      failures += 1;
+      lines.push(`${server.name}: ${formatProbeErrorText(probe.error)}`);
+      continue;
+    }
+    lines.push(formatPingLine(server, probe));
+  }
+
+  notify(ctx, lines.join("\n"), failures === servers.length ? "warning" : "info");
+}
+
+function baseUrlHost(baseUrl: string): string {
+  try {
+    return new URL(baseUrl).host;
+  } catch {
+    return "remote host";
+  }
+}
+
+/** Matches an exact `$VAR` or `${VAR}` reference (nothing interpolated). */
+const EXACT_ENV_REFERENCE_RE = /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$/;
+
+/**
+ * Classifies a configured secret value syntactically, without executing or
+ * resolving anything: `!command` references are labeled as not run, env
+ * references are checked against the given env, and everything else is a
+ * hidden literal. Values are never echoed.
+ */
+function describeSecretStatus(
+  value: string,
+  env: NodeJS.ProcessEnv,
+): { text: string; unresolved: boolean } {
+  const trimmed = value?.trim() ?? "";
+  if (trimmed.startsWith("!")) {
+    // Doctor stays read-only: commands are never executed here.
+    return { text: "command reference (not run)", unresolved: false };
+  }
+  const envMatch = EXACT_ENV_REFERENCE_RE.exec(trimmed);
+  if (envMatch) {
+    const resolved = env[envMatch[1]]?.trim();
+    return resolved
+      ? { text: "reference resolved (env set)", unresolved: false }
+      : { text: "reference unresolved (env missing)", unresolved: true };
+  }
+  return { text: "literal (hidden)", unresolved: false };
+}
+
+function describeConfigFile(
+  filePath: string,
+): { state: "found" | "not found" | string; servers: BasaltServerConfig[]; invalid: boolean } {
+  try {
+    const file: BasaltConfigFile | null = readConfigFile(filePath);
+    return {
+      state: file ? "found" : "not found",
+      servers: file?.servers ?? [],
+      invalid: false,
+    };
+  } catch (err) {
+    // readConfigFile messages contain paths and field names, never values.
+    return { state: `invalid (${errorMessage(err)})`, servers: [], invalid: true };
+  }
+}
+
+async function handleDoctor(
+  state: BasaltRuntimeState,
+  ctx: PiCommandContext,
+  options: CommandRuntime,
+): Promise<void> {
+  const env = options.env ?? process.env;
+  const globalPath = options.globalPath ?? DEFAULT_GLOBAL_CONFIG_PATH;
+  const projectPath = options.projectPath ?? getProjectConfigPath();
+  const lines: string[] = [];
+  let failed = false;
+
+  const globalReport = describeConfigFile(globalPath);
+  lines.push(`Global config ${globalPath}: ${globalReport.state}`);
+  if (globalReport.invalid) failed = true;
+  const projectReport = describeConfigFile(projectPath);
+  lines.push(`Project config ${projectPath}: ${projectReport.state}`);
+  if (projectReport.invalid) failed = true;
+
+  let servers: BasaltServerConfig[] | undefined;
+  let serverListError = "";
+  try {
+    servers = loadConfig({ globalPath, projectPath, env }).servers;
+  } catch (err) {
+    // Parse/merge failures leave the server list unusable. These messages
+    // contain paths and field names, never credential values.
+    serverListError = errorMessage(err);
+  }
+
+  const rawEnvUrl = (env.BASALT_URL ?? "").trim();
+  if (rawEnvUrl) {
+    // Show the host only: URL.host never contains embedded credentials.
+    let host: string | undefined;
+    try {
+      host = new URL(rawEnvUrl).host;
+    } catch {
+      // Keep the generic label; the raw value must never be echoed.
+    }
+    if (host) {
+      lines.push(`BASALT_URL fallback: present (${host})`);
+    } else {
+      failed = true;
+      lines.push("BASALT_URL fallback: present (invalid URL)");
+    }
+  } else {
+    lines.push("BASALT_URL fallback: absent");
+  }
+
+  if (servers === undefined) {
+    // Without a usable server list the per-server section cannot run.
+    failed = true;
+    lines.push(`Server list: invalid (${serverListError})`);
+  } else {
+    const aborted = options.signal?.aborted === true;
+    // Disabled servers are never probed; the pool skips them entirely.
+    const probes = aborted
+      ? []
+      : await mapWithConcurrency(
+          servers,
+          DIAGNOSTIC_CONCURRENCY,
+          async (server) =>
+            server.enabled === false
+              ? undefined
+              : await probeServerHealth(server, options),
+        );
+
+    const globalNames = new Set(globalReport.servers.map((server) => server.name));
+    const projectNames = new Set(projectReport.servers.map((server) => server.name));
+
+    for (let index = 0; index < servers.length; index++) {
+      const server = servers[index];
+      const name = sanitizeEchoText(server.name);
+      const origin = projectNames.has(server.name)
+        ? "project"
+        : globalNames.has(server.name)
+          ? "global"
+          : "BASALT_URL";
+      const enabledText = server.enabled === false ? "disabled" : "enabled";
+      const credentialParts: string[] = [];
+      if (server.apiKey?.trim()) {
+        const status = describeSecretStatus(server.apiKey, env);
+        if (status.unresolved) failed = true;
+        credentialParts.push(`apiKey ${status.text}`);
+      }
+      for (const [headerName, headerValue] of Object.entries(server.headers ?? {})) {
+        if (!headerValue?.trim()) continue;
+        const status = describeSecretStatus(headerValue, env);
+        if (status.unresolved) failed = true;
+        credentialParts.push(
+          `header "${sanitizeEchoText(headerName)}" ${status.text}`,
+        );
+      }
+      lines.push(
+        `${name} (${origin}, ${enabledText}): ${credentialParts.length > 0 ? credentialParts.join("; ") : "no credentials"}`,
+      );
+
+      // Only real credentials make plain HTTP a warning-worthy exposure: an
+      // empty header object must not trigger a false positive.
+      const hasCredential = Boolean(server.apiKey?.trim()) ||
+        Object.values(server.headers ?? {}).some((value) => Boolean(value?.trim()));
+      if (hasCredential && isInsecureRemoteBaseUrl(server.baseUrl)) {
+        failed = true;
+        lines.push(
+          `Warning: "${name}" sends credentials over plain HTTP (${baseUrlHost(server.baseUrl)}). Use HTTPS.`,
+        );
+      }
+
+      const detailParts: string[] = [];
+      const probe = probes[index];
+      if (server.enabled === false) {
+        detailParts.push("health skipped (disabled)");
+      } else if (!aborted && probe !== undefined) {
+        if ("error" in probe) {
+          failed = true;
+          detailParts.push(`health ${formatProbeErrorText(probe.error)}`);
+        } else {
+          const status = sanitizeEchoText(
+            typeof probe.health === "object" && probe.health !== null
+              ? probe.health.status
+              : undefined,
+          );
+          detailParts.push(`health ${status.length > 0 ? status : "ok"} · ${probe.latencyMs}ms`);
+          // ok/loading/starting are healthy states; anything else fails.
+          if (status.length > 0 && !["ok", "loading", "starting"].includes(status)) {
+            failed = true;
+          }
+        }
+      }
+      // An aborted signal omits health detail entirely: cancelled work is
+      // neutral, mirroring ping (no failure, no health line).
+
+      const result = state.results.get(server.name);
+      if (result) {
+        const count = result.models.length;
+        const providerId = formatProviderId(server.name);
+        detailParts.push(
+          `${count} ${count === 1 ? "model" : "models"} discovered; provider ${state.registeredProviders.has(providerId) ? "registered" : "not registered"}`,
+        );
+      } else {
+        detailParts.push("not synced yet; run /basalt refresh");
+      }
+      if (detailParts.length > 0) {
+        lines.push(`${name}: ${detailParts.join("; ")}`);
+      }
+    }
+  }
+
+  const nodeVersion = process.versions.node;
+  const [majorText, minorText] = nodeVersion.split(".");
+  const major = Number(majorText);
+  const minor = Number(minorText ?? "0");
+  const nodeOk = Number.isFinite(major) && Number.isFinite(minor)
+    && (major > 22 || (major === 22 && minor >= 18));
+  if (nodeOk) {
+    lines.push(`Node v${nodeVersion}: ok (requires >=22.18)`);
+  } else {
+    failed = true;
+    lines.push(`Node v${nodeVersion}: below the required >=22.18`);
+  }
+
+  notify(ctx, lines.join("\n"), failed ? "warning" : "info");
+}
+
+// --- status metrics -------------------------------------------------------
+
+/** Maximum number of servers queried for metrics in parallel by status. */
+const METRICS_CONCURRENCY = 4;
+
+/**
+ * Hard cap for status metrics requests: a server configured with a long
+ * discovery timeout must never stall the whole status render.
+ */
+const METRICS_TIMEOUT_CAP_MS = 5000;
+
+/**
+ * Fetches /metrics for enabled servers with bounded concurrency. Every
+ * failure is captured as a short, humanized, secret-free reason (timeout,
+ * network error, HTTP <status>, ...) so metrics can never block or annotate
+ * rendering with extra notifications.
+ */
+async function collectServerStatusExtras(
+  state: BasaltRuntimeState,
+  options: CommandRuntime,
+): Promise<Map<string, ServerStatusExtras>> {
+  const extras = new Map<string, ServerStatusExtras>();
+  if (options.signal?.aborted) {
+    // Aborted work renders no VRAM lines at all.
+    return extras;
+  }
+  const servers = Array.from(state.results.values())
+    .map((result) => result.server)
+    .filter((server) => server.enabled !== false);
+  if (servers.length === 0) {
+    return extras;
+  }
+
+  await mapWithConcurrency(servers, METRICS_CONCURRENCY, async (server) => {
+    try {
+      const metrics = await fetchMetrics(server, {
+        env: options.env,
+        fetchImpl: options.fetchImpl,
+        // Cap the request timeout: discovery timeouts must not stall status.
+        timeoutMs: Math.min(server.timeoutMs ?? 5000, METRICS_TIMEOUT_CAP_MS),
+        ...(options.signal ? { signal: options.signal } : {}),
+      });
+      extras.set(server.name, { metrics });
+    } catch (err) {
+      extras.set(server.name, { metricsError: formatProbeErrorText(err) });
+    }
+  });
+  return extras;
+}
+
+async function handleStatus(
+  state: BasaltRuntimeState,
+  ctx: PiCommandContext,
+  options: CommandRuntime,
+): Promise<void> {
+  const extras = await collectServerStatusExtras(state, options);
+  notify(ctx, formatServerList(state, extras), "info");
 }
 
 async function handleAdd(
@@ -1056,8 +1510,17 @@ async function dispatchBasaltCommand(
   switch (subcommand) {
     case "":
     case "list":
-    case "status":
+      // `list` stays fast: no metrics fetching.
       notify(ctx, formatServerList(state), "info");
+      return;
+    case "status":
+      await handleStatus(state, ctx, options);
+      return;
+    case "ping":
+      await handlePing(state, ctx, options);
+      return;
+    case "doctor":
+      await handleDoctor(state, ctx, options);
       return;
     case "use":
       await handleUse(pi, state, ctx, rest);

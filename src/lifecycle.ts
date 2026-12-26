@@ -1,6 +1,6 @@
 import { notify } from "./ui.ts";
 import { setTimeout as delay } from "node:timers/promises";
-import { BasaltClientError, fetchModels, loadModel } from "./client.ts";
+import { BasaltClientError, fetchHealth, fetchModels, loadModel } from "./client.ts";
 import { syncServer } from "./sync.ts";
 import type {
   BasaltModelRow,
@@ -19,6 +19,12 @@ interface LifecycleOptions {
    * adaptively from 500ms toward a 2s cap on its own.
    */
   pollIntervalMs?: number;
+  /**
+   * Internal/test tuning only: minimum elapsed time between two progress
+   * notifications in milliseconds. Production callers should leave this
+   * unset; progress is throttled to at most one notification every 5s.
+   */
+  progressThrottleMs?: number;
 }
 
 /** Passive watch jobs stop after this many consecutive idle polls. */
@@ -76,6 +82,25 @@ export function createLifecycle(
     const deadline = AbortSignal.timeout(timeoutMs);
     const requestSignal = AbortSignal.any([signal, deadline]);
     const expired = () => deadline.aborted || elapsed() >= timeoutMs;
+    // Progress announcements for explicit loads: only strictly increasing
+    // percentages, at most one per throttle window since the last one.
+    const progressThrottleMs = options.progressThrottleMs ?? 5000;
+    let lastProgressPercent: number | null = null;
+    let lastProgressAt = -Infinity;
+    function reportProgress(percent: number | null | undefined) {
+      if (typeof percent !== "number" || !Number.isFinite(percent)) return;
+      // Servers may report out-of-range values: clamp to [0, 100] and never
+      // announce 0%, which carries no useful progress information.
+      const rounded = Math.min(100, Math.max(0, Math.round(percent)));
+      if (rounded === 0) return;
+      // Unchanged or decreasing percentages are never worth announcing.
+      if (lastProgressPercent !== null && rounded <= lastProgressPercent) return;
+      const now = elapsed();
+      if (now - lastProgressAt < progressThrottleMs) return;
+      lastProgressPercent = rounded;
+      lastProgressAt = now;
+      notify(ctx, `Loading ${target}… ${rounded}%`, "info");
+    }
     const request = {
       signal: requestSignal,
       env: options.env,
@@ -135,6 +160,28 @@ export function createLifecycle(
           // ready, failed or the deadline.
           idlePolls += 1;
           if (idlePolls >= MAX_IDLE_POLLS) break;
+        } else {
+          // Explicit loads report weight-loading progress from /health while
+          // the model is still loading. The probe is best-effort: readiness
+          // still comes only from /v1/models, never from /health. It must
+          // also never delay or steal budget from readiness confirmation, so
+          // it only runs while a healthy slice of the load timeout remains.
+          const remaining = timeoutMs - elapsed();
+          if (remaining > 750) {
+            try {
+              // AbortSignal.timeout requires an integer, hence the floor.
+              const probeTimeoutMs = Math.max(1,
+                Math.floor(Math.min(server.timeoutMs ?? 5000, 2000, remaining - 500)));
+              const health = await fetchHealth(server.baseUrl, {
+                timeoutMs: probeTimeoutMs,
+                fetchImpl: options.fetchImpl,
+                signal: requestSignal,
+              });
+              reportProgress(health.percent);
+            } catch {
+              // A failing progress probe must never abort or fail the load.
+            }
+          }
         }
         pollDelay = Math.min(pollDelay * 2, MAX_POLL_INTERVAL_MS);
       }

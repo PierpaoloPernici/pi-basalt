@@ -1,6 +1,7 @@
 import { normalizeBaseUrl, resolveSecretValueAsync } from "./config.ts";
 import type {
   BasaltHealthResponse,
+  BasaltMetricsResponse,
   BasaltModelRow,
   BasaltServerConfig,
 } from "./types.ts";
@@ -316,6 +317,39 @@ export async function fetchHealth(
   );
 
   return body as BasaltHealthResponse;
+}
+
+/**
+ * Fetches runtime metrics from GET {baseUrl}/metrics. The server returns
+ * JSON by default, so no Prometheus Accept header is sent.
+ */
+export async function fetchMetrics(
+  server: BasaltServerConfig,
+  options?: {
+    env?: NodeJS.ProcessEnv;
+    fetchImpl?: typeof fetch;
+    signal?: AbortSignal;
+    /** Per-request timeout override; defaults to the server timeout or 5000ms. */
+    timeoutMs?: number;
+  },
+): Promise<BasaltMetricsResponse> {
+  const apiKey = await resolveSecretValueAsync(server.apiKey, options?.env);
+  const url = `${normalizeBaseUrl(server.baseUrl)}/metrics`;
+  const resolvedHeaders = await resolveHeaderValues(server.headers, options?.env);
+  const headers = buildAuthHeaders(apiKey, resolvedHeaders);
+  const timeoutMs = options?.timeoutMs ?? server.timeoutMs ?? 5000;
+  const fetchImpl = options?.fetchImpl ?? globalThis.fetch;
+
+  const { body } = await performJsonRequest(
+    url,
+    { method: "GET", headers },
+    timeoutMs,
+    fetchImpl,
+    collectMessageSecrets(apiKey, resolvedHeaders),
+    options?.signal,
+  );
+
+  return body as BasaltMetricsResponse;
 }
 
 export async function fetchModels(

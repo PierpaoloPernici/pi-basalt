@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type {
+  BasaltMetricsResponse,
   BasaltRuntimeState,
   BasaltServerConfig,
   MappedBasaltModel,
   ServerSyncResult,
 } from "../src/types.ts";
-import type { ModelEntry } from "../src/ui.ts";
+import type { ModelEntry, ServerStatusExtras } from "../src/ui.ts";
 import {
   formatModalities,
   notificationMarker,
@@ -394,6 +395,204 @@ describe("formatServerList", () => {
         "[basalt] http://down.local:9000 — error: connection refused (42ms, api=openai-completions)",
       ].join("\n"),
     );
+  });
+});
+
+describe("formatServerList with metrics extras", () => {
+  function singleState(): BasaltRuntimeState {
+    return makeState([
+      {
+        server: makeServer({ name: "gpu", baseUrl: "http://gpu.local:8080" }),
+        ok: true,
+        latencyMs: 7,
+        models: [],
+        skippedFailed: [],
+        hasStarting: false,
+        registeredCount: 0,
+        syncedAt: Date.now(),
+      },
+    ]);
+  }
+
+  function extrasFor(metrics?: BasaltMetricsResponse, metricsError?: string): Map<string, ServerStatusExtras> {
+    const map = new Map<string, ServerStatusExtras>();
+    map.set("gpu", { metrics, metricsError });
+    return map;
+  }
+
+  const header = "[gpu] http://gpu.local:8080 — ok (7ms, api=openai-completions)";
+
+  it("keeps output identical when extras is absent or has no entry for the server", () => {
+    const plain = formatServerList(singleState());
+    assert.equal(plain.startsWith(header), true);
+
+    const otherExtras = new Map<string, ServerStatusExtras>();
+    otherExtras.set("elsewhere", { metrics: { machine: { gpu: { used_mib: 100, total_mib: 200 } } } });
+    assert.equal(formatServerList(singleState(), otherExtras), plain);
+
+    const emptyMetricsExtras = new Map<string, ServerStatusExtras>();
+    emptyMetricsExtras.set("gpu", {});
+    assert.equal(formatServerList(singleState(), emptyMetricsExtras), plain);
+  });
+
+  it("renders the full VRAM line with all fields present", () => {
+    const output = formatServerList(
+      singleState(),
+      extrasFor({
+        vram: { reserve_mib: 512 },
+        machine: { gpu: { used_mib: 18636.8, total_mib: 24576, util_pct: 12, temp_c: 43 } },
+      }),
+    );
+    const lines = output.split("\n");
+    assert.equal(lines[0], header);
+    assert.equal(lines[1], "  VRAM 18.2/24.0 GiB · reserve 512 MiB · 43°C · 12% util");
+  });
+
+  it("omits missing, zero, or invalid used/total and temp/util parts", () => {
+    // No gpu object at all: only reserve shows.
+    const noGpu = formatServerList(singleState(), extrasFor({ vram: { reserve: 256 } }));
+    assert.equal(noGpu.split("\n")[1], "  VRAM reserve 256 MiB");
+
+    // Zero/invalid used or total: used/total part omitted, rest kept.
+    const junk = formatServerList(
+      singleState(),
+      extrasFor({
+        machine: { gpu: { used_mib: 0, total_mib: Number.NaN, temp_c: 55, util_pct: 80 } },
+      }),
+    );
+    assert.equal(junk.split("\n")[1], "  VRAM 55°C · 80% util");
+
+    // Everything missing/invalid: no VRAM line at all.
+    const nothing = formatServerList(
+      singleState(),
+      extrasFor({ machine: { gpu: { used_mib: null, total_mib: null, temp_c: null, util_pct: null } } }),
+    );
+    assert.equal(nothing, header);
+
+    // Completely empty metrics: no VRAM line.
+    assert.equal(formatServerList(singleState(), extrasFor({})), header);
+  });
+
+  it("validates metric ranges and drops out-of-range values", () => {
+    // util outside 0..100 and temp outside -100..200 are dropped.
+    const outOfRange = formatServerList(
+      singleState(),
+      extrasFor({ machine: { gpu: { used_mib: 1000, total_mib: 2000, temp_c: 250, util_pct: 140 } } }),
+    );
+    assert.equal(outOfRange.split("\n")[1], "  VRAM 1.0/2.0 GiB");
+
+    // Negative temp below -100 is dropped entirely.
+    const coldJunk = formatServerList(singleState(), extrasFor({ machine: { gpu: { temp_c: -150 } } }));
+    assert.equal(coldJunk, header);
+
+    // Boundaries are inclusive.
+    const boundaries = formatServerList(
+      singleState(),
+      extrasFor({ vram: { reserve_mib: 0 }, machine: { gpu: { temp_c: -100, util_pct: 100 } } }),
+    );
+    assert.equal(boundaries.split("\n")[1], "  VRAM reserve 0 MiB · -100°C · 100% util");
+
+    // A negative reserve is dropped.
+    const negativeReserve = formatServerList(singleState(), extrasFor({ vram: { reserve_mib: -5 } }));
+    assert.equal(negativeReserve, header);
+
+    // util exactly 0 is still valid.
+    const zeroUtil = formatServerList(singleState(), extrasFor({ machine: { gpu: { util_pct: 0 } } }));
+    assert.equal(zeroUtil.split("\n")[1], "  VRAM 0% util");
+  });
+
+  it("reads reserve from tolerant vram shapes", () => {
+    const applied = formatServerList(
+      singleState(),
+      extrasFor({ vram: { applied: { reserve_mib: 1024 } } }),
+    );
+    assert.equal(applied.split("\n")[1], "  VRAM reserve 1024 MiB");
+
+    const bad = formatServerList(
+      singleState(),
+      extrasFor({ vram: { reserve_mib: "lots", applied: "nonsense" } }),
+    );
+    assert.equal(bad, header);
+  });
+
+  it("shows the error placeholder instead of VRAM data and never throws", () => {
+    const output = formatServerList(
+      singleState(),
+      extrasFor({ machine: { gpu: { used_mib: 100, total_mib: 200 } } }, "timeout"),
+    );
+    assert.equal(output.split("\n")[1], "  VRAM unavailable (timeout)");
+
+    // Whitespace-only error counts as absent, metrics still render.
+    const blank = formatServerList(singleState(), extrasFor(undefined, "   "));
+    assert.equal(blank, header);
+  });
+
+  it("never leaks apiKey or header values through metrics extras", () => {
+    const secret = "sk-never-print-me";
+    const state = makeState([
+      {
+        server: makeServer({ name: "gpu", baseUrl: "http://gpu.local:8080", apiKey: secret }),
+        ok: true,
+        latencyMs: 7,
+        models: [makeModel({ raw: { id: "m1" } })],
+        skippedFailed: [],
+        hasStarting: false,
+        registeredCount: 1,
+        syncedAt: Date.now(),
+      },
+    ]);
+    const output = formatServerList(
+      state,
+      extrasFor({ machine: { gpu: { name: secret, used_mib: 1024, total_mib: 2048 } } }),
+    );
+    assert.equal(output.includes(secret), false);
+    assert.equal(output.includes("apiKey"), false);
+  });
+
+  it("shows parked=MiB in model extras alongside run/queue", () => {
+    const state = makeState([
+      {
+        server: makeServer({ name: "gpu", baseUrl: "http://gpu.local:8080" }),
+        ok: true,
+        latencyMs: 7,
+        models: [
+          makeModel({ status: "unloaded", raw: { id: "cold-model", parked_mib: 2048 } }),
+          makeModel({ raw: { id: "hot-model", running: 1, queued: 0 } }),
+          makeModel({ raw: { id: "plain-model" } }),
+        ],
+        skippedFailed: [],
+        hasStarting: false,
+        registeredCount: 3,
+        syncedAt: Date.now(),
+      },
+    ]);
+    const output = formatServerList(state);
+    const lines = output.split("\n");
+    assert.equal(lines[1], "  ○ cold-model  32K/16K  unloaded  text  no-reasoning  parked=2048MiB");
+    assert.equal(lines[2], "  ● hot-model  32K/16K  text  no-reasoning  run=1 queue=0");
+    assert.equal(lines[3], "  ● plain-model  32K/16K  text  no-reasoning");
+  });
+
+  it("omits parked=0MiB from model extras", () => {
+    const state = makeState([
+      {
+        server: makeServer({ name: "gpu", baseUrl: "http://gpu.local:8080" }),
+        ok: true,
+        latencyMs: 7,
+        models: [
+          makeModel({ raw: { id: "zero-parked", parked_mib: 0 } }),
+          makeModel({ raw: { id: "parked", parked_mib: 512 } }),
+        ],
+        skippedFailed: [],
+        hasStarting: false,
+        registeredCount: 2,
+        syncedAt: Date.now(),
+      },
+    ]);
+    const output = formatServerList(state);
+    const lines = output.split("\n");
+    assert.equal(lines[1], "  ● zero-parked  32K/16K  text  no-reasoning");
+    assert.equal(lines[2], "  ● parked  32K/16K  text  no-reasoning  parked=512MiB");
   });
 });
 

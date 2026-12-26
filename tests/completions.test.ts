@@ -76,7 +76,7 @@ describe("BASALT_SUBCOMMANDS", () => {
   it("contains all expected subcommands", () => {
     assert.deepEqual(
       BASALT_SUBCOMMANDS.map((c) => c.value),
-      ["list", "status", "use", "refresh", "add", "edit", "remove", "load", "unload"],
+      ["list", "status", "ping", "doctor", "use", "refresh", "add", "edit", "remove", "load", "unload"],
     );
   });
 });
@@ -92,6 +92,14 @@ describe("getBasaltArgumentCompletions", () => {
     assert.deepEqual(
       getBasaltArgumentCompletions("un", emptyState).map((c) => c.value),
       ["unload"],
+    );
+    assert.deepEqual(
+      getBasaltArgumentCompletions("doc", emptyState).map((c) => c.value),
+      ["doctor"],
+    );
+    assert.deepEqual(
+      getBasaltArgumentCompletions("PI", emptyState).map((c) => c.value),
+      ["ping"],
     );
     assert.deepEqual(getBasaltArgumentCompletions("zzz", emptyState), []);
   });
@@ -213,5 +221,7 @@ describe("getBasaltArgumentCompletions", () => {
     assert.deepEqual(getBasaltArgumentCompletions("unknown foo", state), []);
     assert.deepEqual(getBasaltArgumentCompletions("list ", state), []);
     assert.deepEqual(getBasaltArgumentCompletions("add server", state), []);
+    assert.deepEqual(getBasaltArgumentCompletions("ping ", state), []);
+    assert.deepEqual(getBasaltArgumentCompletions("doctor ", state), []);
   });
 });

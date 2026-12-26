@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createServer, type Server, type ServerResponse } from "node:http";
 import { after, describe, it } from "node:test";
-import { BasaltClientError, fetchHealth, fetchModels } from "../src/client.ts";
+import { BasaltClientError, fetchHealth, fetchMetrics, fetchModels } from "../src/client.ts";
 import type { BasaltServerConfig } from "../src/types.ts";
 
 /**
@@ -214,6 +214,101 @@ describe("integration: abort", () => {
       assert.equal(err.code, "timeout");
       return true;
     });
+  });
+});
+
+describe("integration: metrics", () => {
+  it("fetches /metrics JSON from a local server with auth", async () => {
+    let seenAuth: string | null = null;
+    const port = await start((req, res) => {
+      if (req.url === "/metrics") {
+        seenAuth = req.headers.authorization ?? null;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            vram: { total: 24576 },
+            machine: {
+              gpu: {
+                name: "RTX 4090",
+                used_mib: 1024,
+                total_mib: 24576,
+                util_pct: 12,
+                temp_c: 55,
+                power_w: 120.5,
+              },
+            },
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    const metrics = await fetchMetrics(
+      {
+        name: "gpu",
+        baseUrl: `http://127.0.0.1:${port}`,
+        apiKey: "!printf integration-key",
+      },
+      { env: {}, fetchImpl: globalThis.fetch },
+    );
+
+    assert.equal(metrics.machine?.gpu?.name, "RTX 4090");
+    assert.equal(metrics.machine?.gpu?.util_pct, 12);
+    assert.deepEqual(metrics.vram, { total: 24576 });
+    assert.equal(seenAuth, "Bearer integration-key");
+  });
+
+  it("maps a 401 from /metrics to an auth error", async () => {
+    const port = await start((_req, res) => {
+      res.writeHead(401, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "unauthorized" }));
+    });
+
+    await assert.rejects(
+      () =>
+        fetchMetrics(
+          {
+            name: "gpu",
+            baseUrl: `http://127.0.0.1:${port}`,
+            apiKey: "bad-key",
+          },
+          { env: {}, fetchImpl: globalThis.fetch },
+        ),
+      (err: unknown) => {
+        assert.ok(err instanceof BasaltClientError);
+        assert.equal(err.code, "auth");
+        assert.equal(err.status, 401);
+        return true;
+      },
+    );
+  });
+
+  it("times out a stalled /metrics body via the timeoutMs option", async () => {
+    const port = await start((_req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.write("{\"machine\": ");
+      // Never finish: the client timeout must fire while the body stalls.
+    });
+
+    await assert.rejects(
+      () =>
+        fetchMetrics(
+          {
+            name: "gpu",
+            baseUrl: `http://127.0.0.1:${port}`,
+            // The server timeout is long; the option must win.
+            timeoutMs: 60_000,
+          },
+          { env: {}, fetchImpl: globalThis.fetch, timeoutMs: 150 },
+        ),
+      (err: unknown) => {
+        assert.ok(err instanceof BasaltClientError);
+        assert.equal(err.code, "timeout");
+        return true;
+      },
+    );
   });
 });
 

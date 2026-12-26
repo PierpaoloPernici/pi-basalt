@@ -6,6 +6,8 @@ import { formatModelPickerRow, sortModelsForAction } from "./ui.ts";
 export const BASALT_SUBCOMMANDS: readonly PiArgumentCompletion[] = [
   { value: "list", label: "list — show servers and models" },
   { value: "status", label: "status — inspect server and model status" },
+  { value: "ping", label: "ping — probe server health and latency" },
+  { value: "doctor", label: "doctor — run read-only diagnostics" },
   { value: "use", label: "use — pick and switch to a Basalt model" },
   { value: "refresh", label: "refresh — re-sync servers and models" },
   { value: "add", label: "add — add a Basalt server" },

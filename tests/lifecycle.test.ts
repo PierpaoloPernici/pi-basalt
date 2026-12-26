@@ -7,7 +7,11 @@ import type { BasaltServerConfig, PiCommandContext, PiExtensionAPI } from "../sr
 
 async function setup(
   fetchImpl: typeof fetch,
-  options: { pollIntervalMs?: number; server?: Partial<BasaltServerConfig> } = {},
+  options: {
+    pollIntervalMs?: number;
+    progressThrottleMs?: number;
+    server?: Partial<BasaltServerConfig>;
+  } = {},
 ) {
   const state = createRuntimeState();
   const server: BasaltServerConfig = {
@@ -28,6 +32,7 @@ async function setup(
   const lifecycle = createLifecycle(pi, state, {
     fetchImpl,
     pollIntervalMs: options.pollIntervalMs,
+    progressThrottleMs: options.progressThrottleMs,
   });
   return { lifecycle, state, server, ctx, notices };
 }
@@ -114,8 +119,11 @@ describe("model lifecycle", () => {
   it("backs off readiness polls adaptively and keeps them increasing", async () => {
     const pollTimes: number[] = [];
     const { lifecycle, server, ctx, notices } = await setup(
-      async (_, init) => {
+      async (url, init) => {
         if (init?.method === "POST") return Response.json({ status: "loaded" });
+        // Health probes carry no progress here and must not disturb the
+        // recorded readiness poll timings.
+        if (String(url).includes("/health")) return Response.json({});
         pollTimes.push(performance.now());
         return models("unloaded");
       },
@@ -133,6 +141,165 @@ describe("model lifecycle", () => {
         `poll delays must not shrink: ${delays.map((n) => n.toFixed(1)).join(", ")}`);
     }
     assert.match(notices[1], /Could not confirm readiness/);
+  });
+
+  it("reports increasing weight-loading progress for explicit loads", async () => {
+    const percents = [10, 10, 50, 90];
+    let healthCalls = 0;
+    let polls = 0;
+    const { lifecycle, server, ctx, notices } = await setup(
+      async (url, init) => {
+        if (init?.method === "POST") return Response.json({ status: "loading" });
+        if (String(url).includes("/health")) {
+          const percent = percents[Math.min(healthCalls, percents.length - 1)];
+          healthCalls += 1;
+          return Response.json({ status: "loading", loading: true, loaded: false, percent });
+        }
+        polls += 1;
+        return models(polls >= 9 ? "loaded" : "unloaded");
+      },
+      { pollIntervalMs: 20, progressThrottleMs: 5 },
+    );
+    await lifecycle.load(server, "base", ctx);
+    const progress = notices.filter((n) => /… \d+%$/.test(n));
+    // The repeated 10% probe emits nothing (value unchanged); every other
+    // announcement carries a strictly higher rounded percentage.
+    assert.deepEqual(
+      progress.map((n) => Number(n.match(/… (\d+)%$/)?.[1])),
+      [10, 50, 90],
+    );
+    for (const n of progress) assert.match(n, /Loading "local\/base"… \d+%$/);
+    assert.ok(healthCalls >= 4, `expected a health probe per poll, got ${healthCalls}`);
+    assert.match(notices[notices.length - 1], /Ready in \d+\.\ds/);
+  });
+
+  it("throttles progress notifications to one per window", async () => {
+    let healthCalls = 0;
+    const { lifecycle, server, ctx, notices } = await setup(
+      async (url, init) => {
+        if (init?.method === "POST") return Response.json({ status: "loading" });
+        if (String(url).includes("/health")) {
+          healthCalls += 1;
+          // Every probe reports a new percentage; the default 5000ms throttle
+          // window must still admit only the first one within this short load.
+          return Response.json({ percent: 5 + healthCalls * 10 });
+        }
+        return models("unloaded");
+      },
+      // The deadline must leave enough remaining budget for the progress
+      // probe gate (remaining > 750ms) to keep probing during the load.
+      { pollIntervalMs: 10, server: { loadTimeoutMs: 800 } },
+    );
+    await lifecycle.load(server, "base", ctx);
+    const progress = notices.filter((n) => /… \d+%$/.test(n));
+    assert.equal(progress.length, 1);
+    assert.match(progress[0], /Loading "local\/base"… 15%$/);
+    assert.ok(healthCalls >= 2, `expected repeated health probes, got ${healthCalls}`);
+    assert.match(notices[notices.length - 1], /Could not confirm readiness/);
+  });
+
+  it("clamps out-of-range health percentages and never emits 0%", async () => {
+    const percents = [-5, 0, 150, 150];
+    let healthCalls = 0;
+    let polls = 0;
+    const { lifecycle, server, ctx, notices } = await setup(
+      async (url, init) => {
+        if (init?.method === "POST") return Response.json({ status: "loading" });
+        if (String(url).includes("/health")) {
+          const percent = percents[Math.min(healthCalls, percents.length - 1)];
+          healthCalls += 1;
+          return Response.json({ status: "loading", loading: true, loaded: false, percent });
+        }
+        polls += 1;
+        return models(polls >= 10 ? "loaded" : "unloaded");
+      },
+      { pollIntervalMs: 20, progressThrottleMs: 5 },
+    );
+    await lifecycle.load(server, "base", ctx);
+    const progress = notices.filter((n) => /… \d+%$/.test(n));
+    // -5 and 0 must never produce a progress line; 150 clamps to 100 once
+    // and the repeated 150 is not strictly increasing.
+    assert.deepEqual(
+      progress.map((n) => Number(n.match(/… (\d+)%$/)?.[1])),
+      [100],
+    );
+    for (const n of progress) assert.match(n, /Loading "local\/base"… \d+%$/);
+    assert.match(notices[notices.length - 1], /Ready in \d+\.\ds/);
+  });
+
+  it("confirms readiness quickly while the /health probe hangs", async () => {
+    let polls = 0;
+    let healthCalls = 0;
+    const { lifecycle, server, ctx, notices } = await setup(
+      async (url, init) => {
+        if (init?.method === "POST") return Response.json({ status: "loading" });
+        if (String(url).includes("/health")) {
+          healthCalls += 1;
+          // The probe never resolves: it only ends when its timeout signal
+          // aborts it, and its bounded timeout must not stall the load.
+          await new Promise((_resolve, reject) => {
+            const signal = init?.signal;
+            if (signal?.aborted) reject(new Error("aborted"));
+            else signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+          });
+          return Response.json({ percent: 50 });
+        }
+        polls += 1;
+        return models(polls >= 3 ? "loaded" : "unloaded");
+      },
+      { pollIntervalMs: 10, server: { timeoutMs: 200, loadTimeoutMs: 5000 } },
+    );
+    const started = performance.now();
+    await lifecycle.load(server, "base", ctx);
+    const elapsedMs = performance.now() - started;
+    // Readiness comes from /v1/models only: one bounded hanging probe must
+    // not delay the Ready announcement beyond a fraction of the budget.
+    assert.ok(healthCalls >= 1, `expected at least one health probe, got ${healthCalls}`);
+    assert.ok(elapsedMs < 1000, `expected fast readiness despite hanging probe, took ${elapsedMs.toFixed(0)}ms`);
+    assert.equal(notices.length, 2);
+    assert.match(notices[0], /Loading/);
+    assert.match(notices[1], /Ready in \d+\.\ds/);
+    // A hanging probe reports nothing and never hangs the job.
+    assert.equal(notices.some((n) => n.includes("%")), false);
+  });
+
+  it("keeps passive watch jobs silent: no health probes, no progress", async () => {
+    let healthRequests = 0;
+    const { lifecycle, server, ctx, notices } = await setup(async (url, init) => {
+      if (init?.method === "POST") throw new Error("passive watch must not POST");
+      if (String(url).includes("/health")) {
+        healthRequests += 1;
+        return Response.json({ percent: 42 });
+      }
+      return models("loaded");
+    }, { pollIntervalMs: 5 });
+    lifecycle.watch(server, "base", ctx);
+    for (let i = 0; i < 100 && notices.length < 2; i++) await delay(10);
+    lifecycle.stop();
+    assert.equal(healthRequests, 0);
+    assert.equal(notices.length, 2);
+    assert.match(notices[0], /Loading/);
+    assert.match(notices[1], /Ready in \d+\.\ds/);
+    assert.equal(notices.some((n) => n.includes("%")), false);
+  });
+
+  it("swallows /health failures without failing the load", async () => {
+    let polls = 0;
+    let healthCalls = 0;
+    const { lifecycle, server, ctx, notices } = await setup(async (url, init) => {
+      if (init?.method === "POST") return Response.json({ status: "loading" });
+      if (String(url).includes("/health")) {
+        healthCalls += 1;
+        return new Response("unavailable", { status: 500 });
+      }
+      polls += 1;
+      return models(polls >= 3 ? "loaded" : "unloaded");
+    }, { pollIntervalMs: 10 });
+    await lifecycle.load(server, "base", ctx);
+    assert.ok(healthCalls >= 1, `expected at least one health probe, got ${healthCalls}`);
+    assert.equal(notices.length, 2);
+    assert.match(notices[0], /Loading/);
+    assert.match(notices[1], /Ready in \d+\.\ds/);
   });
 
   it("stops passive observation after bounded idle polls and warns once", async () => {
