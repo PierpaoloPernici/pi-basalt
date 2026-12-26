@@ -87,7 +87,10 @@ export function createLifecycle(
     const progressThrottleMs = options.progressThrottleMs ?? 5000;
     let lastProgressPercent: number | null = null;
     let lastProgressAt = -Infinity;
+    // Aborted when the job settles so a slow progress probe never outlives it.
+    let probeController: AbortController | null = null;
     function reportProgress(percent: number | null | undefined) {
+      if (!active()) return;
       if (typeof percent !== "number" || !Number.isFinite(percent)) return;
       // Servers may report out-of-range values: clamp to [0, 100] and never
       // announce 0%, which carries no useful progress information.
@@ -162,25 +165,30 @@ export function createLifecycle(
           if (idlePolls >= MAX_IDLE_POLLS) break;
         } else {
           // Explicit loads report weight-loading progress from /health while
-          // the model is still loading. The probe is best-effort: readiness
-          // still comes only from /v1/models, never from /health. It must
-          // also never delay or steal budget from readiness confirmation, so
-          // it only runs while a healthy slice of the load timeout remains.
+          // the model is still loading. The probe is fire-and-forget: readiness
+          // comes only from /v1/models and must never wait on /health, so a
+          // slow or hanging probe can neither delay confirmation nor keep the
+          // job alive. Only one probe runs at a time, only while a healthy
+          // slice of the load budget remains, and a failing probe is ignored.
           const remaining = timeoutMs - elapsed();
-          if (remaining > 750) {
-            try {
-              // AbortSignal.timeout requires an integer, hence the floor.
-              const probeTimeoutMs = Math.max(1,
-                Math.floor(Math.min(server.timeoutMs ?? 5000, 2000, remaining - 500)));
-              const health = await fetchHealth(server.baseUrl, {
-                timeoutMs: probeTimeoutMs,
-                fetchImpl: options.fetchImpl,
-                signal: requestSignal,
-              });
-              reportProgress(health.percent);
-            } catch {
+          if (probeController === null && remaining > 750) {
+            // AbortSignal.timeout requires an integer, hence the floor.
+            const probeTimeoutMs = Math.max(1,
+              Math.floor(Math.min(server.timeoutMs ?? 5000, 2000, remaining - 500)));
+            const controller = new AbortController();
+            probeController = controller;
+            const probeSignal = AbortSignal.any([requestSignal, controller.signal]);
+            void fetchHealth(server.baseUrl, {
+              timeoutMs: probeTimeoutMs,
+              fetchImpl: options.fetchImpl,
+              signal: probeSignal,
+            }).then((health) => {
+              if (probeController === controller) reportProgress(health.percent);
+            }).catch(() => {
               // A failing progress probe must never abort or fail the load.
-            }
+            }).finally(() => {
+              if (probeController === controller) probeController = null;
+            });
           }
         }
         pollDelay = Math.min(pollDelay * 2, MAX_POLL_INTERVAL_MS);
@@ -199,6 +207,8 @@ export function createLifecycle(
       notify(ctx, `${message} ${target} after ${seconds}s (${reason}). Run /basalt refresh.`,
         failed ? "error" : "warning");
     }).finally(() => {
+      probeController?.abort();
+      probeController = null;
       if (jobs.get(key) === job) jobs.delete(key);
     });
     return job.done;
