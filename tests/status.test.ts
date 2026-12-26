@@ -30,7 +30,9 @@ function setup(loadOnSelect?: BasaltServerConfig["loadOnSelect"], status = "unlo
       async select(_, choices) { calls.push("ask"); return choices[0]; },
     },
   };
+  const running = new Set<string>();
   const monitor = createStatus(pi, state, {
+    isRunning(server, base) { return base === "base" && running.has(server.baseUrl); },
     async load(_, id) { calls.push("load " + id); },
     watch(_, id) { calls.push("watch " + id); },
     stop() { calls.push("stop"); },
@@ -41,7 +43,7 @@ function setup(loadOnSelect?: BasaltServerConfig["loadOnSelect"], status = "unlo
     await emit("model_select", { model, source });
     await new Promise<void>((resolve) => setImmediate(resolve));
   };
-  return { ctx, emit, select, calls, monitor, mapped };
+  return { ctx, emit, select, calls, monitor, mapped, server, running };
 }
 
 describe("Basalt model status", () => {
@@ -77,7 +79,7 @@ describe("Basalt model status", () => {
     const s = setup("always");
     await s.select("cycle");
     await s.select();
-    s.monitor.progress("gpu", "base", "loading");
+    s.running.add(s.server.baseUrl);
     await s.select();
     await s.emit("before_agent_start");
     assert.deepEqual(s.calls, ["load adapter"]);
@@ -85,10 +87,18 @@ describe("Basalt model status", () => {
     assert.equal(s.calls.at(-1), "stop");
   });
 
+  it("allows loading on a replacement endpoint", async () => {
+    const s = setup("always");
+    s.running.add(s.server.baseUrl);
+    s.server.baseUrl = "http://localhost:9000";
+    await s.select();
+    assert.deepEqual(s.calls, ["load adapter"]);
+  });
+
   it("watches starting models once across refreshes", async () => {
     const s = setup("ask", "starting");
     await s.select();
-    s.monitor.progress("gpu", "base", "loading");
+    s.running.add(s.server.baseUrl);
     s.monitor.refresh();
     assert.deepEqual(s.calls, ["watch adapter"]);
   });
@@ -97,7 +107,6 @@ describe("Basalt model status", () => {
     const s = setup("ask", "loaded");
     await s.select();
     s.mapped[1].status = "unloaded";
-    s.monitor.progress("gpu", "other", "ready");
     await s.emit("before_agent_start");
     assert.deepEqual(s.calls, ["watch adapter"]);
   });

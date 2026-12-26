@@ -9,9 +9,7 @@ export default async function basaltExtension(
   pi: PiExtensionAPI,
 ): Promise<void> {
   const state = createRuntimeState();
-  const lifecycle = createLifecycle(pi, state, {
-    onProgress: (server, id, phase) => status.progress(server, id, phase),
-  });
+  const lifecycle = createLifecycle(pi, state);
   const status = createStatus(pi, state, lifecycle);
   status.install();
   registerBasaltCommand(pi, state, { lifecycle, onRefresh: status.refresh });

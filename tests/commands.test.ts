@@ -823,6 +823,65 @@ describe("registerBasaltCommand", () => {
     assert.equal(seenAuthHeaders[1], null);
   });
 
+  it("treats malformed dollar-prefixed keys as literal and never echoes them in edit prompts or errors", async () => {
+    const { globalPath, projectPath } = createTempPaths();
+    // Synthetic values only; "$bad key" is NOT a valid secret reference,
+    // so it must never be shown back in prompts and must be scrubbed.
+    const malformedDollarKey = "$bad key";
+    fs.writeFileSync(
+      globalPath,
+      JSON.stringify({
+        servers: [
+          {
+            name: "malformed",
+            baseUrl: "https://malformed.example.com",
+            apiKey: malformedDollarKey,
+            api: "openai-completions",
+          },
+        ],
+      }),
+      "utf8",
+    );
+
+    const fetchImpl: typeof fetch = async () => {
+      // Fail validation with an error message that echoes the key, to prove
+      // scrubbing catches malformed dollar-prefixed literal keys too.
+      throw new Error(`auth failed for ${malformedDollarKey}`);
+    };
+
+    const mockPi = createMockPi();
+    const state = createRuntimeState();
+    registerBasaltCommand(mockPi.api, state, { globalPath, projectPath, env: {}, fetchImpl });
+    assert.ok(mockPi.commandHandler);
+
+    const ctx = createMockCtx({
+      mode: "tui",
+      // Keep URL, keep key (blank), keep max tokens, then decline to save the failed edit.
+      inputs: ["", "", ""],
+      selects: ["openai-completions", "No", "No"],
+      confirms: [false],
+    });
+    await mockPi.commandHandler("edit malformed", ctx.ctx);
+
+    const keyCall = ctx.inputCalls.find((c) => /API key/i.test(c.prompt));
+    assert.ok(keyCall);
+    assert.equal(keyCall.defaultValue, "");
+    assert.ok(!keyCall.prompt.includes(malformedDollarKey));
+
+    const allMsgs = ctx.notifications.map((n) => n.msg).join("\n");
+    assert.equal(allMsgs.includes(malformedDollarKey), false);
+    assert.equal(ctx.confirmPrompts.length, 1);
+    assert.ok(ctx.confirmPrompts[0]?.includes("[REDACTED]"));
+    assert.equal(ctx.confirmPrompts[0]?.includes(malformedDollarKey), false);
+    assert.match(allMsgs, /Canceled updating "malformed"/);
+
+    // The stored config must still hold the malformed key (unchanged by this edit).
+    const saved = JSON.parse(fs.readFileSync(globalPath, "utf8")) as {
+      servers: { apiKey?: string }[];
+    };
+    assert.equal(saved.servers[0]?.apiKey, malformedDollarKey);
+  });
+
   it("handles /basalt edit keeping existing URL, $ENV_VAR apiKey, and maxTokensCap when pressing Enter", async () => {
     const { globalPath, projectPath } = createTempPaths();
     fs.writeFileSync(

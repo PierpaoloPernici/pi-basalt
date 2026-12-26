@@ -1,5 +1,15 @@
 import { execSync } from "node:child_process";
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import {
+  fchmodSync,
+  closeSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { BasaltConfigFile, BasaltServerConfig } from "./types.ts";
@@ -45,6 +55,12 @@ export function normalizeBaseUrl(url: string): string {
 const EXACT_ENV_BRACED_RE = /^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$/;
 const EXACT_ENV_SIMPLE_RE = /^\$([A-Za-z_][A-Za-z0-9_]*)$/;
 const INTERPOLATED_ENV_BRACED_RE = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
+
+export function isSecretReference(value?: string): boolean {
+  const trimmed = value?.trim() ?? "";
+  return EXACT_ENV_SIMPLE_RE.test(trimmed) || EXACT_ENV_BRACED_RE.test(trimmed) ||
+    (trimmed.startsWith("!") && trimmed.length > 1);
+}
 
 export function resolveSecretValue(
   value: string | undefined,
@@ -158,6 +174,27 @@ function readConfigFile(filePath: string): BasaltConfigFile | null {
     if (timeout !== undefined && (!Number.isInteger(timeout) || timeout < 1 || timeout > 2_147_483_647)) {
       throw new Error(`Invalid servers[${i}].loadTimeoutMs in ${filePath}. Expected 1 to 2147483647 ms.`);
     }
+    // Credentials may hold literal keys or secret references; error messages must never echo them.
+    if (Object.hasOwn(server, "apiKey") && typeof server.apiKey !== "string") {
+      throw new Error(
+        `Invalid Basalt config file (${filePath}): servers[${i}].apiKey must be a string.`,
+      );
+    }
+    if (Object.hasOwn(server, "headers")) {
+      const headers: unknown = server.headers;
+      if (typeof headers !== "object" || headers === null || Array.isArray(headers)) {
+        throw new Error(
+          `Invalid Basalt config file (${filePath}): servers[${i}].headers must be an object of string values.`,
+        );
+      }
+      for (const value of Object.values(headers as Record<string, unknown>)) {
+        if (typeof value !== "string") {
+          throw new Error(
+            `Invalid Basalt config file (${filePath}): servers[${i}].headers values must be strings.`,
+          );
+        }
+      }
+    }
     servers.push(server);
   }
 
@@ -236,12 +273,30 @@ export function saveGlobalConfig(
   globalPath?: string,
 ): void {
   const target = globalPath ?? DEFAULT_GLOBAL_CONFIG_PATH;
-  mkdirSync(path.dirname(target), { recursive: true });
-  writeFileSync(target, JSON.stringify(config, null, 2) + "\n", {
-    encoding: "utf8",
-    mode: 0o600,
-  });
-  chmodSync(target, 0o600);
+  const dir = path.dirname(target);
+  mkdirSync(dir, { recursive: true });
+
+  // Write atomically: exclusive 0600 temporary file in the target directory,
+  // then rename over the destination so readers never observe a partial file.
+  const tmpPath = path.join(
+    dir,
+    `.${path.basename(target)}.${process.pid}.${randomUUID()}.tmp`,
+  );
+  let created = false;
+  try {
+    const fd = openSync(tmpPath, "wx", 0o600);
+    created = true;
+    try {
+      fchmodSync(fd, 0o600);
+      writeFileSync(fd, JSON.stringify(config, null, 2) + "\n", "utf8");
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(tmpPath, target);
+  } catch {
+    if (created) rmSync(tmpPath, { force: true });
+    throw new Error(`Failed to write Basalt config file: ${target}`);
+  }
 }
 
 export function upsertServer(

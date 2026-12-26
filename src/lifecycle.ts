@@ -64,11 +64,15 @@ export function createLifecycle(
     const target = `"${name}/${id}"`;
     const active = () => !signal.aborted &&
       (!initial || state.results.get(name)?.server.baseUrl === server.baseUrl);
+    const deadline = AbortSignal.timeout(timeoutMs);
+    const requestSignal = AbortSignal.any([signal, deadline]);
+    const expired = () => deadline.aborted || elapsed() >= timeoutMs;
     const request = {
+      signal: requestSignal,
       env: options.env,
       fetchImpl: ((url, init) => (options.fetchImpl ?? fetch)(url, {
         ...init,
-        signal: init?.signal ? AbortSignal.any([signal, init.signal]) : signal,
+        signal: init?.signal ? AbortSignal.any([requestSignal, init.signal]) : requestSignal,
       })) as typeof fetch,
     };
 
@@ -85,12 +89,12 @@ export function createLifecycle(
 
       // Never re-register the provider on every poll. Refresh only at transitions.
       let refresh = explicit;
-      while (active() && elapsed() < timeoutMs) {
+      while (active() && !expired()) {
         if (refresh) {
           const latest = state.results.get(name)?.server ?? server;
           const result = await syncServer(pi, latest, state, { ...request, deferFailure: true });
           if (!active()) return;
-          if (!result.ok) break;
+          if (expired() || !result.ok) break;
           const phase = statusOf([...result.models.map((m) => m.raw), ...result.skippedFailed], base, id);
           if (phase === "unknown") break;
           if (phase === "ready" || phase === "failed") {
@@ -101,8 +105,8 @@ export function createLifecycle(
             return;
           }
         }
-        await delay(Math.min(1000, timeoutMs - elapsed()), undefined, { signal, ref: false });
-        if (!active() || elapsed() >= timeoutMs) break;
+        await delay(Math.min(1000, timeoutMs - elapsed()), undefined, { signal: requestSignal, ref: false });
+        if (!active() || expired()) break;
         const { models } = await fetchModels(server, request);
         refresh = statusOf(models, base, id) !== "loading";
       }
@@ -113,7 +117,7 @@ export function createLifecycle(
 
     job.done = run().catch((err) => {
       if (!active()) return;
-      const failed = explicit && err instanceof BasaltClientError &&
+      const failed = !expired() && explicit && err instanceof BasaltClientError &&
         (err.code === "auth" || err.code === "http");
       report(failed ? "failed" : "unknown");
       const seconds = (elapsed() / 1000).toFixed(1);
@@ -128,6 +132,9 @@ export function createLifecycle(
   }
 
   return {
+    isRunning(server: BasaltServerConfig, base: string) {
+      return jobs.has(JSON.stringify([server.name, server.baseUrl, base]));
+    },
     load(server: BasaltServerConfig, id: string, ctx: PiCommandContext) {
       return start(server, id, ctx, true);
     },

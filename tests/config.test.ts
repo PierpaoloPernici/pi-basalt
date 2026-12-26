@@ -1,5 +1,14 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -398,6 +407,137 @@ describe("saveGlobalConfig, upsertServer, removeServer", () => {
       assert.deepEqual(JSON.parse(readFileSync(globalPath, "utf8")), {
         servers: [{ name: "beta", baseUrl: "http://b:8080" }],
       });
+    });
+  });
+});
+
+describe("credential validation in config files", () => {
+  it("accepts valid apiKey strings and headers objects with string values", () => {
+    withTempDir((dir) => {
+      const globalPath = path.join(dir, "global.json");
+      const projectPath = path.join(dir, "none.json");
+      writeFileSync(globalPath, JSON.stringify({
+        servers: [{
+          name: "gpu",
+          baseUrl: "https://gpu.example",
+          apiKey: "$GPU_KEY",
+          headers: { "X-Token": "literal", "X-Env": "!printf cmd" },
+        }],
+      }));
+      const config = loadConfig({ globalPath, projectPath });
+      assert.equal(config.servers[0].apiKey, "$GPU_KEY");
+      assert.deepEqual(config.servers[0].headers, {
+        "X-Token": "literal",
+        "X-Env": "!printf cmd",
+      });
+    });
+  });
+
+  it("rejects non-string apiKey without leaking its value", () => {
+    withTempDir((dir) => {
+      const globalPath = path.join(dir, "global.json");
+      const projectPath = path.join(dir, "none.json");
+      for (const apiKey of [123, { token: "leaked-value" }, ["secret"], true]) {
+        writeFileSync(globalPath, JSON.stringify({
+          servers: [{ name: "gpu", baseUrl: "https://gpu.example", apiKey }],
+        }));
+        assert.throws(() => loadConfig({ globalPath, projectPath }), (error) => {
+          assert.ok(error instanceof Error);
+          assert.match(error.message, /apiKey must be a string/);
+          assert.doesNotMatch(error.message, /leaked-value|secret|true|123/);
+          return true;
+        });
+      }
+    });
+  });
+
+  it("rejects malformed headers without leaking values", () => {
+    withTempDir((dir) => {
+      const globalPath = path.join(dir, "global.json");
+      const projectPath = path.join(dir, "none.json");
+      for (const headers of ["token", ["secret"], 42, { "X-Token": 7 }, { "X-Secret": true }]) {
+        writeFileSync(globalPath, JSON.stringify({
+          servers: [{ name: "gpu", baseUrl: "https://gpu.example", headers }],
+        }));
+        assert.throws(() => loadConfig({ globalPath, projectPath }), (error) => {
+          assert.ok(error instanceof Error);
+          assert.match(error.message, /headers/);
+          assert.doesNotMatch(error.message, /X-Secret|X-Token|true/);
+          return true;
+        });
+      }
+    });
+  });
+
+  it("keeps credentials readable through upsert and load round-trips", () => {
+    withTempDir((dir) => {
+      const globalPath = path.join(dir, "basalt.json");
+      const server: BasaltServerConfig = {
+        name: "gpu",
+        baseUrl: "https://gpu.example",
+        apiKey: "$GPU_KEY",
+        headers: { "X-Token": "tok-123" },
+      };
+      upsertServer(server, globalPath);
+      assert.deepEqual(loadConfig({ globalPath, projectPath: path.join(dir, "none.json") }).servers, [server]);
+    });
+  });
+});
+
+describe("atomic saveGlobalConfig", () => {
+  it("writes through a 0600 temp file and leaves no temporary files behind", () => {
+    withTempDir((dir) => {
+      const globalPath = path.join(dir, "basalt.json");
+      const server: BasaltServerConfig = {
+        name: "gpu",
+        baseUrl: "https://gpu.example.com",
+        apiKey: "$GPU_KEY",
+      };
+
+      saveGlobalConfig({ servers: [server] }, globalPath);
+      saveGlobalConfig({ servers: [server, { name: "beta", baseUrl: "http://b:8080" }] }, globalPath);
+
+      // Only the config file itself remains: no .*.tmp leftovers.
+      assert.deepEqual(readdirSync(dir), ["basalt.json"]);
+      const stat = statSync(globalPath);
+      assert.equal(stat.mode & 0o777, 0o600);
+      assert.deepEqual(JSON.parse(readFileSync(globalPath, "utf8")).servers.map((s: { name: string }) => s.name), [
+        "gpu",
+        "beta",
+      ]);
+    });
+  });
+
+  it("preserves the previous config when serialization fails", () => {
+    withTempDir((dir) => {
+      const file = path.join(dir, "basalt.json");
+      saveGlobalConfig({ servers: [] }, file);
+      const original = readFileSync(file, "utf8");
+      const broken = { servers: [], toJSON() { throw new Error("serialization failed"); } };
+      assert.throws(() => saveGlobalConfig(broken, file), /Failed to write/);
+      assert.equal(readFileSync(file, "utf8"), original);
+      assert.deepEqual(readdirSync(dir), ["basalt.json"]);
+    });
+  });
+
+  it("does not leak credential values in write-failure errors", () => {
+    withTempDir((dir) => {
+      // A directory in place of the target file makes the write fail.
+      const globalPath = path.join(dir, "basalt.json");
+      mkdirSync(globalPath);
+      assert.throws(
+        () => saveGlobalConfig({
+          servers: [{ name: "gpu", baseUrl: "https://gpu.example", apiKey: "super-secret-key" }],
+        }, globalPath),
+        (error) => {
+          assert.ok(error instanceof Error);
+          assert.match(error.message, /Failed to write Basalt config file/);
+          assert.doesNotMatch(error.message, /super-secret-key/);
+          return true;
+        },
+      );
+      // No temporary files leaked into the directory.
+      assert.deepEqual(readdirSync(dir), ["basalt.json"]);
     });
   });
 });

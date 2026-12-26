@@ -176,6 +176,7 @@ export interface MappedBasaltModel {
 }
 
 export interface ServerSyncResult {
+  syncToken?: symbol;
   server: BasaltServerConfig;
   ok: boolean;
   error?: string;
@@ -189,6 +190,7 @@ export interface ServerSyncResult {
 }
 
 export interface BasaltRuntimeState {
+  syncTokens?: Map<string, symbol>;
   results: Map<string, ServerSyncResult>;
   registeredProviders: Set<string>;
 }

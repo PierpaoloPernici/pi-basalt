@@ -1,6 +1,6 @@
 import { fetchHealth, unloadModel } from "./client.ts";
 import { getBasaltArgumentCompletions } from "./completions.ts";
-import { loadConfig, normalizeBaseUrl, upsertServer } from "./config.ts";
+import { isSecretReference, loadConfig, normalizeBaseUrl, upsertServer } from "./config.ts";
 import { createLifecycle } from "./lifecycle.ts";
 import { formatProviderId } from "./mapper.ts";
 import {
@@ -97,7 +97,7 @@ function isApiProtocol(value: string): value is BasaltApiProtocol {
 function scrubSecret(message: string, secret: string | undefined): string {
   if (!secret) return message;
   const trimmed = secret.trim();
-  if (!trimmed || trimmed.startsWith("$") || trimmed.startsWith("!")) {
+  if (!trimmed || isSecretReference(trimmed)) {
     return message;
   }
   return message.split(trimmed).join("[REDACTED]");
@@ -343,10 +343,7 @@ async function handleEdit(
     return;
   }
 
-  const isRef = Boolean(
-    existing.apiKey &&
-      (existing.apiKey.startsWith("$") || existing.apiKey.startsWith("!")),
-  );
+  const isRef = isSecretReference(existing.apiKey);
   const hasLiteralKey = Boolean(existing.apiKey && !isRef);
 
   let keyPrompt: string;

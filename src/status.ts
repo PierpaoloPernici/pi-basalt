@@ -3,7 +3,6 @@ import { formatProviderId } from "./mapper.ts";
 import type { BasaltRuntimeState, PiCommandContext, PiExtensionAPI } from "./types.ts";
 
 type Model = NonNullable<PiCommandContext["model"]>;
-type Progress = "loading" | "ready" | "failed" | "unknown";
 
 export function createStatus(
   pi: PiExtensionAPI,
@@ -11,7 +10,6 @@ export function createStatus(
   lifecycle: ReturnType<typeof createLifecycle>,
 ) {
   let active: { model: Model; ctx: PiCommandContext } | undefined;
-  const started = new Set<string>();
 
   function target() {
     if (!active) return;
@@ -22,22 +20,16 @@ export function createStatus(
     if (!result) return;
     const model = result.models.find((m) => m.config.id === id);
     if (!model) return;
-    const key = JSON.stringify([result.server.name, model.parent ?? id]);
-    return { server: result.server, id, key, status: model.status, asleep: model.asleep };
+    const running = lifecycle.isRunning(result.server, model.parent ?? id);
+    return { server: result.server, id, running, status: model.status, asleep: model.asleep };
   }
 
   function refresh() {
     const current = target();
-    if (!active || !current || started.has(current.key)) return;
+    if (!active || !current || current.running) return;
     if (current.status === "starting" || current.status === "loading") {
       lifecycle.watch(current.server, current.id, active.ctx);
     }
-  }
-
-  function progress(serverName: string, id: string, phase: Progress) {
-    const key = JSON.stringify([serverName, id]);
-    if (phase === "loading") started.add(key);
-    else started.delete(key);
   }
 
   function select(model: Model | undefined, ctx: PiCommandContext) {
@@ -52,7 +44,7 @@ export function createStatus(
       select(model, ctx);
       const selected = active;
       const current = target();
-      if (!current || source !== "set" || started.has(current.key)) return;
+      if (!current || source !== "set" || current.running) return;
       if (current.status !== "unloaded" && !current.asleep) return;
       const { server, id } = current;
       if (server.loadOnSelect === "lazy") return;
@@ -66,22 +58,23 @@ export function createStatus(
       }
       // Pi posts its own model notification after this handler returns.
       setImmediate(() => {
-        if (active === selected) void lifecycle.load(server, id, ctx);
+        if (active === selected && target()?.server.baseUrl === server.baseUrl) {
+          void lifecycle.load(server, id, ctx);
+        }
       });
     });
     pi.on("before_agent_start", (_, ctx) => {
       const current = target();
-      if (current && !started.has(current.key) &&
+      if (current && !current.running &&
           (current.status === "unloaded" || current.asleep)) {
         lifecycle.watch(current.server, current.id, ctx);
       }
     });
     pi.on("session_shutdown", () => {
       active = undefined;
-      started.clear();
       lifecycle.stop();
     });
   }
 
-  return { install, progress, refresh };
+  return { install, refresh };
 }

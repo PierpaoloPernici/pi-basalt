@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Security
+
+- Keep literal API keys hidden in edit prompts and errors, including keys beginning with a dollar sign.
+- Save configuration atomically with mode `0600` and reject invalid API key and header types without printing their values.
+
+### Fixed
+
+- Ignore outdated sync responses after a newer sync, removal or disablement.
+- Track model loads by endpoint and apply the load deadline across requests and readiness checks.
+
 ## [0.2.0] - 2026-12-26
 
 ### Added

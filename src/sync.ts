@@ -20,6 +20,7 @@ export function recordSyncFailure(
   state: BasaltRuntimeState,
   result: ServerSyncResult,
 ): void {
+  if (result.syncToken && state.syncTokens?.get(result.server.name) !== result.syncToken) return;
   const providerId = formatProviderId(result.server.name);
   if (state.registeredProviders.has(providerId)) {
     pi.unregisterProvider(providerId);
@@ -32,11 +33,17 @@ export async function syncServer(
   pi: PiExtensionAPI,
   server: BasaltServerConfig,
   state: BasaltRuntimeState,
-  options?: { env?: NodeJS.ProcessEnv; fetchImpl?: typeof fetch; deferFailure?: boolean },
+  options?: { env?: NodeJS.ProcessEnv; fetchImpl?: typeof fetch; deferFailure?: boolean; signal?: AbortSignal },
 ): Promise<ServerSyncResult> {
   const startedAt = Date.now();
+  // A later sync or removal supersedes this request, including deferred failures.
+  const tokens = state.syncTokens ??= new Map<string, symbol>();
+  const syncToken = Symbol();
+  tokens.set(server.name, syncToken);
   try {
     const { models, latencyMs } = await fetchModels(server, options);
+    options?.signal?.throwIfAborted();
+    if (tokens.get(server.name) !== syncToken) throw new Error("Sync superseded");
     const { mapped, skippedFailed, hasStarting } = mapBasaltModels(models, server);
     const providerId = formatProviderId(server.name);
     pi.registerProvider(providerId, buildProviderConfig(server, mapped));
@@ -58,6 +65,7 @@ export async function syncServer(
     const message = err instanceof Error ? err.message : String(err);
     const result: ServerSyncResult = {
       server,
+      syncToken,
       ok: false,
       error: message,
       errorCode: err instanceof BasaltClientError ? err.code : undefined,
@@ -69,7 +77,7 @@ export async function syncServer(
       syncedAt: Date.now(),
     };
     // A proposed server edit can still be cancelled after validation fails.
-    if (!options?.deferFailure) recordSyncFailure(pi, state, result);
+    if (!options?.deferFailure && !options?.signal?.aborted) recordSyncFailure(pi, state, result);
     return result;
   }
 }
@@ -95,6 +103,10 @@ export async function syncAllServers(
   const enabledProviderIds = new Set(
     enabledServers.map((s) => formatProviderId(s.name)),
   );
+
+  for (const name of state.syncTokens?.keys() ?? []) {
+    if (!enabledNames.has(name)) state.syncTokens?.delete(name);
+  }
 
   for (const providerId of Array.from(state.registeredProviders)) {
     if (!enabledProviderIds.has(providerId)) {
@@ -126,6 +138,7 @@ export function removeAndUnregisterServer(
   globalPath?: string,
 ): boolean {
   const { removed } = removeServer(name, globalPath);
+  state.syncTokens?.delete(name);
   const providerId = formatProviderId(name);
   if (state.registeredProviders.has(providerId)) {
     pi.unregisterProvider(providerId);

@@ -260,3 +260,45 @@ describe("sync", () => {
     assert.equal(removedAgain, false);
   });
 });
+
+describe("overlapping syncs", () => {
+  const server = { name: "gpu", baseUrl: "http://localhost" };
+
+  it("ignores an older failure after a successful refresh", async () => {
+    const { pi, registered } = createMockPi();
+    const state = createRuntimeState();
+    let finish!: (response: Response) => void;
+    const pending = syncServer(pi, server, state, {
+      fetchImpl: () => new Promise<Response>((resolve) => { finish = resolve; }),
+    });
+    const latest = await syncServer(pi, server, state, {
+      fetchImpl: async () => jsonResponse({ data: [{ id: "new" }] }),
+    });
+    finish(new Response(null, { status: 503 }));
+    await pending;
+    assert.equal(state.results.get(server.name), latest);
+    assert.ok(registered.has(server.name));
+  });
+
+  for (const action of ["remove", "disable"]) {
+    it(`ignores pending discovery after ${action}`, async () => {
+      const { pi, registerCalls } = createMockPi();
+      const state = createRuntimeState();
+      const paths = makeTempConfigPath();
+      tempDirs.push(paths.dir);
+      writeConfig(paths.globalPath, { servers: [server] });
+      const pending = syncServer(pi, server, state, {
+        fetchImpl: async () => jsonResponse({ data: [{ id: "old" }] }),
+      });
+      if (action === "remove") {
+        removeAndUnregisterServer(pi, server.name, state, paths.globalPath);
+      } else {
+        writeConfig(paths.globalPath, { servers: [{ ...server, enabled: false }] });
+        await syncAllServers(pi, state, paths);
+      }
+      await pending;
+      assert.equal(registerCalls.length, 0);
+      assert.equal(state.results.size, 0);
+    });
+  }
+});

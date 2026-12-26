@@ -100,3 +100,18 @@ describe("model lifecycle", () => {
     assert.match(notices[1], /timeout/);
   });
 });
+
+it("expires during a slow readiness refresh without registering a late result", async () => {
+  const { lifecycle, state, server, ctx, phases } = await setup(async (_, init) => {
+    if (init?.method === "POST") return Response.json({});
+    await delay(50);
+    return models("loaded");
+  });
+  server.timeoutMs = 5000;
+  server.loadTimeoutMs = 20;
+  const previous = state.results.get(server.name);
+  await lifecycle.load(server, "base", ctx);
+  assert.deepEqual(phases, ["base loading", "base unknown"]);
+  assert.equal(state.results.get(server.name), previous);
+  assert.equal(lifecycle.isRunning(server, "base"), false);
+});
