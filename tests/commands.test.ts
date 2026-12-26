@@ -433,15 +433,45 @@ describe("registerBasaltCommand", () => {
     const [main, servers, returned] = menu.selectPrompts;
     assert.match(main.prompt, /Basalt · No servers configured/);
     assert.deepEqual(main.options, [
+      "Refresh models",
       "Server status",
       "Ping servers",
-      "Refresh models",
       "Manage servers",
       "Run doctor",
     ]);
     assert.deepEqual(servers.options, ["Add server", "Edit server", "Remove server", "Back"]);
     assert.deepEqual(main, returned);
     assert.match(menu.notifications[0].msg, /No Basalt servers/);
+  });
+
+  it("orders the TUI menu with model actions first and diagnostics last", async () => {
+    const state = createRuntimeState();
+    state.results.set("local", {
+      server: { name: "local", baseUrl: "http://127.0.0.1:8080" },
+      ok: true,
+      latencyMs: 5,
+      models: [makeModel({ id: "qwen3-8b", status: "loaded" })],
+      skippedFailed: [],
+      hasStarting: false,
+      registeredCount: 1,
+      syncedAt: Date.now(),
+    });
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, state);
+    const menu = createMockCtx();
+    await mock.commandHandler!("", menu.ctx);
+    const [main] = menu.selectPrompts;
+    assert.deepEqual(main.options, [
+      "Browse models",
+      "Load model",
+      "Unload model",
+      "Refresh models",
+      "Server status",
+      "Ping servers",
+      "Manage servers",
+      "Run doctor",
+    ]);
+    assert.match(main.prompt, /Basalt · local · 1\/1 models ready/);
   });
 
   it("runs Browse models interactive flow: Inspect details -> Load model -> Use this model", async () => {
@@ -2668,7 +2698,7 @@ describe("/basalt status metrics", () => {
     assert.equal(metricsHosts.includes("off.example"), false);
     assert.ok(maxInFlight <= 4, `concurrency bounded to 4 (saw ${maxInFlight})`);
     const msg = ctx.notifications[0]?.msg ?? "";
-    assert.match(msg, /VRAM 18\.0\/24\.0 GiB/);
+    assert.match(msg, /VRAM \[████████░░\] 75% · 18\.0\/24\.0 GiB/);
     assert.match(msg, /43°C/);
     assert.doesNotMatch(msg, /VRAM unavailable/);
   });
@@ -2698,7 +2728,7 @@ describe("/basalt status metrics", () => {
     assert.equal(ctx.notifications.length, 1);
     assert.equal(ctx.notifications[0]?.level, "info");
     const msg = ctx.notifications[0]?.msg ?? "";
-    assert.match(msg, /VRAM 1\.0\/2\.0 GiB/);
+    assert.match(msg, /VRAM \[█████░░░░░\] 50% · 1\.0\/2\.0 GiB/);
     assert.match(msg, /VRAM unavailable \(HTTP 401\)/);
   });
 
@@ -2807,7 +2837,7 @@ describe("/basalt status metrics", () => {
       false,
       "a long server timeout never reaches the request",
     );
-    assert.match(ctx.notifications[0]?.msg ?? "", /VRAM 0\.1\/0\.2 GiB/);
+    assert.match(ctx.notifications[0]?.msg ?? "", /VRAM \[█████░░░░░\] 50% · 0\.1\/0\.2 GiB/);
   });
 
   it("renders no VRAM lines when the signal aborts during metrics requests", async () => {
@@ -2836,6 +2866,35 @@ describe("/basalt status metrics", () => {
     const msg = ctx.notifications[0]?.msg ?? "";
     assert.doesNotMatch(msg, /VRAM/);
     assert.match(msg, /\[gpu\]/);
+  });
+
+  it("shows the compact catalog for list while status keeps the rich view", async () => {
+    const state = makeStatusState(["gpu"]);
+    const fetchImpl: typeof fetch = async (input) => {
+      const parsed = new URL(String(input));
+      if (parsed.pathname === "/metrics") {
+        return jsonResponse({ machine: { gpu: { used_mib: 1024, total_mib: 2048 } } });
+      }
+      return jsonResponse({ status: "ok" });
+    };
+
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, state, { env: {}, fetchImpl });
+    assert.ok(mock.commandHandler);
+
+    const listCtx = createMockCtx();
+    await mock.commandHandler("list", listCtx.ctx);
+    const listMsg = listCtx.notifications[0]?.msg ?? "";
+    assert.match(listMsg, /\[gpu\] · 1 model/);
+    assert.doesNotMatch(listMsg, /VRAM/);
+    assert.doesNotMatch(listMsg, /api=openai-completions/);
+
+    const statusCtx = createMockCtx();
+    await mock.commandHandler("status", statusCtx.ctx);
+    const statusMsg = statusCtx.notifications[0]?.msg ?? "";
+    assert.match(statusMsg, /\[gpu\] http:\/\/gpu\.example:8080/);
+    assert.match(statusMsg, /VRAM/);
+    assert.match(statusMsg, /no-reasoning/);
   });
 
   it("keeps list fast without fetching metrics", async () => {

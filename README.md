@@ -47,13 +47,15 @@ Read the [changelog](https://github.com/PierpaoloPernici/pi-basalt/blob/main/CHA
 
    If no config file defines any servers, pi-basalt creates an in-memory server named `basalt` using `BASALT_URL` (and `BASALT_API_KEY` when set to a nonblank value).
 
-Check discovered servers and model states with `/basalt list`:
+Check the models you have available with `/basalt list`:
 
 ```text
-[basalt] http://127.0.0.1:8080 — ok (14ms, api=openai-completions)
-  ● qwen3-32b  256K/32K  text,img  efforts=[low,medium,high]  run=0 queue=0
-  ○ llama-3.3-70b  128K/32K  unloaded  text  no-reasoning
+[basalt] · 2 models
+  ● qwen3-32b      256K/32K  text,img
+  ○ llama-3.3-70b  128K/32K  text
 ```
+
+Use `/basalt status` for the full operational view (endpoint, latency, protocol, GPU telemetry, reasoning efforts, adapters and failed models).
 
 ## Compatibility
 
@@ -166,7 +168,7 @@ Run `/basalt refresh` to retry. After a connection failure or timeout, the first
 ⬢ Basalt: HOLODECK is back online. 8 models available.
 ```
 
-The count includes discovered models that may still need to load. Use `/basalt list` to check their individual states.
+The count includes discovered models that may still need to load. Use `/basalt status` for their individual states.
 
 ## Selecting and loading models
 
@@ -192,9 +194,9 @@ Status icons used across lists, pickers, and completions: `●` loaded, `○` un
 
 | Command | Description |
 |---|---|
-| `/basalt` | The TUI menu shows the last known ready count. **Browse models** marks the current selection and offers use, load, unload and inspection. **Server status** prints details with GPU metrics. **Ping servers** probes health and latency. **Refresh models** updates discovery. **Run doctor** prints diagnostics. **Manage servers** groups add, edit and remove. Outside the TUI the command lists servers and models. |
-| `/basalt list` | Shows each server's status (`ok`/`error`), URL, latency, API protocol, and aligned model columns: status icon (`●` loaded, `○` unloaded, `◐` loading/starting, `☾` asleep, `✕` failed — colored in the TUI), compact context/output sizes (e.g., `256K/32K`), modalities (`text`, `img`, `vid`, `(off)` when video is off in Pi), compact reasoning efforts (e.g., `efforts=[xh·h·l·off]`), `parent` (adapter), `run`/`queue`, `parked`, and skipped `failed` models. Stays fast: it does not call `/metrics`. |
-| `/basalt status` | Same view as `list`, plus one line per enabled server with GPU metrics from `/metrics` (`used/total GiB`, VRAM reserve, temperature, utilization). When `/metrics` fails or needs authentication it shows `VRAM unavailable (<reason>)` and never blocks the list. |
+| `/basalt` | The TUI menu shows the last known ready count and orders actions as models (**Browse models**, **Load model**, **Unload model**, **Refresh models**), monitoring (**Server status** with GPU metrics, **Ping servers**), configuration (**Manage servers**: add, edit and remove) and diagnostics (**Run doctor**) last. Outside the TUI the command prints the compact model catalog. |
+| `/basalt list` | Compact model catalog: one header per server with its model count (`[HOLODECK] · 7 models`) and aligned rows with status icon (`●` loaded, `○` unloaded, `◐` loading/starting, `☾` asleep — colored in the TUI; failed models are excluded and shown only in `status`), model id, right-aligned context/output (`256K/32K`) and modalities (`text`, `img`, `vid`). Long ids are truncated on narrow terminals. Stays fast: no network requests, no latency, reasoning or extras (use `status` for those). |
+| `/basalt status` | Full operational view: server URL, latency and protocol, GPU metrics from `/metrics` (10-cell usage bar with progressive color, `used/total GiB`, VRAM reserve, temperature, utilization — or `VRAM unavailable (<reason>)` when it fails), and aligned model columns with explicit status (`loaded`, `asleep`, `unloaded`, `starting`), modalities, compact reasoning efforts (`efforts=[xh·h·l·off]`), `parent`, `run`/`queue`, `parked` and skipped `failed` models. Narrow terminals truncate long ids and move reasoning/extras to an indented second line instead of wrapping: the available width subtracts the `⬢ Basalt:` notification prefix and a small margin, widths are measured in display columns (CJK and emoji count as two), unknown sync failures show `unknown error`, and two-line rows omit `no-reasoning`. |
 | `/basalt ping` | Probes `/health` on every enabled configured server in parallel and reports latency and state (`ok`, `loading`, model name, or a short error such as `timeout`, `HTTP 401`, `network error`, `aborted`). |
 | `/basalt doctor` | Read-only diagnostics in one report: global/project config presence and validity, `BASALT_URL` fallback, per-server origin and credential kind (`literal (hidden)`, env reference set/missing, `!command` not run), insecure plain-HTTP warnings, health probe (disabled servers skipped), discovered model count, provider registration, and Node version versus `>=22.18`. |
 | `/basalt use [server/model]` | Switches the active session model via `pi.setModel` (or suggests `/model` if unavailable) and honors `loadOnSelect`. |
@@ -215,7 +217,7 @@ Status icons used across lists, pickers, and completions: `●` loaded, `○` un
 - **Reasoning and `thinkingLevelMap`**: sets `reasoning: true` when `supported_efforts` contains at least one level other than `"none"` and maps Pi's thinking levels (`minimal`, `low`, `medium`, `high`, `xhigh`) strictly onto efforts supported by the model.
 - **API protocols**: defaults to `openai-completions`; configurable per server to `openai-responses` or `anthropic-messages`.
 - **Provider ID & display name in `/model`**: the server's configured `name` is used directly as the provider ID (e.g. `HOLODECK` → `[HOLODECK]`). Model names default to a compact summary such as `Basalt · 256K · img · think` (including `unloaded` / `asleep` / `starting` when not loaded), overridable via `modelOverrides.<id>.name`.
-- **Statuses and adapters**: skips `failed` models (listing them briefly in `/basalt list`), keeps adapters under their own `id` with `parent=<id>`, and hints to run `/basalt refresh` when any model is `starting`.
+- **Statuses and adapters**: skips `failed` models (listing them briefly in `/basalt status` only; `/basalt list` shows just the available models), keeps adapters under their own `id` with `parent=<id>`, and hints to run `/basalt refresh` when any model is `starting`.
 
 ---
 

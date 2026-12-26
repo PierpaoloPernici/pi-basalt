@@ -9,8 +9,10 @@ import type {
 } from "../src/types.ts";
 import type { ModelEntry, ServerStatusExtras } from "../src/ui.ts";
 import {
+  displayWidth,
   formatEffortsCompact,
   formatModalities,
+  formatModelCatalog,
   notificationMarker,
   notify,
   formatModelDetails,
@@ -19,7 +21,22 @@ import {
   formatServerList,
   formatStatusIcon,
   sortModelsForAction,
+  terminalColumns,
 } from "../src/ui.ts";
+
+function hasLoneSurrogate(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = text.charCodeAt(i + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
+      i += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
 
 function makeServer(overrides: Partial<BasaltServerConfig> = {}): BasaltServerConfig {
   return {
@@ -367,7 +384,7 @@ describe("formatServerList", () => {
         apiKey: secretB,
       }),
       ok: false,
-      error: "connection refused",
+      error: "secret-ish-raw-message-should-not-echo",
       latencyMs: 42,
       models: [],
       skippedFailed: [],
@@ -379,12 +396,13 @@ describe("formatServerList", () => {
     const output = formatServerList(makeState([okResult, errResult]));
     assert.equal(output.includes(secretA), false);
     assert.equal(output.includes(secretB), false);
+    assert.equal(output.includes("secret-ish-raw-message-should-not-echo"), false);
 
     assert.equal(
       output,
       [
         "[gpu] http://gpu.local:8080 — ok (12ms, api=openai-responses)",
-        "  ● lora-1   64K/16K            text,img,vid (off)  efforts=[l·h]  parent=base-qwen  run=1 queue=3",
+        "  ● lora-1   64K/16K  loaded    text,img,vid (off)  efforts=[l·h]  parent=base-qwen  run=1 queue=3",
         "  ☾ sleepy   32K/16K  asleep    text                no-reasoning",
         "  ○ cold     32K/16K  unloaded  text                no-reasoning",
         "  ◐ booting  32K/16K  starting  text                no-reasoning",
@@ -393,7 +411,7 @@ describe("formatServerList", () => {
         "  ✕ broken-2",
         "  hint: model(s) starting; run /basalt refresh when ready.",
         "",
-        "[basalt] http://down.local:9000 — error: connection refused (42ms, api=openai-completions)",
+        "[basalt] http://down.local:9000 — error: unknown error (42ms, api=openai-completions)",
       ].join("\n"),
     );
   });
@@ -458,6 +476,7 @@ describe("formatServerList colors", () => {
     const colored = formatServerList(colorState(), undefined, { colors: true });
     // loaded green, unloaded gray, starting yellow, asleep cyan, failed red.
     assert.match(colored, /\x1b\[32m● hot\x1b\[0m/);
+    assert.match(colored, /\x1b\[32mloaded\x1b\[0m/);
     assert.match(colored, /\x1b\[90m○ cold\x1b\[0m/);
     assert.match(colored, /\x1b\[33m◐ warm\x1b\[0m/);
     assert.match(colored, /\x1b\[36m☾ sleepy\x1b\[0m/);
@@ -468,6 +487,263 @@ describe("formatServerList colors", () => {
     const colored = formatServerList(colorState(), undefined, { colors: true });
     const stripped = colored.replace(/\x1b\[[0-9;]*m/g, "");
     assert.equal(stripped, formatServerList(colorState()));
+  });
+});
+
+describe("VRAM usage bar", () => {
+  function metricsFor(usedMib: number, totalMib: number): Map<string, ServerStatusExtras> {
+    const map = new Map<string, ServerStatusExtras>();
+    map.set("gpu", { metrics: { machine: { gpu: { used_mib: usedMib, total_mib: totalMib } } } });
+    return map;
+  }
+  function stateWithNoModels(): BasaltRuntimeState {
+    return makeState([
+      {
+        server: makeServer({ name: "gpu", baseUrl: "http://gpu.local:8080" }),
+        ok: true,
+        latencyMs: 7,
+        models: [],
+        skippedFailed: [],
+        hasStarting: false,
+        registeredCount: 0,
+        syncedAt: Date.now(),
+      },
+    ]);
+  }
+
+  it("renders a 10-cell usage bar with the used percentage", () => {
+    const output = formatServerList(stateWithNoModels(), metricsFor(307.2, 1024));
+    assert.equal(output.split("\n")[1], "  VRAM [███░░░░░░░] 30% · 0.3/1.0 GiB");
+  });
+
+  it("colors the bar progressively: green, yellow, red", () => {
+    const low = formatServerList(stateWithNoModels(), metricsFor(307.2, 1024), { colors: true });
+    assert.match(low.split("\n")[1], /\x1b\[32m███\x1b\[0m\x1b\[2m░{7}\x1b\[0m\] 30%/);
+
+    const mid = formatServerList(stateWithNoModels(), metricsFor(614.4, 1024), { colors: true });
+    assert.match(mid.split("\n")[1], /\x1b\[33m██████\x1b\[0m/);
+
+    const high = formatServerList(stateWithNoModels(), metricsFor(921.6, 1024), { colors: true });
+    assert.match(high.split("\n")[1], /\x1b\[31m█████████\x1b\[0m/);
+
+    // Threshold boundaries: 60% is yellow, 85% is red.
+    const sixty = formatServerList(stateWithNoModels(), metricsFor(600, 1000), { colors: true });
+    assert.match(sixty.split("\n")[1], /\x1b\[33m/);
+    const eightyFive = formatServerList(stateWithNoModels(), metricsFor(850, 1000), { colors: true });
+    assert.match(eightyFive.split("\n")[1], /\x1b\[31m/);
+
+    // Plain output carries no escape sequences.
+    const plain = formatServerList(stateWithNoModels(), metricsFor(921.6, 1024));
+    assert.equal(plain.includes("\x1b["), false);
+  });
+
+  it("handles 0%, 100% and over-subscribed GPU memory truthfully", () => {
+    const zero = formatServerList(stateWithNoModels(), metricsFor(0, 24576));
+    assert.equal(zero.split("\n")[1], "  VRAM [░░░░░░░░░░] 0% · 0.0/24.0 GiB");
+
+    const full = formatServerList(stateWithNoModels(), metricsFor(1024, 1024));
+    assert.equal(full.split("\n")[1], "  VRAM [██████████] 100% · 1.0/1.0 GiB");
+
+    const over = formatServerList(stateWithNoModels(), metricsFor(2048, 1024));
+    assert.equal(over.split("\n")[1], "  VRAM [██████████] 200% · 2.0/1.0 GiB");
+    const overColored = formatServerList(
+      stateWithNoModels(),
+      metricsFor(2048, 1024),
+      { colors: true },
+    );
+    assert.match(overColored.split("\n")[1], /\x1b\[31m/);
+  });
+
+  it("picks the color from the unrounded percentage at the 60% boundary", () => {
+    const under = formatServerList(stateWithNoModels(), metricsFor(594, 1000), { colors: true });
+    // 59.4% prints 59% and stays green.
+    assert.match(under.split("\n")[1], /\x1b\[32m/);
+    const over = formatServerList(stateWithNoModels(), metricsFor(596, 1000), { colors: true });
+    // 59.6% prints 60% but the unrounded figure is still green.
+    assert.match(over.split("\n")[1], / 60%/);
+    assert.match(over.split("\n")[1], /\x1b\[32m/);
+    const above = formatServerList(stateWithNoModels(), metricsFor(600, 1000), { colors: true });
+    assert.match(above.split("\n")[1], /\x1b\[33m/);
+  });
+});
+
+describe("narrow terminal layout", () => {
+  function wideState(): BasaltRuntimeState {
+    return makeState([
+      {
+        server: makeServer({ name: "HOLODECK", baseUrl: "http://127.0.0.1:8080" }),
+        ok: true,
+        latencyMs: 21,
+        models: [
+          makeModel({
+            status: "unloaded",
+            hasImage: true,
+            supportedEfforts: ["max", "high", "medium", "low", "minimal", "none"],
+            raw: { id: "Inkling 2 Mini" },
+            config: {
+              id: "Inkling 2 Mini", name: "Inkling", reasoning: true,
+              input: ["text", "image"],
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+              contextWindow: 1048576, maxTokens: 32768,
+            },
+          }),
+          makeModel({
+            status: "loaded",
+            hasImage: true,
+            hasVideo: true,
+            supportedEfforts: ["xhigh", "high", "low", "none"],
+            parent: "Qwen4",
+            raw: { id: "Qwen4-pi" },
+            config: {
+              id: "Qwen4-pi", name: "Qwen4-pi", reasoning: true,
+              input: ["text", "image"],
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+              contextWindow: 1048576, maxTokens: 32768,
+            },
+          }),
+          makeModel({
+            status: "unloaded",
+            hasImage: true,
+            supportedEfforts: ["xhigh", "high", "medium", "low"],
+            raw: { id: "Muse Glimmer 1.5 30B Uncensored NVFP4" },
+            config: {
+              id: "Muse Glimmer 1.5 30B Uncensored NVFP4", name: "Muse", reasoning: true,
+              input: ["text", "image"],
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+              contextWindow: 1048576, maxTokens: 32768,
+            },
+          }),
+        ],
+        skippedFailed: [],
+        hasStarting: false,
+        registeredCount: 3,
+        syncedAt: Date.now(),
+      },
+    ]);
+  }
+
+  it("keeps the single-line layout when the width is large enough", () => {
+    const plain = formatServerList(wideState());
+    assert.equal(formatServerList(wideState(), undefined, { width: 140 }), plain);
+  });
+
+  it("keeps one line per model when it fits and only wraps rows with long extras", () => {
+    const output = formatServerList(wideState(), undefined, { width: 118 });
+    const lines = output.split("\n");
+    for (const line of lines) {
+      assert.ok(displayWidth(line) <= 118, `line exceeds 118: ${displayWidth(line)} cols: ${line}`);
+    }
+    // Header, Inkling, Qwen4-pi (two lines: extras do not fit), Muse.
+    assert.equal(lines.length, 5);
+    const museLine = lines.find((line) => line.includes("Muse Glimmer"));
+    assert.ok(museLine);
+    // The long id fits at 118 columns without truncation.
+    assert.match(museLine, /Muse Glimmer 1\.5 30B Uncensored NVFP4/);
+    assert.match(museLine, /efforts=\[xh·h·m·l\]/);
+    // Only the row with a long parent extra moved reasoning and extras down.
+    assert.match(output, /\n    efforts=\[xh·h·l·off\]  parent=Qwen4/);
+  });
+
+  it("switches to two-line rows with truncated ids at 80 columns", () => {
+    const narrow = formatServerList(wideState(), undefined, { width: 78 });
+    const lines = narrow.split("\n");
+    for (const line of lines) {
+      assert.ok(displayWidth(line) <= 78, `line exceeds 78: ${displayWidth(line)} cols: ${line}`);
+    }
+    // Long id truncated with an ellipsis, core columns stay aligned.
+    assert.match(lines[1], /Inkling 2 Mini/);
+    const museLine = lines.find((line) => line.includes("Muse Glimmer"));
+    assert.ok(museLine);
+    assert.match(museLine, /…/);
+    // Reasoning and extras move to indented continuation lines.
+    assert.match(narrow, /\n    efforts=\[xh·h·l·off\]  parent=Qwen4/);
+    // Every model row still appears exactly once.
+    assert.equal(lines.filter((line) => /[●○◐☾] /.test(line)).length, 3);
+  });
+
+  it("never exceeds the width at tiny budgets, including continuation lines", () => {
+    for (const width of [20, 30, 40]) {
+      const output = formatServerList(wideState(), undefined, { width });
+      for (const line of output.split("\n")) {
+        assert.ok(
+          displayWidth(line) <= width,
+          `line exceeds ${width}: ${displayWidth(line)} cols: ${line}`,
+        );
+      }
+    }
+  });
+
+  it("measures wide CJK and emoji ids by display columns without splitting code points", () => {
+    const state = makeState([
+      {
+        server: makeServer({ name: "gpu" }),
+        ok: true,
+        latencyMs: 3,
+        models: [
+          makeModel({ raw: { id: "模型模型模型模型" } }),
+          makeModel({ raw: { id: "🤖🤖🤖🤖🤖" } }),
+          makeModel({ raw: { id: "ascii-id" } }),
+        ],
+        skippedFailed: [],
+        hasStarting: false,
+        registeredCount: 3,
+        syncedAt: Date.now(),
+      },
+    ]);
+    // Full layout: columns align by display width, not UTF-16 length.
+    const full = formatServerList(state);
+    const rows = full.split("\n").slice(1);
+    assert.equal(
+      new Set(rows.map((row) => displayWidth(row.slice(0, row.indexOf("32K/16K"))))).size,
+      1,
+    );
+    assert.equal(
+      new Set(rows.map((row) => displayWidth(row.slice(0, row.indexOf("no-reasoning"))))).size,
+      1,
+    );
+    // Narrow layout: truncation keeps valid strings and respects columns.
+    const narrow = formatServerList(state, undefined, { width: 30 });
+    for (const line of narrow.split("\n")) {
+      assert.ok(displayWidth(line) <= 30, `line exceeds 30: ${line}`);
+      assert.equal(hasLoneSurrogate(line), false, `broken surrogate in: ${line}`);
+    }
+  });
+});
+
+describe("terminalColumns", () => {
+  it("subtracts the notification prefix and frame margin from the terminal width", () => {
+    assert.equal(terminalColumns({}, { isTTY: true, columns: 100 }), 88);
+    assert.equal(terminalColumns({ TERM: "xterm-256color" }, { isTTY: true, columns: 80 }), 68);
+  });
+
+  it("returns undefined when not a TTY, dumb terminal, or too narrow", () => {
+    assert.equal(terminalColumns({}, { isTTY: false, columns: 120 }), undefined);
+    assert.equal(terminalColumns({ TERM: "dumb" }, { isTTY: true, columns: 120 }), undefined);
+    assert.equal(terminalColumns({}, { isTTY: true }), undefined);
+    // 30 columns leaves 18 usable: below the 20-column layout minimum.
+    assert.equal(terminalColumns({}, { isTTY: true, columns: 30 }), undefined);
+    // Boundary: 32 raw columns -> exactly 20 usable; 31 -> 19 (undefined).
+    assert.equal(terminalColumns({}, { isTTY: true, columns: 32 }), 20);
+    assert.equal(terminalColumns({}, { isTTY: true, columns: 31 }), undefined);
+  });
+});
+
+describe("displayWidth", () => {
+  it("counts wide characters, emoji and combining marks in terminal columns", () => {
+    assert.equal(displayWidth("abc"), 3);
+    assert.equal(displayWidth("模型"), 4);
+    assert.equal(displayWidth("🤖"), 2);
+    assert.equal(displayWidth("e\u0301"), 1);
+    assert.equal(displayWidth("a🤖模"), 5);
+    // ZWJ family, flag, skin tone, keycap and VS16 emoji are two columns wide.
+    assert.equal(displayWidth("👨‍👩‍👧"), 2);
+    assert.equal(displayWidth("🇮🇹"), 2);
+    assert.equal(displayWidth("👍🏽"), 2);
+    assert.equal(displayWidth("1️⃣"), 2);
+    assert.equal(displayWidth("❤️"), 2);
+    // Control characters carry no printable width.
+    assert.equal(displayWidth("\u001b"), 0);
+    assert.equal(displayWidth("a\u001b"), 1);
   });
 });
 
@@ -540,7 +816,7 @@ describe("formatServerList with metrics extras", () => {
     );
     const lines = output.split("\n");
     assert.equal(lines[0], header);
-    assert.equal(lines[1], "  VRAM 18.2/24.0 GiB · reserve 512 MiB · 43°C · 12% util");
+    assert.equal(lines[1], "  VRAM [████████░░] 76% · 18.2/24.0 GiB · reserve 512 MiB · 43°C · 12% util");
   });
 
   it("reads GPU readings from the console hardware snapshot in bytes", () => {
@@ -565,7 +841,7 @@ describe("formatServerList with metrics extras", () => {
     );
     const lines = output.split("\n");
     assert.equal(lines[0], header);
-    assert.equal(lines[1], "  VRAM 25.6/31.8 GiB · 27°C · 0% util");
+    assert.equal(lines[1], "  VRAM [████████░░] 80% · 25.6/31.8 GiB · 27°C · 0% util");
   });
 
   it("prefers machine.gpu fields and falls back to hardware.gpus for the rest", () => {
@@ -578,7 +854,7 @@ describe("formatServerList with metrics extras", () => {
     );
     assert.equal(
       output.split("\n")[1],
-      "  VRAM 1.0/2.0 GiB · 40°C · 33% util",
+      "  VRAM [█████░░░░░] 50% · 1.0/2.0 GiB · 40°C · 33% util",
     );
   });
 
@@ -613,7 +889,7 @@ describe("formatServerList with metrics extras", () => {
       singleState(),
       extrasFor({ machine: { gpu: { used_mib: 1000, total_mib: 2000, temp_c: 250, util_pct: 140 } } }),
     );
-    assert.equal(outOfRange.split("\n")[1], "  VRAM 1.0/2.0 GiB");
+    assert.equal(outOfRange.split("\n")[1], "  VRAM [█████░░░░░] 50% · 1.0/2.0 GiB");
 
     // Negative temp below -100 is dropped entirely.
     const coldJunk = formatServerList(singleState(), extrasFor({ machine: { gpu: { temp_c: -150 } } }));
@@ -703,8 +979,8 @@ describe("formatServerList with metrics extras", () => {
     const output = formatServerList(state);
     const lines = output.split("\n");
     assert.equal(lines[1], "  ○ cold-model   32K/16K  unloaded  text  no-reasoning  parked=2048MiB");
-    assert.equal(lines[2], "  ● hot-model    32K/16K            text  no-reasoning  run=1 queue=0");
-    assert.equal(lines[3], "  ● plain-model  32K/16K            text  no-reasoning");
+    assert.equal(lines[2], "  ● hot-model    32K/16K  loaded    text  no-reasoning  run=1 queue=0");
+    assert.equal(lines[3], "  ● plain-model  32K/16K  loaded    text  no-reasoning");
   });
 
   it("omits parked=0MiB from model extras", () => {
@@ -725,8 +1001,387 @@ describe("formatServerList with metrics extras", () => {
     ]);
     const output = formatServerList(state);
     const lines = output.split("\n");
-    assert.equal(lines[1], "  ● zero-parked  32K/16K  text  no-reasoning");
-    assert.equal(lines[2], "  ● parked       32K/16K  text  no-reasoning  parked=512MiB");
+    assert.equal(lines[1], "  ● zero-parked  32K/16K  loaded  text  no-reasoning");
+    assert.equal(lines[2], "  ● parked       32K/16K  loaded  text  no-reasoning  parked=512MiB");
+  });
+});
+
+describe("formatModelCatalog", () => {
+  function catalogState(ok = true): BasaltRuntimeState {
+    return makeState([
+      {
+        server: makeServer({ name: "gpu", baseUrl: "http://gpu.local:8080", apiKey: "sk-secret" }),
+        ok,
+        latencyMs: 12,
+        models: [
+          makeModel({
+            status: "loaded",
+            hasImage: true,
+            hasVideo: true,
+            raw: { id: "Qwen4" },
+            config: {
+              id: "Qwen4", name: "Qwen4", reasoning: false, input: ["text", "image"],
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+              contextWindow: 1048576, maxTokens: 32768,
+            },
+          }),
+          makeModel({
+            status: "unloaded",
+            hasImage: true,
+            supportedEfforts: ["max", "high"],
+            parent: "Qwen4",
+            raw: { id: "Inkling 2 Mini", running: 1, parked_mib: 512 },
+            config: {
+              id: "Inkling 2 Mini", name: "Inkling", reasoning: true, input: ["text", "image"],
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+              contextWindow: 1048576, maxTokens: 32768,
+            },
+          }),
+          makeModel({ status: "unloaded", raw: { id: "cold" } }),
+        ],
+        skippedFailed: [{ id: "broken", status: { value: "failed", error: "OOM" } }],
+        hasStarting: true,
+        registeredCount: 3,
+        syncedAt: Date.now(),
+      },
+    ]);
+  }
+
+  it("renders a compact catalog: server and count, then aligned icon, id, size, modalities", () => {
+    const output = formatModelCatalog(catalogState());
+    assert.equal(
+      output,
+      [
+        "[gpu] · 3 models",
+        "  ● Qwen4            1M/32K  text,img,vid",
+        "  ○ Inkling 2 Mini   1M/32K  text,img",
+        "  ○ cold            32K/16K  text",
+      ].join("\n"),
+    );
+  });
+
+  it("omits latency, URL, protocol, status labels, reasoning, extras and skipped models", () => {
+    const output = formatModelCatalog(catalogState());
+    for (const absent of [
+      "http://gpu.local:8080",
+      "12ms",
+      "openai-completions",
+      "loaded",
+      "unloaded",
+      "efforts=",
+      "no-reasoning",
+      "parent=",
+      "run=",
+      "parked=",
+      "broken",
+      "OOM",
+      "sk-secret",
+    ]) {
+      assert.equal(output.includes(absent), false, `catalog should not include ${absent}`);
+    }
+  });
+
+  it("shows the server error instead of a model count when the sync failed", () => {
+    const output = formatModelCatalog(catalogState(false));
+    assert.match(output, /^\[gpu\] · error: /);
+  });
+
+  it("uses singular model wording for one model", () => {
+    const state = makeState([
+      {
+        server: makeServer({ name: "gpu" }),
+        ok: true,
+        latencyMs: 3,
+        models: [makeModel({ raw: { id: "solo" } })],
+        skippedFailed: [],
+        hasStarting: false,
+        registeredCount: 1,
+        syncedAt: Date.now(),
+      },
+    ]);
+    assert.equal(formatModelCatalog(state).split("\n")[0], "[gpu] · 1 model");
+  });
+
+  it("colors only the icons and server label, keeping plain alignment", () => {
+    const plain = formatModelCatalog(catalogState());
+    const colored = formatModelCatalog(catalogState(), { colors: true });
+    assert.equal(colored.replace(/\x1b\[[0-9;]*m/g, ""), plain);
+    assert.match(colored, /^\x1b\[1m\[gpu\]\x1b\[0m · 3 models/);
+    assert.match(colored, /\n  \x1b\[32m●\x1b\[0m Qwen4/);
+    assert.match(colored, /\n  \x1b\[90m○\x1b\[0m Inkling 2 Mini/);
+  });
+
+  it("truncates long ids so rows never exceed the available width", () => {
+    for (const width of [20, 30, 40]) {
+      const output = formatModelCatalog(catalogState(), { width });
+      for (const line of output.split("\n")) {
+        assert.ok(
+          displayWidth(line) <= width,
+          `line exceeds ${width}: ${displayWidth(line)} cols: ${line}`,
+        );
+      }
+    }
+    const output = formatModelCatalog(catalogState(), { width: 40 });
+    assert.match(output, /Inkling 2 Mi…/);
+    assert.match(output, /text,img,vid/);
+  });
+
+  it("keeps plain alignment when colors and width are combined", () => {
+    for (const width of [40, 80]) {
+      const plain = formatModelCatalog(catalogState(), { width });
+      const colored = formatModelCatalog(catalogState(), { width, colors: true });
+      assert.equal(colored.replace(/\x1b\[[0-9;]*m/g, ""), plain);
+    }
+  });
+
+  it("measures CJK and emoji ids by display width and truncates safely", () => {
+    const state = makeState([
+      {
+        server: makeServer({ name: "gpu" }),
+        ok: true,
+        latencyMs: 3,
+        models: [
+          makeModel({ raw: { id: "模型模型模型" } }),
+          makeModel({ raw: { id: "🤖🤖🤖🤖🤖" } }),
+        ],
+        skippedFailed: [],
+        hasStarting: false,
+        registeredCount: 2,
+        syncedAt: Date.now(),
+      },
+    ]);
+    const full = formatModelCatalog(state);
+    const rows = full.split("\n").slice(1);
+    // Modalities start at the same display column in both rows.
+    assert.equal(new Set(rows.map((row) => displayWidth(row.slice(0, row.indexOf("text"))))).size, 1);
+    const narrow = formatModelCatalog(state, { width: 24 });
+    for (const line of narrow.split("\n")) {
+      assert.ok(displayWidth(line) <= 24, `line exceeds 24: ${line}`);
+      assert.equal(hasLoneSurrogate(line), false, `broken surrogate in: ${line}`);
+    }
+  });
+
+  it("renders multiple servers as separate sections", () => {
+    const state = makeState([
+      {
+        server: makeServer({ name: "gpu" }),
+        ok: true,
+        latencyMs: 3,
+        models: [makeModel({ raw: { id: "a" } })],
+        skippedFailed: [],
+        hasStarting: false,
+        registeredCount: 1,
+        syncedAt: Date.now(),
+      },
+      {
+        server: makeServer({ name: "cpu", baseUrl: "http://cpu.local:8080" }),
+        ok: true,
+        latencyMs: 4,
+        models: [],
+        skippedFailed: [],
+        hasStarting: false,
+        registeredCount: 0,
+        syncedAt: Date.now(),
+      },
+    ]);
+    assert.equal(formatModelCatalog(state), "[gpu] · 1 model\n  ● a  32K/16K  text\n\n[cpu] · 0 models");
+  });
+});
+
+describe("width and sanitization robustness", () => {
+  function stateWith(models: MappedBasaltModel[], overrides: Partial<ServerSyncResult> = {}): BasaltRuntimeState {
+    return makeState([
+      {
+        server: makeServer({ name: "gpu", baseUrl: "http://gpu.local:8080" }),
+        ok: true,
+        latencyMs: 3,
+        models,
+        skippedFailed: [],
+        hasStarting: false,
+        registeredCount: models.length,
+        syncedAt: Date.now(),
+        ...overrides,
+      },
+    ]);
+  }
+
+  it("clamps the empty state, skipped header and hint below 20 columns", () => {
+    const empty = formatServerList(makeState([]), undefined, { width: 12 });
+    assert.ok(displayWidth(empty) <= 12);
+    assert.match(empty, /…$/);
+    const emptyCatalog = formatModelCatalog(makeState([]), { width: 12 });
+    assert.ok(displayWidth(emptyCatalog) <= 12);
+    assert.match(emptyCatalog, /…$/);
+
+    const state = stateWith([makeModel({ status: "starting", raw: { id: "m" } })], {
+      skippedFailed: [{ id: "broken", status: { value: "failed", error: "OOM" } }],
+      hasStarting: true,
+    });
+    for (const width of [10, 16, 19]) {
+      const output = formatServerList(state, undefined, { width });
+      for (const line of output.split("\n")) {
+        assert.ok(displayWidth(line) <= width, `width ${width}: ${displayWidth(line)} cols: ${line}`);
+      }
+    }
+  });
+
+  it("ignores non-finite or non-positive widths and floors fractional ones", () => {
+    const state = stateWith([makeModel({ raw: { id: "model-with-a-fairly-long-name" } })]);
+    const plain = formatServerList(state);
+    assert.equal(formatServerList(state, undefined, { width: Number.NaN }), plain);
+    assert.equal(formatServerList(state, undefined, { width: 0 }), plain);
+    assert.equal(formatServerList(state, undefined, { width: Number.POSITIVE_INFINITY }), plain);
+    const fractional = formatServerList(state, undefined, { width: 40.9 });
+    for (const line of fractional.split("\n")) {
+      assert.ok(displayWidth(line) <= 40, `line exceeds 40: ${line}`);
+    }
+    assert.equal(formatModelCatalog(state, { width: Number.NaN }), formatModelCatalog(state));
+  });
+
+  it("keeps colored output identical to plain at narrow widths, even with empty ids", () => {
+    const state = stateWith([
+      makeModel({ raw: { id: "" } }),
+      makeModel({ raw: { id: "🤖🤖🤖🤖" } }),
+      makeModel({ raw: { id: "a-very-long-id-for-narrow-rows" }, parent: "base-parent-with-long-name" }),
+    ]);
+    for (const width of [12, 20, 40, 78]) {
+      const plain = formatServerList(state, undefined, { width });
+      const colored = formatServerList(state, undefined, { width, colors: true });
+      assert.equal(colored.replace(/\x1b\[[0-9;]*m/g, ""), plain, `width ${width}`);
+      for (const line of colored.split("\n")) {
+        assert.ok(displayWidth(line.replace(/\x1b\[[0-9;]*m/g, "")) <= width, `width ${width}: ${line}`);
+      }
+    }
+  });
+
+  it("colors the status on a continuation line like the inline status", () => {
+    const state = stateWith([
+      makeModel({ status: "unloaded", raw: { id: "m" } }),
+    ]);
+    // At width 22 the size stays inline and the status moves to line two.
+    const output = formatServerList(state, undefined, { width: 22, colors: true });
+    const continuation = output.split("\n").find((line) => line.includes("unloaded"));
+    assert.ok(continuation);
+    assert.match(continuation, /\x1b\[90munloaded\x1b\[0m/);
+  });
+
+  it("chooses the degradation steps of the two-line layout", () => {
+    const sizedModel = makeModel({
+      status: "unloaded",
+      hasImage: true,
+      raw: { id: "mlong-id" },
+      config: {
+        id: "mlong-id", name: "m", reasoning: false, input: ["text", "image"],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        contextWindow: 131072, maxTokens: 32768,
+      },
+    });
+    const state = stateWith([sizedModel]);
+
+    // Width 22: only the size column still fits beside the id.
+    const sizeOnly = formatServerList(state, undefined, { width: 22 });
+    const sizeLines = sizeOnly.split("\n");
+    assert.match(sizeLines[1], /128K\/32K/);
+    assert.doesNotMatch(sizeLines[1], /unloaded/);
+    assert.match(sizeLines[2], /^    unloaded  text,img/);
+
+    // Width 16: only the id fits on the first line and the continuation line
+    // is truncated to the budget.
+    const idOnly = formatServerList(state, undefined, { width: 16 });
+    const idLines = idOnly.split("\n");
+    assert.doesNotMatch(idLines[1], /128K\/32K/);
+    assert.match(idLines[1], /mlong-id/);
+    assert.match(idLines[2], /^    128K\/32K/);
+    assert.match(idLines[2], /…$/);
+    assert.ok(displayWidth(idLines[2]) <= 16);
+  });
+
+  it("truncates the VRAM line at narrow widths and omits negative usage", () => {
+    const state = stateWith([]);
+    const extras = new Map<string, ServerStatusExtras>([[
+      "gpu",
+      { metrics: { machine: { gpu: { used_mib: 1024, total_mib: 2048, temp_c: 40, util_pct: 50 } } } },
+    ]]);
+    const out = formatServerList(state, extras, { width: 20 });
+    const vramLine = out.split("\n").find((line) => line.startsWith("  VRAM"));
+    assert.ok(vramLine);
+    assert.ok(displayWidth(vramLine) <= 20);
+    assert.match(vramLine, /…$/);
+    assert.equal(vramLine.includes("\x1b["), false);
+
+    const negative = new Map<string, ServerStatusExtras>([[
+      "gpu",
+      { metrics: { machine: { gpu: { used_mib: -1, total_mib: 1024, temp_c: 40 } } } },
+    ]]);
+    const negativeOut = formatServerList(state, negative);
+    const negativeLine = negativeOut.split("\n").find((line) => line.startsWith("  VRAM"));
+    assert.equal(negativeLine, "  VRAM 40°C");
+  });
+
+  it("sanitizes control characters and newlines from server-controlled text", () => {
+    const state = makeState([
+      {
+        server: makeServer({ name: "gp\u001b[31mu\nfake", baseUrl: "http://gpu.local:8080" }),
+        ok: true,
+        latencyMs: 3,
+        models: [
+          makeModel({ raw: { id: "evil\u001b[31mRED\nFAKE LINE" }, parent: "base\nparent" }),
+        ],
+        skippedFailed: [
+          { id: "bad\nid", status: { value: "failed", error: "boom\u001b[0m\nnext" } },
+        ],
+        hasStarting: false,
+        registeredCount: 1,
+        syncedAt: Date.now(),
+      },
+    ]);
+    const out = formatServerList(state);
+    assert.equal(out.includes("\u001b"), false);
+    // header, model row, skipped header, skipped row: newlines never add rows.
+    assert.equal(out.split("\n").length, 4);
+    assert.match(out, /evil \[31mRED FAKE LINE/);
+    assert.match(out, /bad id \(boom \[0m next\)/);
+    assert.match(out, /parent=base parent/);
+
+    const catalog = formatModelCatalog(state);
+    assert.equal(catalog.includes("\u001b"), false);
+    assert.equal(catalog.split("\n").length, 2);
+    assert.match(catalog, /evil \[31mRED FAKE LINE/);
+  });
+
+  it("renders a server with a missing baseUrl without throwing", () => {
+    const state = makeState([
+      {
+        server: { name: "gpu" } as BasaltServerConfig,
+        ok: true,
+        latencyMs: 3,
+        models: [makeModel({ raw: { id: "m" } })],
+        skippedFailed: [],
+        hasStarting: false,
+        registeredCount: 1,
+        syncedAt: Date.now(),
+      },
+    ]);
+    const out = formatServerList(state);
+    assert.match(out, /\[gpu\] \(missing URL\) — ok/);
+    const catalog = formatModelCatalog(state);
+    assert.match(catalog, /\[gpu\] · 1 model/);
+  });
+
+  it("classifies http and invalid_response sync failures safely", () => {
+    const failing = (errorCode: ServerSyncResult["errorCode"], error?: string) =>
+      stateWith([], { ok: false, error, errorCode, models: [] });
+
+    const canned = formatServerList(failing("http", "Basalt server returned HTTP 503"));
+    assert.match(canned, /error: Basalt server returned HTTP 503/);
+
+    const odd = formatServerList(failing("http", "leaked key sk-123"));
+    assert.match(odd, /error: server error/);
+    assert.equal(odd.includes("sk-123"), false);
+
+    const invalid = formatServerList(failing("invalid_response", "raw text"));
+    assert.match(invalid, /error: invalid response/);
+    assert.equal(invalid.includes("raw text"), false);
   });
 });
 

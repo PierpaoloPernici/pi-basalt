@@ -192,7 +192,14 @@ function syncProblem(result: ServerSyncResult): string {
     case "network": return "unreachable";
     case "timeout": return `request timed out after ${result.server.timeoutMs ?? 5000} ms`;
     case "auth": return "authentication failed";
-    default: return result.error ?? "unknown error";
+    // HTTP failures keep only the client's canned, secret-free message shape.
+    case "http": {
+      const message = sanitizeInline(result.error ?? "");
+      return /^Basalt server returned HTTP \d+$/.test(message) ? message : "server error";
+    }
+    case "invalid_response": return "invalid response";
+    // Unknown failures never echo arbitrary thrown messages into the UI.
+    default: return "unknown error";
   }
 }
 
@@ -214,6 +221,113 @@ function finiteNumber(value: unknown): number | undefined {
 
 function formatGiB(mib: number): string {
   return (mib / 1024).toFixed(1);
+}
+
+const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+/** Grapheme clusters so truncation and padding never split a surrogate pair. */
+function graphemes(text: string): string[] {
+  return Array.from(graphemeSegmenter.segment(text), (part) => part.segment);
+}
+
+/** Terminal columns of one code point: 0 combining, 2 wide/emoji, 1 otherwise. */
+function codePointColumns(cp: number): number {
+  if (cp === 0) return 0;
+  // Control characters (ESC, tab, newline, DEL, C1) have no printable width.
+  if (cp < 0x20 || (cp >= 0x7f && cp <= 0x9f)) return 0;
+  if (
+    (cp >= 0x0300 && cp <= 0x036f) ||
+    (cp >= 0x1ab0 && cp <= 0x1aff) ||
+    (cp >= 0x1dc0 && cp <= 0x1dff) ||
+    (cp >= 0x20d0 && cp <= 0x20ff) ||
+    (cp >= 0x200b && cp <= 0x200f) ||
+    (cp >= 0xfe00 && cp <= 0xfe0f) ||
+    (cp >= 0xfe20 && cp <= 0xfe2f) ||
+    (cp >= 0x1f3fb && cp <= 0x1f3ff)
+  ) {
+    return 0;
+  }
+  if (
+    cp >= 0x1100 && (
+      cp <= 0x115f ||
+      cp === 0x2329 || cp === 0x232a ||
+      (cp >= 0x2e80 && cp <= 0xa4cf && cp !== 0x303f) ||
+      (cp >= 0xac00 && cp <= 0xd7a3) ||
+      (cp >= 0xf900 && cp <= 0xfaff) ||
+      (cp >= 0xfe10 && cp <= 0xfe19) ||
+      (cp >= 0xfe30 && cp <= 0xfe6f) ||
+      (cp >= 0xff00 && cp <= 0xff60) ||
+      (cp >= 0xffe0 && cp <= 0xffe6) ||
+      (cp >= 0x1f000 && cp <= 0x1faff) ||
+      (cp >= 0x20000 && cp <= 0x3fffd)
+    )
+  ) {
+    return 2;
+  }
+  return 1;
+}
+
+/**
+ * Collapses server-controlled control characters to a single space and trims,
+ * so an id, parent or error string can never start ANSI sequences or fake
+ * extra lines.
+ */
+function sanitizeInline(text: unknown): string {
+  return typeof text === "string"
+    ? text.replace(/[\u0000-\u001f\u007f]+/g, " ").trim()
+    : "";
+}
+
+/** True when a grapheme cluster renders two columns even though its base is narrow. */
+function isWideCluster(grapheme: string): boolean {
+  // Emoji presentation (VS16) and keycap sequences are two cells wide.
+  return grapheme.includes("\ufe0f") || grapheme.includes("\u20e3");
+}
+
+/** Display columns of a string: wide CJK and emoji count as two, combining as zero. */
+export function displayWidth(text: string): number {
+  let width = 0;
+  for (const grapheme of graphemes(text)) {
+    let cluster = 0;
+    for (const ch of grapheme) {
+      const cp = ch.codePointAt(0);
+      if (cp !== undefined) cluster = Math.max(cluster, codePointColumns(cp));
+    }
+    if (isWideCluster(grapheme)) cluster = Math.max(cluster, 2);
+    width += cluster;
+  }
+  return width;
+}
+
+/** Truncates to a column budget by grapheme clusters, appending an ellipsis. */
+function truncateToWidth(text: string, maxColumns: number): string {
+  if (maxColumns <= 0) return "";
+  if (displayWidth(text) <= maxColumns) return text;
+  if (maxColumns === 1) return "…";
+  const budget = maxColumns - 1;
+  let result = "";
+  let used = 0;
+  for (const grapheme of graphemes(text)) {
+    const width = displayWidth(grapheme);
+    if (used + width > budget) break;
+    result += grapheme;
+    used += width;
+  }
+  return `${result}…`;
+}
+
+function padEndColumns(text: string, columns: number): string {
+  const width = displayWidth(text);
+  return width >= columns ? text : text + " ".repeat(columns - width);
+}
+
+function padStartColumns(text: string, columns: number): string {
+  const width = displayWidth(text);
+  return width >= columns ? text : " ".repeat(columns - width) + text;
+}
+
+function widthOf(values: string[]): number {
+  return values.reduce((max, value) => Math.max(max, displayWidth(value)), 0);
 }
 
 // Reads the GPU memory reserve from tolerant metrics.vram shapes
@@ -265,41 +379,93 @@ function readGpuReading(metrics: BasaltMetricsResponse): GpuReading {
   };
 }
 
+const VRAM_BAR_WIDTH = 10;
+
+/** Progressive usage color: green under 60%, yellow under 85%, red above. */
+function vramUsageColor(pct: number): string {
+  if (pct < 60) return COLOR_GREEN;
+  if (pct < 85) return COLOR_YELLOW;
+  return COLOR_RED;
+}
+
+/**
+ * Bar cells are rounded to the nearest cell (25% draws 3 of 10). The color
+ * comes from the unrounded percentage so 59.6% stays green while it prints 60%.
+ */
+function formatVramBar(pct: number, colors: boolean): string {
+  const clamped = Math.min(100, Math.max(0, pct));
+  const filled = Math.min(
+    VRAM_BAR_WIDTH,
+    Math.max(0, Math.round((clamped / 100) * VRAM_BAR_WIDTH)),
+  );
+  const full = "█".repeat(filled);
+  const empty = "░".repeat(VRAM_BAR_WIDTH - filled);
+  if (!colors) return `[${full}${empty}]`;
+  const fullPart = filled > 0 ? paint(full, vramUsageColor(clamped), true) : "";
+  const emptyPart = filled < VRAM_BAR_WIDTH ? paint(empty, COLOR_DIM, true) : "";
+  return `[${fullPart}${emptyPart}]`;
+}
+
 /**
  * Builds the optional VRAM detail line for a server header from metrics.
  * Returns `undefined` when nothing can be shown; never throws on bad data.
  * Out-of-range values are treated as absent: reserve must be >= 0, temp must
- * lie within -100..200 °C and util within 0..100 %.
+ * lie within -100..200 °C and util within 0..100 %. When `width` cannot hold
+ * the line, the plain text is truncated with an ellipsis.
  */
-function formatVramLine(extras: ServerStatusExtras): string | undefined {
+function formatVramLine(
+  extras: ServerStatusExtras,
+  colors = false,
+  width?: number,
+): string | undefined {
   const error = extras.metricsError;
   if (typeof error === "string" && error.trim() !== "") {
-    return `  VRAM unavailable (${error})`;
+    return clampPlain(`  VRAM unavailable (${sanitizeInline(error)})`, width);
   }
   if (extras.metrics === undefined) return undefined;
 
   try {
-    const parts: string[] = [];
+    const plainParts: string[] = [];
+    const coloredParts: string[] = [];
     const gpu = readGpuReading(extras.metrics);
     const used = gpu.usedMib;
     const total = gpu.totalMib;
-    if (used !== undefined && used > 0 && total !== undefined && total > 0) {
-      parts.push(`${formatGiB(used)}/${formatGiB(total)} GiB`);
+    if (used !== undefined && used >= 0 && total !== undefined && total > 0) {
+      // The bar clamps to 0..100%, but the printed percentage and the color
+      // stay truthful for 0% and for over-subscribed figures (> 100%).
+      const rawPct = (used / total) * 100;
+      const shownPct = Math.max(0, Math.round(rawPct));
+      const suffix = ` ${shownPct}%`;
+      plainParts.push(`${formatVramBar(rawPct, false)}${suffix}`);
+      coloredParts.push(`${formatVramBar(rawPct, colors)}${suffix}`);
+      const gib = `${formatGiB(used)}/${formatGiB(total)} GiB`;
+      plainParts.push(gib);
+      coloredParts.push(gib);
     }
     const reserve = readReserveMib(extras.metrics);
     if (reserve !== undefined && reserve >= 0) {
-      parts.push(`reserve ${reserve} MiB`);
+      const text = `reserve ${reserve} MiB`;
+      plainParts.push(text);
+      coloredParts.push(text);
     }
     const temp = gpu.tempC;
     if (temp !== undefined && temp >= -100 && temp <= 200) {
-      parts.push(`${temp}°C`);
+      const text = `${temp}°C`;
+      plainParts.push(text);
+      coloredParts.push(text);
     }
     const util = gpu.utilPct;
     if (util !== undefined && util >= 0 && util <= 100) {
-      parts.push(`${util}% util`);
+      const text = `${util}% util`;
+      plainParts.push(text);
+      coloredParts.push(text);
     }
-    if (parts.length === 0) return undefined;
-    return `  VRAM ${parts.join(" · ")}`;
+    if (plainParts.length === 0) return undefined;
+    const plainLine = `  VRAM ${plainParts.join(" · ")}`;
+    if (width !== undefined && displayWidth(plainLine) > width) {
+      return truncateToWidth(plainLine, width);
+    }
+    return `  VRAM ${coloredParts.join(" · ")}`;
   } catch {
     return undefined;
   }
@@ -308,6 +474,41 @@ function formatVramLine(extras: ServerStatusExtras): string | undefined {
 export interface FormatServerListOptions {
   /** Emit ANSI colors for statuses and details (default: plain). */
   colors?: boolean;
+  /**
+   * Available columns for the rendered message. Lines longer than it are
+   * shortened (id truncation, two-line rows, ellipsis) so nothing wraps.
+   */
+  width?: number;
+}
+
+/** Visible columns of the notification prefix `⬢ Basalt: `. */
+const BRAND_PREFIX_COLUMNS = 10;
+
+/** Below this many usable columns the layout falls back to terminal wrapping. */
+const MIN_LAYOUT_COLUMNS = 20;
+
+/**
+ * Usable columns for the list layout: the terminal width minus the Basalt
+ * notification prefix and a small frame margin, or `undefined` when stdout is
+ * not a TTY, TERM is dumb, or the terminal is too narrow to lay out.
+ */
+export function terminalColumns(
+  env: NodeJS.ProcessEnv = process.env,
+  stream: { columns?: number; isTTY?: boolean } = process.stdout,
+): number | undefined {
+  if (env.TERM === "dumb") return undefined;
+  if (stream.isTTY !== true) return undefined;
+  const cols = stream.columns;
+  if (typeof cols !== "number" || !Number.isFinite(cols)) return undefined;
+  const available = Math.floor(cols) - BRAND_PREFIX_COLUMNS - 2;
+  return available >= MIN_LAYOUT_COLUMNS ? available : undefined;
+}
+
+/** Validates a caller-supplied width: finite, positive, integer columns. */
+function normalizeWidth(width: unknown): number | undefined {
+  return typeof width === "number" && Number.isFinite(width) && width > 0
+    ? Math.floor(width)
+    : undefined;
 }
 
 /** ANSI SGR codes used by the aligned server list. */
@@ -397,29 +598,38 @@ interface ListCell {
   text: string;
   padTo?: number;
   color?: string;
-  plain?: boolean;
+}
+
+interface ListRow {
+  model: MappedBasaltModel;
+  icon: string;
+  id: string;
+  size: string;
+  status: string;
+  modalities: string;
+  reasoning: string;
+  extras: string[];
+}
+
+interface ColumnWidths {
+  id: number;
+  size: number;
+  status: number;
+  modalities: number;
+  reasoning: number;
 }
 
 function renderCells(cells: ListCell[], colors: boolean): string {
   const rendered = cells.map((cell) => {
-    const padding = cell.padTo !== undefined && cell.padTo > cell.text.length
-      ? " ".repeat(cell.padTo - cell.text.length)
+    const padding = cell.padTo !== undefined
+      ? " ".repeat(Math.max(0, cell.padTo - displayWidth(cell.text)))
       : "";
-    const text = cell.plain ? cell.text : paint(cell.text, cell.color, colors);
-    return `${text}${padding}`;
+    return `${paint(cell.text, cell.color, colors)}${padding}`;
   });
   return ("  " + rendered.join("  ")).replace(/\s+$/, "");
 }
 
-function buildModelCells(
-  model: MappedBasaltModel,
-  widths: { id: number; size: number; status: number; modalities: number; reasoning: number },
-): ListCell[] {
-  const icon = formatStatusIcon(model);
-  const size = `${formatContextLabel(model.config.contextWindow)}/${formatContextLabel(model.config.maxTokens)}`;
-  const statusLabel = model.asleep || model.status !== "loaded"
-    ? formatModelStatusLabel(model)
-    : "";
+function modelExtras(model: MappedBasaltModel): string[] {
   const extras: string[] = [];
   if (model.parent) {
     extras.push(`parent=${model.parent}`);
@@ -428,31 +638,159 @@ function buildModelCells(
     typeof model.raw.running === "number" ||
     typeof model.raw.queued === "number"
   ) {
-    extras.push(
-      `run=${model.raw.running ?? 0} queue=${model.raw.queued ?? 0}`,
-    );
+    extras.push(`run=${model.raw.running ?? 0} queue=${model.raw.queued ?? 0}`);
   }
   const parkedMib = finiteNumber(model.raw.parked_mib);
   // Zero parked memory is not worth reporting.
   if (parkedMib !== undefined && parkedMib > 0) {
     extras.push(`parked=${parkedMib}MiB`);
   }
-  const stateColor = modelStateColor(model);
+  return extras;
+}
+
+function toListRow(model: MappedBasaltModel): ListRow {
+  return {
+    model,
+    icon: formatStatusIcon(model),
+    id: sanitizeInline(model.config.id),
+    size: `${formatContextLabel(model.config.contextWindow)}/${formatContextLabel(model.config.maxTokens)}`,
+    status: sanitizeInline(formatModelStatusLabel(model)),
+    modalities: formatListModalities(model),
+    reasoning: sanitizeInline(formatEffortsCompact(model)),
+    extras: modelExtras(model).map(sanitizeInline),
+  };
+}
+
+/** Clamps a plain (uncolored) line to the width budget, appending an ellipsis. */
+function clampPlain(line: string, width?: number): string {
+  return width !== undefined && displayWidth(line) > width
+    ? truncateToWidth(line, width)
+    : line;
+}
+
+function buildModelCells(row: ListRow, widths: ColumnWidths): ListCell[] {
+  const stateColor = modelStateColor(row.model);
+  const idText = truncateToWidth(row.id, widths.id);
   const cells: ListCell[] = [
-    { text: `${icon} ${model.config.id}`, padTo: widths.id + 2, plain: false, color: stateColor },
-    { text: size, padTo: widths.size },
+    {
+      // Trim the separator when the id is empty so no space hides inside the
+      // colored cell and the trailing-space trim still applies.
+      text: idText.length > 0 ? `${row.icon} ${idText}` : row.icon,
+      padTo: widths.id + 2,
+      color: stateColor,
+    },
+    { text: row.size, padTo: widths.size },
+    { text: row.status, padTo: widths.status, color: stateColor },
+    { text: row.modalities, padTo: widths.modalities },
+    { text: row.reasoning, padTo: widths.reasoning },
   ];
-  if (widths.status > 0) {
-    cells.push({ text: statusLabel, padTo: widths.status, color: stateColor });
-  }
-  cells.push(
-    { text: formatListModalities(model), padTo: widths.modalities },
-    { text: formatEffortsCompact(model), padTo: widths.reasoning },
-  );
-  if (extras.length > 0) {
-    cells.push({ text: extras.join("  "), color: COLOR_DIM });
+  if (row.extras.length > 0) {
+    cells.push({ text: row.extras.join("  "), color: COLOR_DIM });
   }
   return cells;
+}
+
+type InlineColumn = "size" | "status" | "modalities";
+
+interface TwoLinePlan {
+  idWidth: number;
+  inline: InlineColumn[];
+}
+
+/**
+ * Picks how many core columns still fit beside the id on the first line of a
+ * two-line row, degrading from modalities down to the id alone.
+ */
+function planTwoLine(width: number, widths: ColumnWidths): TwoLinePlan {
+  const candidates: InlineColumn[][] = [
+    ["size", "status", "modalities"],
+    ["size", "status"],
+    ["size"],
+    [],
+  ];
+  for (const inline of candidates) {
+    // "  " + icon + " " + id + per inline column ("  " + value).
+    const fixed = 4 + inline.reduce((sum, key) => sum + 2 + widths[key], 0);
+    const allowed = width - fixed;
+    if (inline.length === 0) {
+      return { idWidth: Math.max(1, Math.min(widths.id, allowed)), inline };
+    }
+    if (allowed >= 4) {
+      return { idWidth: Math.min(widths.id, allowed), inline };
+    }
+  }
+  return { idWidth: 1, inline: [] };
+}
+
+/**
+ * Two-line row for narrow terminals: core columns stay aligned on the first
+ * line with a truncated id, everything else moves to an indented continuation
+ * line. Both lines are clamped so neither wraps.
+ */
+function renderTwoLineRow(
+  row: ListRow,
+  plan: TwoLinePlan,
+  widths: ColumnWidths,
+  colors: boolean,
+  width?: number,
+): string[] {
+  const stateColor = modelStateColor(row.model);
+  const idText = truncateToWidth(row.id, plan.idWidth);
+  const cells: ListCell[] = [
+    {
+      text: idText.length > 0 ? `${row.icon} ${idText}` : row.icon,
+      padTo: plan.idWidth + 2,
+      color: stateColor,
+    },
+  ];
+  for (const key of plan.inline) {
+    if (key === "size") {
+      cells.push({ text: row.size, padTo: widths.size });
+    } else if (key === "status") {
+      cells.push({ text: row.status, padTo: widths.status, color: stateColor });
+    } else {
+      cells.push({ text: row.modalities, padTo: widths.modalities });
+    }
+  }
+  const plainLine1 = renderCells(cells, false);
+  const out = [
+    displayWidth(plainLine1) > (width ?? Infinity)
+      ? truncateToWidth(plainLine1, width ?? 0)
+      : renderCells(cells, colors),
+  ];
+
+  const leftover = (["size", "status", "modalities"] as InlineColumn[])
+    .filter((key) => !plan.inline.includes(key));
+  const valueOf = (key: InlineColumn): string =>
+    key === "size" ? row.size : key === "status" ? row.status : row.modalities;
+  const plainParts = leftover.map(valueOf);
+  if (row.reasoning !== "no-reasoning") {
+    plainParts.push(row.reasoning);
+  }
+  const extrasText = row.extras.join("  ");
+  if (extrasText.length > 0) {
+    plainParts.push(extrasText);
+  }
+  if (plainParts.length > 0) {
+    const plainLine2 = `    ${plainParts.join("  ")}`.replace(/\s+$/, "");
+    if (width !== undefined && displayWidth(plainLine2) > width) {
+      out.push(truncateToWidth(plainLine2, width));
+    } else {
+      const coloredParts = leftover.map((key) =>
+        key === "status"
+          ? paint(row.status, stateColor, colors)
+          : valueOf(key)
+      );
+      if (row.reasoning !== "no-reasoning") {
+        coloredParts.push(row.reasoning);
+      }
+      if (extrasText.length > 0) {
+        coloredParts.push(paint(extrasText, COLOR_DIM, colors));
+      }
+      out.push(`    ${coloredParts.join("  ")}`.replace(/\s+$/, ""));
+    }
+  }
+  return out;
 }
 
 export function formatServerList(
@@ -461,77 +799,200 @@ export function formatServerList(
   options?: FormatServerListOptions,
 ): string {
   const colors = options?.colors === true;
+  const width = normalizeWidth(options?.width);
   if (state.results.size === 0) {
-    return "No Basalt servers configured. Run /basalt add or set BASALT_URL to get started.";
+    return clampPlain(
+      "No Basalt servers configured. Run /basalt add or set BASALT_URL to get started.",
+      width,
+    );
   }
 
   const sections: string[] = [];
 
   for (const result of state.results.values()) {
-    const providerId = formatProviderId(result.server.name);
+    const serverName = sanitizeInline(result.server.name);
+    const providerId = sanitizeInline(formatProviderId(serverName));
     const idLabel =
-      result.server.name !== providerId
-        ? `[${providerId}] (${result.server.name})`
+      serverName !== providerId
+        ? `[${providerId}] (${serverName})`
         : `[${providerId}]`;
     const statusText = result.ok
       ? "ok"
       : `error: ${syncProblem(result)}`;
     const api = result.server.api ?? DEFAULT_API_PROTOCOL;
+    const sanitizedUrl = sanitizeInline(result.server.baseUrl);
+    // Defensive: a malformed runtime server entry may lack a base URL.
+    const baseUrl = sanitizedUrl.length > 0 ? sanitizedUrl : "(missing URL)";
 
+    const headerPlain = `${idLabel} ${baseUrl} — ${statusText} (${result.latencyMs}ms, api=${api})`;
     const lines = [
-      `${paint(idLabel, COLOR_BOLD, colors)} ${result.server.baseUrl} — ${paint(statusText, result.ok ? COLOR_GREEN : COLOR_RED, colors)} (${result.latencyMs}ms, api=${api})`,
+      width !== undefined && displayWidth(headerPlain) > width
+        ? truncateToWidth(headerPlain, width)
+        : `${paint(idLabel, COLOR_BOLD, colors)} ${baseUrl} — ${paint(statusText, result.ok ? COLOR_GREEN : COLOR_RED, colors)} (${result.latencyMs}ms, api=${api})`,
     ];
 
     const serverExtras = statusExtras?.get(result.server.name);
     if (serverExtras !== undefined) {
-      const vramLine = formatVramLine(serverExtras);
+      const vramLine = formatVramLine(serverExtras, colors, width);
       if (vramLine !== undefined) {
         lines.push(vramLine);
       }
     }
 
-    // Precompute aligned column widths from the plain values so ANSI colors
-    // never affect padding.
-    const rows = result.models.map((model) => ({
-      model,
-      icon: formatStatusIcon(model),
-      size: `${formatContextLabel(model.config.contextWindow)}/${formatContextLabel(model.config.maxTokens)}`,
-      status: model.asleep || model.status !== "loaded"
-        ? formatModelStatusLabel(model)
-        : "",
-      modalities: formatListModalities(model),
-      reasoning: formatEffortsCompact(model),
-    }));
-    const widthOf = (values: string[]): number =>
-      values.reduce((max, value) => Math.max(max, value.length), 0);
-    const widths = {
-      id: widthOf(rows.map((row) => row.model.config.id)),
+    // Precompute aligned column widths from plain display widths so ANSI
+    // colors and wide characters never affect padding.
+    const rows = result.models.map(toListRow);
+    const widths: ColumnWidths = {
+      id: widthOf(rows.map((row) => row.id)),
       size: widthOf(rows.map((row) => row.size)),
       status: widthOf(rows.map((row) => row.status)),
       modalities: widthOf(rows.map((row) => row.modalities)),
       reasoning: widthOf(rows.map((row) => row.reasoning)),
     };
 
+    // Wide terminals keep one aligned line per model. Narrower ones cap the
+    // id column so base columns fit, still trying one line per row; a row
+    // whose own extras do not fit falls back to the two-line layout alone.
+    // Only when even a short id cannot fit beside the base columns does the
+    // whole block switch to the two-line plan.
+    const singleWidths: ColumnWidths = { ...widths };
+    let blockPlan: TwoLinePlan | undefined;
+    if (width !== undefined) {
+      const singleBase = width - (
+        widths.size + widths.status + widths.modalities + widths.reasoning + 12
+      );
+      if (singleBase >= 12) {
+        singleWidths.id = Math.min(widths.id, singleBase);
+      } else {
+        blockPlan = planTwoLine(width, widths);
+      }
+    }
+
     for (const row of rows) {
-      lines.push(renderCells(buildModelCells(row.model, widths), colors));
+      if (blockPlan !== undefined) {
+        lines.push(...renderTwoLineRow(row, blockPlan, widths, colors, width));
+        continue;
+      }
+      const cells = buildModelCells(row, singleWidths);
+      const plain = renderCells(cells, false);
+      if (width !== undefined && displayWidth(plain) > width) {
+        const plan = planTwoLine(width, widths);
+        lines.push(...renderTwoLineRow(row, plan, widths, colors, width));
+      } else {
+        lines.push(renderCells(cells, colors));
+      }
     }
 
     if (result.skippedFailed.length > 0) {
-      lines.push("  skipped (failed):");
+      lines.push(clampPlain("  skipped (failed):", width));
       for (const row of result.skippedFailed) {
-        const error = row.status?.error ? ` (${row.status.error})` : "";
-        lines.push(`  ${paint("✕", COLOR_RED, colors)} ${row.id}${error}`);
+        const skippedId = sanitizeInline(row.id);
+        const error = row.status?.error ? ` (${sanitizeInline(row.status.error)})` : "";
+        const plainLine = `  ✕ ${skippedId}${error}`;
+        if (width !== undefined && displayWidth(plainLine) > width) {
+          lines.push(truncateToWidth(plainLine, width));
+        } else {
+          lines.push(`  ${paint("✕", COLOR_RED, colors)} ${skippedId}${error}`);
+        }
       }
     }
 
     if (result.hasStarting) {
+      const plainHint = "  hint: model(s) starting; run /basalt refresh when ready.";
       lines.push(
-        paint(
-          "  hint: model(s) starting; run /basalt refresh when ready.",
-          COLOR_YELLOW,
-          colors,
-        ),
+        width !== undefined && displayWidth(plainHint) > width
+          ? truncateToWidth(plainHint, width)
+          : paint(plainHint, COLOR_YELLOW, colors),
       );
+    }
+
+    sections.push(lines.join("\n"));
+  }
+
+  return sections.join("\n\n");
+}
+
+export interface FormatCatalogOptions {
+  /** Emit ANSI colors for the status icons and server label (default: plain). */
+  colors?: boolean;
+  /** Available columns; long ids are truncated so rows never wrap. */
+  width?: number;
+}
+
+/** Modality tags for the compact catalog: text, img, vid without off notes. */
+function formatCatalogModalities(model: MappedBasaltModel): string {
+  const tags = ["text"];
+  if (model.hasImage) tags.push("img");
+  if (model.hasVideo) tags.push("vid");
+  return tags.join(",");
+}
+
+/**
+ * Compact model catalog for `/basalt list`: one header per server with its
+ * model count, then aligned rows of icon, id, context/output and modalities.
+ * No network calls, no latency, reasoning or extras.
+ */
+export function formatModelCatalog(
+  state: BasaltRuntimeState,
+  options?: FormatCatalogOptions,
+): string {
+  const colors = options?.colors === true;
+  const width = normalizeWidth(options?.width);
+  if (state.results.size === 0) {
+    return clampPlain(
+      "No Basalt servers configured. Run /basalt add or set BASALT_URL to get started.",
+      width,
+    );
+  }
+
+  const sections: string[] = [];
+
+  for (const result of state.results.values()) {
+    const serverName = sanitizeInline(result.server.name);
+    const providerId = sanitizeInline(formatProviderId(serverName));
+    const idLabel =
+      serverName !== providerId
+        ? `[${providerId}] (${serverName})`
+        : `[${providerId}]`;
+    const count = result.models.length;
+    const summary = result.ok
+      ? `${count} ${count === 1 ? "model" : "models"}`
+      : `error: ${syncProblem(result)}`;
+    const headerPlain = `${idLabel} · ${summary}`;
+    const lines = [
+      width !== undefined && displayWidth(headerPlain) > width
+        ? truncateToWidth(headerPlain, width)
+        : `${paint(idLabel, COLOR_BOLD, colors)} · ${paint(summary, result.ok ? undefined : COLOR_RED, colors)}`,
+    ];
+
+    const rows = result.models.map((model) => ({
+      model,
+      icon: formatStatusIcon(model),
+      id: sanitizeInline(model.config.id),
+      size: `${formatContextLabel(model.config.contextWindow)}/${formatContextLabel(model.config.maxTokens)}`,
+      modalities: formatCatalogModalities(model),
+    }));
+    const sizeWidth = widthOf(rows.map((row) => row.size));
+    const modalitiesWidth = widthOf(rows.map((row) => row.modalities));
+    let idWidth = widthOf(rows.map((row) => row.id));
+    if (width !== undefined) {
+      // "  " + icon + " " + id + "  " + size + "  " + modalities.
+      const allowed = width - (8 + sizeWidth + modalitiesWidth);
+      if (allowed < idWidth) {
+        idWidth = Math.max(1, allowed);
+      }
+    }
+
+    for (const row of rows) {
+      const id = padEndColumns(truncateToWidth(row.id, idWidth), idWidth);
+      const size = padStartColumns(row.size, sizeWidth);
+      const plainLine = `  ${row.icon} ${id}  ${size}  ${row.modalities}`.replace(/\s+$/, "");
+      if (width !== undefined && displayWidth(plainLine) > width) {
+        lines.push(truncateToWidth(plainLine, width));
+      } else {
+        const icon = paint(row.icon, modelStateColor(row.model), colors);
+        lines.push(`  ${icon} ${id}  ${size}  ${row.modalities}`.replace(/\s+$/, ""));
+      }
     }
 
     sections.push(lines.join("\n"));

@@ -34,6 +34,8 @@ import {
   menuTitle,
   notify,
   formatColorsEnabled,
+  terminalColumns,
+  formatModelCatalog,
   formatModelDetails,
   formatModelPickerRow,
   formatServerList,
@@ -62,12 +64,13 @@ const API_PROTOCOLS: BasaltApiProtocol[] = [
 ];
 
 const MENU_ACTIONS = new Map([
+  // Models first, then monitoring, configuration and diagnostics last.
   ["Browse models", "browse"],
   ["Load model", "load"],
   ["Unload model", "unload"],
+  ["Refresh models", "refresh"],
   ["Server status", "status"],
   ["Ping servers", "ping"],
-  ["Refresh models", "refresh"],
   ["Manage servers", "manage"],
   ["Run doctor", "doctor"],
 ]);
@@ -684,7 +687,7 @@ async function handleStatus(
   options: CommandRuntime,
 ): Promise<void> {
   const extras = await collectServerStatusExtras(state, options);
-  notify(ctx, formatServerList(state, extras, { colors: formatColorsEnabled(ctx) }), "info");
+  notify(ctx, formatServerList(state, extras, { colors: formatColorsEnabled(ctx), width: terminalColumns() }), "info");
 }
 
 async function handleAdd(
@@ -1330,7 +1333,11 @@ async function handleBrowse(
   options: CommandRuntime,
 ): Promise<void> {
   if (ctx.mode && ctx.mode !== "tui") {
-    notify(ctx, formatServerList(state, undefined, { colors: formatColorsEnabled(ctx) }), "info");
+    notify(
+      ctx,
+      formatModelCatalog(state, { colors: formatColorsEnabled(ctx), width: terminalColumns() }),
+      "info",
+    );
     return;
   }
 
@@ -1520,8 +1527,12 @@ async function dispatchBasaltCommand(
   switch (subcommand) {
     case "":
     case "list":
-      // `list` stays fast: no metrics fetching.
-      notify(ctx, formatServerList(state, undefined, { colors: formatColorsEnabled(ctx) }), "info");
+      // `list` is the compact catalog and stays fast: no network requests.
+      notify(
+        ctx,
+        formatModelCatalog(state, { colors: formatColorsEnabled(ctx), width: terminalColumns() }),
+        "info",
+      );
       return;
     case "status":
       await handleStatus(state, ctx, options);
