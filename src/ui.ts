@@ -234,6 +234,37 @@ function readReserveMib(metrics: BasaltMetricsResponse): number | undefined {
   return undefined;
 }
 
+interface GpuReading {
+  usedMib?: number;
+  totalMib?: number;
+  tempC?: number;
+  utilPct?: number;
+}
+
+function bytesToMib(value: unknown): number | undefined {
+  const bytes = finiteNumber(value);
+  return bytes === undefined ? undefined : bytes / (1024 * 1024);
+}
+
+/**
+ * Reads GPU usage from either metrics shape: the compact `machine.gpu` block
+ * (MiB and percent) or the console `hardware.gpus[]` snapshot (bytes and
+ * percent). Missing fields fall back to the other shape when available.
+ */
+function readGpuReading(metrics: BasaltMetricsResponse): GpuReading {
+  const machineGpu = metrics.machine?.gpu;
+  const hwGpus = metrics.hardware?.gpus;
+  const hwGpu = Array.isArray(hwGpus) && typeof hwGpus[0] === "object" && hwGpus[0] !== null
+    ? hwGpus[0]
+    : undefined;
+  return {
+    usedMib: finiteNumber(machineGpu?.used_mib) ?? bytesToMib(hwGpu?.mem_used),
+    totalMib: finiteNumber(machineGpu?.total_mib) ?? bytesToMib(hwGpu?.mem_total),
+    tempC: finiteNumber(machineGpu?.temp_c) ?? finiteNumber(hwGpu?.temp),
+    utilPct: finiteNumber(machineGpu?.util_pct) ?? finiteNumber(hwGpu?.util),
+  };
+}
+
 /**
  * Builds the optional VRAM detail line for a server header from metrics.
  * Returns `undefined` when nothing can be shown; never throws on bad data.
@@ -249,9 +280,9 @@ function formatVramLine(extras: ServerStatusExtras): string | undefined {
 
   try {
     const parts: string[] = [];
-    const gpu = extras.metrics.machine?.gpu;
-    const used = finiteNumber(gpu?.used_mib);
-    const total = finiteNumber(gpu?.total_mib);
+    const gpu = readGpuReading(extras.metrics);
+    const used = gpu.usedMib;
+    const total = gpu.totalMib;
     if (used !== undefined && used > 0 && total !== undefined && total > 0) {
       parts.push(`${formatGiB(used)}/${formatGiB(total)} GiB`);
     }
@@ -259,11 +290,11 @@ function formatVramLine(extras: ServerStatusExtras): string | undefined {
     if (reserve !== undefined && reserve >= 0) {
       parts.push(`reserve ${reserve} MiB`);
     }
-    const temp = finiteNumber(gpu?.temp_c);
+    const temp = gpu.tempC;
     if (temp !== undefined && temp >= -100 && temp <= 200) {
       parts.push(`${temp}°C`);
     }
-    const util = finiteNumber(gpu?.util_pct);
+    const util = gpu.utilPct;
     if (util !== undefined && util >= 0 && util <= 100) {
       parts.push(`${util}% util`);
     }

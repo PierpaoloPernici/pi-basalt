@@ -448,6 +448,45 @@ describe("formatServerList with metrics extras", () => {
     assert.equal(lines[1], "  VRAM 18.2/24.0 GiB · reserve 512 MiB · 43°C · 12% util");
   });
 
+  it("reads GPU readings from the console hardware snapshot in bytes", () => {
+    // Shape returned by the live server's /metrics: hardware.gpus[] with
+    // byte counts and percent readings, no machine.gpu or vram block.
+    const output = formatServerList(
+      singleState(),
+      extrasFor({
+        hardware: {
+          gpus: [{
+            index: 0,
+            util: 0,
+            mem_used: 27486650368,
+            mem_total: 34190917632,
+            temp: 27,
+            power: 9.734,
+          }],
+        },
+        hardware_static: { gpus: [{ index: 0, name: "NVIDIA GeForce RTX 5090" }] },
+        engine: { vram_free_mib: 6450, vram_elastic: true },
+      }),
+    );
+    const lines = output.split("\n");
+    assert.equal(lines[0], header);
+    assert.equal(lines[1], "  VRAM 25.6/31.8 GiB · 27°C · 0% util");
+  });
+
+  it("prefers machine.gpu fields and falls back to hardware.gpus for the rest", () => {
+    const output = formatServerList(
+      singleState(),
+      extrasFor({
+        machine: { gpu: { used_mib: 1024, total_mib: 2048 } },
+        hardware: { gpus: [{ mem_used: 1, mem_total: 2, temp: 40, util: 33 }] },
+      }),
+    );
+    assert.equal(
+      output.split("\n")[1],
+      "  VRAM 1.0/2.0 GiB · 40°C · 33% util",
+    );
+  });
+
   it("omits missing, zero, or invalid used/total and temp/util parts", () => {
     // No gpu object at all: only reserve shows.
     const noGpu = formatServerList(singleState(), extrasFor({ vram: { reserve: 256 } }));

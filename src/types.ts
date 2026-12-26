@@ -69,6 +69,22 @@ export interface BasaltMetricsResponse {
       power_w?: number | null;
     } | null;
   } | null;
+  /** Console snapshot hardware block: GPU readings in bytes and percent. */
+  hardware?: {
+    gpus?: Array<{
+      index?: number | null;
+      util?: number | null;
+      mem_used?: number | null;
+      mem_total?: number | null;
+      temp?: number | null;
+      power?: number | null;
+    }> | null;
+  } | null;
+  /** Engine facts, including VRAM reserve/free figures in MiB when reported. */
+  engine?: {
+    vram_free_mib?: number | null;
+    vram_elastic?: boolean | null;
+  } | null;
   [key: string]: unknown;
 }
 
