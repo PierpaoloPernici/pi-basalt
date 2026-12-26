@@ -33,6 +33,7 @@ import type { ModelEntry, ServerStatusExtras } from "./ui.ts";
 import {
   menuTitle,
   notify,
+  formatColorsEnabled,
   formatModelDetails,
   formatModelPickerRow,
   formatServerList,
@@ -683,7 +684,7 @@ async function handleStatus(
   options: CommandRuntime,
 ): Promise<void> {
   const extras = await collectServerStatusExtras(state, options);
-  notify(ctx, formatServerList(state, extras), "info");
+  notify(ctx, formatServerList(state, extras, { colors: formatColorsEnabled(ctx) }), "info");
 }
 
 async function handleAdd(
@@ -1329,7 +1330,7 @@ async function handleBrowse(
   options: CommandRuntime,
 ): Promise<void> {
   if (ctx.mode && ctx.mode !== "tui") {
-    notify(ctx, formatServerList(state), "info");
+    notify(ctx, formatServerList(state, undefined, { colors: formatColorsEnabled(ctx) }), "info");
     return;
   }
 
@@ -1520,7 +1521,7 @@ async function dispatchBasaltCommand(
     case "":
     case "list":
       // `list` stays fast: no metrics fetching.
-      notify(ctx, formatServerList(state), "info");
+      notify(ctx, formatServerList(state, undefined, { colors: formatColorsEnabled(ctx) }), "info");
       return;
     case "status":
       await handleStatus(state, ctx, options);

@@ -9,6 +9,7 @@ import type {
 } from "../src/types.ts";
 import type { ModelEntry, ServerStatusExtras } from "../src/ui.ts";
 import {
+  formatEffortsCompact,
   formatModalities,
   notificationMarker,
   notify,
@@ -383,10 +384,10 @@ describe("formatServerList", () => {
       output,
       [
         "[gpu] http://gpu.local:8080 — ok (12ms, api=openai-responses)",
-        "  ● lora-1  64K/16K  text,img,vid (video off in Pi)  efforts=[low,high]  parent=base-qwen  run=1 queue=3",
-        "  ☾ sleepy  32K/16K  asleep  text  no-reasoning",
-        "  ○ cold  32K/16K  unloaded  text  no-reasoning",
-        "  ◐ booting  32K/16K  starting  text  no-reasoning",
+        "  ● lora-1   64K/16K            text,img,vid (off)  efforts=[l·h]  parent=base-qwen  run=1 queue=3",
+        "  ☾ sleepy   32K/16K  asleep    text                no-reasoning",
+        "  ○ cold     32K/16K  unloaded  text                no-reasoning",
+        "  ◐ booting  32K/16K  starting  text                no-reasoning",
         "  skipped (failed):",
         "  ✕ broken-1 (OOM)",
         "  ✕ broken-2",
@@ -394,6 +395,100 @@ describe("formatServerList", () => {
         "",
         "[basalt] http://down.local:9000 — error: connection refused (42ms, api=openai-completions)",
       ].join("\n"),
+    );
+  });
+
+  it("aligns model columns across rows", () => {
+    const output = formatServerList(
+      makeState([
+        {
+          server: makeServer({ name: "gpu" }),
+          ok: true,
+          latencyMs: 3,
+          models: [
+            makeModel({ status: "unloaded", raw: { id: "a" } }),
+            makeModel({ status: "loaded", raw: { id: "a-much-longer-model-id" } }),
+          ],
+          skippedFailed: [],
+          hasStarting: false,
+          registeredCount: 2,
+          syncedAt: Date.now(),
+        },
+      ]),
+    );
+    const rows = output.split("\n").slice(1);
+    assert.equal(rows.length, 2);
+    // Each row has the same column layout: the size, modalities and reasoning
+    // tokens start at the same visible index on both rows.
+    const indexOfAfterId = (row: string) => row.indexOf("32K/16K");
+    assert.ok(indexOfAfterId(rows[0]) > 0);
+    assert.equal(indexOfAfterId(rows[0]), indexOfAfterId(rows[1]));
+    const textIndex = rows.map((row) => row.indexOf("text"));
+    const reasoningIndex = rows.map((row) => row.indexOf("no-reasoning"));
+    assert.equal(textIndex[0], textIndex[1]);
+    assert.equal(reasoningIndex[0], reasoningIndex[1]);
+  });
+});
+
+describe("formatServerList colors", () => {
+  function colorState(): BasaltRuntimeState {
+    return makeState([
+      {
+        server: makeServer({ name: "gpu" }),
+        ok: true,
+        latencyMs: 3,
+        models: [
+          makeModel({ status: "loaded", raw: { id: "hot" } }),
+          makeModel({ status: "unloaded", raw: { id: "cold" } }),
+          makeModel({ status: "starting", raw: { id: "warm" } }),
+          makeModel({ status: "loaded", asleep: true, raw: { id: "sleepy" } }),
+        ],
+        skippedFailed: [{ id: "broken", status: { value: "failed", error: "OOM" } }],
+        hasStarting: true,
+        registeredCount: 4,
+        syncedAt: Date.now(),
+      },
+    ]);
+  }
+
+  it("emits distinct ANSI colors per state only when enabled", () => {
+    const plain = formatServerList(colorState());
+    assert.equal(plain.includes("\x1b["), false);
+
+    const colored = formatServerList(colorState(), undefined, { colors: true });
+    // loaded green, unloaded gray, starting yellow, asleep cyan, failed red.
+    assert.match(colored, /\x1b\[32m● hot\x1b\[0m/);
+    assert.match(colored, /\x1b\[90m○ cold\x1b\[0m/);
+    assert.match(colored, /\x1b\[33m◐ warm\x1b\[0m/);
+    assert.match(colored, /\x1b\[36m☾ sleepy\x1b\[0m/);
+    assert.match(colored, /\x1b\[31m✕\x1b\[0m broken/);
+  });
+
+  it("aligns columns using visible width, not escape sequences", () => {
+    const colored = formatServerList(colorState(), undefined, { colors: true });
+    const stripped = colored.replace(/\x1b\[[0-9;]*m/g, "");
+    assert.equal(stripped, formatServerList(colorState()));
+  });
+});
+
+describe("formatEffortsCompact", () => {
+  it("abbreviates efforts and keeps unknown values", () => {
+    const model = makeModel({
+      supportedEfforts: ["max", "xhigh", "high", "medium", "low", "minimal", "none", "weird"],
+      config: {
+        id: "m",
+        name: "Basalt",
+        reasoning: true,
+        input: ["text"],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        contextWindow: 32768,
+        maxTokens: 16384,
+      },
+    });
+    assert.equal(formatEffortsCompact(model), "efforts=[max·xh·h·m·l·min·off·weird]");
+    assert.equal(
+      formatEffortsCompact(makeModel({ supportedEfforts: ["low", "high"] })),
+      "no-reasoning",
     );
   });
 });
@@ -607,9 +702,9 @@ describe("formatServerList with metrics extras", () => {
     ]);
     const output = formatServerList(state);
     const lines = output.split("\n");
-    assert.equal(lines[1], "  ○ cold-model  32K/16K  unloaded  text  no-reasoning  parked=2048MiB");
-    assert.equal(lines[2], "  ● hot-model  32K/16K  text  no-reasoning  run=1 queue=0");
-    assert.equal(lines[3], "  ● plain-model  32K/16K  text  no-reasoning");
+    assert.equal(lines[1], "  ○ cold-model   32K/16K  unloaded  text  no-reasoning  parked=2048MiB");
+    assert.equal(lines[2], "  ● hot-model    32K/16K            text  no-reasoning  run=1 queue=0");
+    assert.equal(lines[3], "  ● plain-model  32K/16K            text  no-reasoning");
   });
 
   it("omits parked=0MiB from model extras", () => {
@@ -631,7 +726,7 @@ describe("formatServerList with metrics extras", () => {
     const output = formatServerList(state);
     const lines = output.split("\n");
     assert.equal(lines[1], "  ● zero-parked  32K/16K  text  no-reasoning");
-    assert.equal(lines[2], "  ● parked  32K/16K  text  no-reasoning  parked=512MiB");
+    assert.equal(lines[2], "  ● parked       32K/16K  text  no-reasoning  parked=512MiB");
   });
 });
 

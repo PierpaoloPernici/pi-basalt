@@ -268,8 +268,8 @@ describe("formatServerList", () => {
     assert.match(out, /● qwen3-vl/);
     assert.match(out, /256K\/32K/);
     assert.match(out, /text,img,vid/);
-    assert.match(out, /video off in Pi/);
-    assert.match(out, /efforts=\[xhigh,high,medium,low,none\]/);
+    assert.match(out, /text,img,vid \(off\)/);
+    assert.match(out, /efforts=\[xh·h·m·l·off\]/);
     assert.match(out, /run=2 queue=1/);
 
     assert.match(out, /○ lora-adapter/);

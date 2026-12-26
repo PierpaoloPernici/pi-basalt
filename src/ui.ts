@@ -305,10 +305,162 @@ function formatVramLine(extras: ServerStatusExtras): string | undefined {
   }
 }
 
+export interface FormatServerListOptions {
+  /** Emit ANSI colors for statuses and details (default: plain). */
+  colors?: boolean;
+}
+
+/** ANSI SGR codes used by the aligned server list. */
+const COLOR_BOLD = "1";
+const COLOR_DIM = "2";
+const COLOR_RED = "31";
+const COLOR_GREEN = "32";
+const COLOR_YELLOW = "33";
+const COLOR_CYAN = "36";
+const COLOR_GRAY = "90";
+
+function paint(text: string, code: string | undefined, colors: boolean): string {
+  if (!colors || !code) return text;
+  return `\x1b[${code}m${text}\x1b[0m`;
+}
+
+/** ANSI color for a model state: loaded green, unloaded gray, loading yellow, asleep cyan. */
+function modelStateColor(model: MappedBasaltModel): string {
+  if (model.asleep) return COLOR_CYAN;
+  switch (model.status) {
+    case "loaded":
+      return COLOR_GREEN;
+    case "loading":
+    case "starting":
+      return COLOR_YELLOW;
+    case "failed":
+      return COLOR_RED;
+    case "unloaded":
+      return COLOR_GRAY;
+    default:
+      return COLOR_DIM;
+  }
+}
+
+/**
+ * True when the current command context can render ANSI colors: the TUI on a
+ * terminal with at least 16 colors and no NO_COLOR/dumb terminal request.
+ */
+export function formatColorsEnabled(
+  ctx: PiCommandContext,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (env.NO_COLOR || env.TERM === "dumb") return false;
+  return ctx.mode === "tui" && process.stdout.isTTY
+    ? process.stdout.getColorDepth() >= 16
+    : false;
+}
+
+const EFFORT_TOKENS: Record<string, string> = {
+  max: "max",
+  xhigh: "xh",
+  high: "h",
+  medium: "m",
+  low: "l",
+  minimal: "min",
+  none: "off",
+};
+
+/**
+ * Compact reasoning efforts for the aligned server list, e.g.
+ * `efforts=[xh·h·l·off]`, so the column stays narrow. Details keep full names.
+ */
+export function formatEffortsCompact(model: MappedBasaltModel): string {
+  if (model.config.reasoning && model.supportedEfforts.length > 0) {
+    const tokens = model.supportedEfforts.map((effort) => {
+      const key = effort.trim().toLowerCase();
+      return EFFORT_TOKENS[key] ?? key;
+    });
+    return `efforts=[${tokens.join("·")}]`;
+  }
+  return "no-reasoning";
+}
+
+/** Modality tags for the aligned list: same tags as formatModalities, short off note. */
+function formatListModalities(model: MappedBasaltModel): string {
+  const tags = ["text"];
+  if (model.hasImage) tags.push("img");
+  if (model.hasVideo) tags.push("vid");
+  const base = tags.join(",");
+  if (model.hasVideo && !model.config.input.includes("video")) {
+    return `${base} (off)`;
+  }
+  return base;
+}
+
+interface ListCell {
+  text: string;
+  padTo?: number;
+  color?: string;
+  plain?: boolean;
+}
+
+function renderCells(cells: ListCell[], colors: boolean): string {
+  const rendered = cells.map((cell) => {
+    const padding = cell.padTo !== undefined && cell.padTo > cell.text.length
+      ? " ".repeat(cell.padTo - cell.text.length)
+      : "";
+    const text = cell.plain ? cell.text : paint(cell.text, cell.color, colors);
+    return `${text}${padding}`;
+  });
+  return ("  " + rendered.join("  ")).replace(/\s+$/, "");
+}
+
+function buildModelCells(
+  model: MappedBasaltModel,
+  widths: { id: number; size: number; status: number; modalities: number; reasoning: number },
+): ListCell[] {
+  const icon = formatStatusIcon(model);
+  const size = `${formatContextLabel(model.config.contextWindow)}/${formatContextLabel(model.config.maxTokens)}`;
+  const statusLabel = model.asleep || model.status !== "loaded"
+    ? formatModelStatusLabel(model)
+    : "";
+  const extras: string[] = [];
+  if (model.parent) {
+    extras.push(`parent=${model.parent}`);
+  }
+  if (
+    typeof model.raw.running === "number" ||
+    typeof model.raw.queued === "number"
+  ) {
+    extras.push(
+      `run=${model.raw.running ?? 0} queue=${model.raw.queued ?? 0}`,
+    );
+  }
+  const parkedMib = finiteNumber(model.raw.parked_mib);
+  // Zero parked memory is not worth reporting.
+  if (parkedMib !== undefined && parkedMib > 0) {
+    extras.push(`parked=${parkedMib}MiB`);
+  }
+  const stateColor = modelStateColor(model);
+  const cells: ListCell[] = [
+    { text: `${icon} ${model.config.id}`, padTo: widths.id + 2, plain: false, color: stateColor },
+    { text: size, padTo: widths.size },
+  ];
+  if (widths.status > 0) {
+    cells.push({ text: statusLabel, padTo: widths.status, color: stateColor });
+  }
+  cells.push(
+    { text: formatListModalities(model), padTo: widths.modalities },
+    { text: formatEffortsCompact(model), padTo: widths.reasoning },
+  );
+  if (extras.length > 0) {
+    cells.push({ text: extras.join("  "), color: COLOR_DIM });
+  }
+  return cells;
+}
+
 export function formatServerList(
   state: BasaltRuntimeState,
   statusExtras?: Map<string, ServerStatusExtras>,
+  options?: FormatServerListOptions,
 ): string {
+  const colors = options?.colors === true;
   if (state.results.size === 0) {
     return "No Basalt servers configured. Run /basalt add or set BASALT_URL to get started.";
   }
@@ -327,7 +479,7 @@ export function formatServerList(
     const api = result.server.api ?? DEFAULT_API_PROTOCOL;
 
     const lines = [
-      `${idLabel} ${result.server.baseUrl} — ${statusText} (${result.latencyMs}ms, api=${api})`,
+      `${paint(idLabel, COLOR_BOLD, colors)} ${result.server.baseUrl} — ${paint(statusText, result.ok ? COLOR_GREEN : COLOR_RED, colors)} (${result.latencyMs}ms, api=${api})`,
     ];
 
     const serverExtras = statusExtras?.get(result.server.name);
@@ -338,49 +490,48 @@ export function formatServerList(
       }
     }
 
-    for (const model of result.models) {
-      const icon = formatStatusIcon(model);
-      const size = `${formatContextLabel(model.config.contextWindow)}/${formatContextLabel(model.config.maxTokens)}`;
-      const statusPart =
-        model.asleep || model.status !== "loaded"
-          ? `  ${formatModelStatusLabel(model)}`
-          : "";
-      const reasoning = formatReasoningSummary(model);
-      const extras: string[] = [];
-      if (model.parent) {
-        extras.push(`parent=${model.parent}`);
-      }
-      if (
-        typeof model.raw.running === "number" ||
-        typeof model.raw.queued === "number"
-      ) {
-        extras.push(
-          `run=${model.raw.running ?? 0} queue=${model.raw.queued ?? 0}`,
-        );
-      }
-      const parkedMib = finiteNumber(model.raw.parked_mib);
-      // Zero parked memory is not worth reporting.
-      if (parkedMib !== undefined && parkedMib > 0) {
-        extras.push(`parked=${parkedMib}MiB`);
-      }
-      const extrasPart = extras.length > 0 ? `  ${extras.join("  ")}` : "";
+    // Precompute aligned column widths from the plain values so ANSI colors
+    // never affect padding.
+    const rows = result.models.map((model) => ({
+      model,
+      icon: formatStatusIcon(model),
+      size: `${formatContextLabel(model.config.contextWindow)}/${formatContextLabel(model.config.maxTokens)}`,
+      status: model.asleep || model.status !== "loaded"
+        ? formatModelStatusLabel(model)
+        : "",
+      modalities: formatListModalities(model),
+      reasoning: formatEffortsCompact(model),
+    }));
+    const widthOf = (values: string[]): number =>
+      values.reduce((max, value) => Math.max(max, value.length), 0);
+    const widths = {
+      id: widthOf(rows.map((row) => row.model.config.id)),
+      size: widthOf(rows.map((row) => row.size)),
+      status: widthOf(rows.map((row) => row.status)),
+      modalities: widthOf(rows.map((row) => row.modalities)),
+      reasoning: widthOf(rows.map((row) => row.reasoning)),
+    };
 
-      lines.push(
-        `  ${icon} ${model.config.id}  ${size}${statusPart}  ${formatModalities(model)}  ${reasoning}${extrasPart}`,
-      );
+    for (const row of rows) {
+      lines.push(renderCells(buildModelCells(row.model, widths), colors));
     }
 
     if (result.skippedFailed.length > 0) {
       lines.push("  skipped (failed):");
       for (const row of result.skippedFailed) {
-        lines.push(
-          `  ✕ ${row.id}${row.status?.error ? ` (${row.status.error})` : ""}`,
-        );
+        const error = row.status?.error ? ` (${row.status.error})` : "";
+        lines.push(`  ${paint("✕", COLOR_RED, colors)} ${row.id}${error}`);
       }
     }
 
     if (result.hasStarting) {
-      lines.push("  hint: model(s) starting; run /basalt refresh when ready.");
+      lines.push(
+        paint(
+          "  hint: model(s) starting; run /basalt refresh when ready.",
+          COLOR_YELLOW,
+          colors,
+        ),
+      );
     }
 
     sections.push(lines.join("\n"));

@@ -15,6 +15,7 @@
 
 ### Changed
 
+- Make `/basalt list` and `/basalt status` easier to scan: model rows are aligned in columns (id, context/output, status, modalities, and effects), statuses use distinct ANSI colors in the TUI (green loaded, gray unloaded, yellow loading/starting, cyan asleep, red failed, dim extras), reasoning efforts shrink to compact tokens (`efforts=[xh·h·l·off]`) and the list shows `(off)` instead of `(video off in Pi)`; model details keep the full effort names.
 - Improve GitHub and npm documentation: use absolute GitHub URLs for the README banner and links, add heading/badges, Quick Start with sample `/basalt list` output, a configuration reference table, clearer API key handling bullets, Keep a Changelog compare links, `CONTRIBUTING.md`, issue/PR templates, updated `SECURITY.md` supported versions, and expanded npm `keywords`.
 
 ## [0.3.0] - 2026-12-26
