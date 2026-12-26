@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-26
+
 ### Security
 
 - Keep literal API keys hidden in edit prompts and errors, including keys beginning with a dollar sign.
