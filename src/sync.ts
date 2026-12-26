@@ -9,6 +9,9 @@ import type {
   ServerSyncResult,
 } from "./types.ts";
 
+/** Maximum number of servers discovered in parallel by syncAllServers. */
+const DISCOVERY_CONCURRENCY = 4;
+
 export function createRuntimeState(): BasaltRuntimeState {
   return {
     results: new Map(),
@@ -22,7 +25,8 @@ export function recordSyncFailure(
   result: ServerSyncResult,
 ): void {
   // A superseded result describes an outdated request; the newer sync owns the state.
-  if (result.superseded) return;
+  // An aborted result describes a cancelled request; nothing owns the state.
+  if (result.superseded || result.aborted) return;
   if (result.syncToken && state.syncTokens?.get(result.server.name) !== result.syncToken) return;
   const providerId = formatProviderId(result.server.name);
   if (state.registeredProviders.has(providerId)) {
@@ -33,35 +37,63 @@ export function recordSyncFailure(
   state.results.set(result.server.name, result);
 }
 
+function supersededResult(
+  server: BasaltServerConfig,
+  syncToken: symbol,
+  startedAt: number,
+): ServerSyncResult {
+  return {
+    server,
+    syncToken,
+    ok: false,
+    superseded: true,
+    error: "Sync superseded",
+    latencyMs: Math.max(0, Date.now() - startedAt),
+    models: [],
+    skippedFailed: [],
+    hasStarting: false,
+    registeredCount: 0,
+    syncedAt: Date.now(),
+  };
+}
+
 export async function syncServer(
   pi: PiExtensionAPI,
   server: BasaltServerConfig,
   state: BasaltRuntimeState,
-  options?: { env?: NodeJS.ProcessEnv; fetchImpl?: typeof fetch; deferFailure?: boolean; signal?: AbortSignal },
+  options?: {
+    env?: NodeJS.ProcessEnv;
+    fetchImpl?: typeof fetch;
+    deferFailure?: boolean;
+    signal?: AbortSignal;
+    /** Pre-assigned by syncAllServers so a snapshot can be invalidated before a worker starts. */
+    syncToken?: symbol;
+  },
 ): Promise<ServerSyncResult> {
   const startedAt = Date.now();
   // A later sync or removal supersedes this request, including deferred failures.
   const tokens = state.syncTokens ??= new Map<string, symbol>();
-  const syncToken = Symbol();
-  tokens.set(server.name, syncToken);
+  let syncToken: symbol;
+  if (options?.syncToken) {
+    syncToken = options.syncToken;
+    // The token was assigned before this worker started; a newer sync may
+    // have removed, disabled or replaced this server meanwhile. Never fetch
+    // or register on behalf of an outdated configuration snapshot.
+    if (tokens.get(server.name) !== syncToken) {
+      return supersededResult(server, syncToken, startedAt);
+    }
+  } else {
+    syncToken = Symbol();
+    tokens.set(server.name, syncToken);
+  }
   try {
+    // An already-aborted signal fails fast instead of issuing a request.
+    options?.signal?.throwIfAborted();
     const { models, latencyMs } = await fetchModels(server, options);
     options?.signal?.throwIfAborted();
     // A newer sync, removal or disable superseded this request: not a failure.
     if (tokens.get(server.name) !== syncToken) {
-      return {
-        server,
-        syncToken,
-        ok: false,
-        superseded: true,
-        error: "Sync superseded",
-        latencyMs: Math.max(0, Date.now() - startedAt),
-        models: [],
-        skippedFailed: [],
-        hasStarting: false,
-        registeredCount: 0,
-        syncedAt: Date.now(),
-      };
+      return supersededResult(server, syncToken, startedAt);
     }
     const { mapped, skippedFailed, hasStarting } = mapBasaltModels(models, server);
     const providerId = formatProviderId(server.name);
@@ -95,14 +127,19 @@ export async function syncServer(
     const message = err instanceof Error ? err.message : String(err);
     // A newer sync, removal or disable superseded this request: mark the
     // failure as superseded too so callers never report it as a real error.
+    // Superseded takes precedence over aborted when both happened.
     const superseded = tokens.get(server.name) !== syncToken;
+    if (superseded) {
+      return supersededResult(server, syncToken, startedAt);
+    }
+    const aborted = options?.signal?.aborted === true;
     const result: ServerSyncResult = {
       server,
       syncToken,
       ok: false,
-      ...(superseded ? { superseded: true } : {}),
-      error: superseded ? "Sync superseded" : message,
-      errorCode: superseded
+      ...(aborted ? { aborted: true } : {}),
+      error: aborted ? "Sync aborted" : message,
+      errorCode: aborted
         ? undefined
         : err instanceof BasaltClientError
           ? err.code
@@ -128,6 +165,7 @@ export async function syncAllServers(
     projectPath?: string;
     env?: NodeJS.ProcessEnv;
     fetchImpl?: typeof fetch;
+    signal?: AbortSignal;
   },
 ): Promise<ServerSyncResult[]> {
   const config = loadConfig({
@@ -160,14 +198,37 @@ export async function syncAllServers(
     }
   }
 
-  return Promise.all(
-    enabledServers.map((server) =>
-      syncServer(pi, server, state, {
-        env: options?.env,
-        fetchImpl: options?.fetchImpl,
-      }),
-    ),
+  // Assign sync tokens for the whole enabled snapshot before starting any
+  // worker. A newer refresh that removes, disables or replaces a server prunes
+  // or overwrites these tokens, so workers still queued behind the concurrency
+  // cap see themselves superseded instead of registering stale servers.
+  const syncTokens = state.syncTokens ??= new Map<string, symbol>();
+  const preassignedTokens = enabledServers.map((server) => {
+    const token = Symbol();
+    syncTokens.set(server.name, token);
+    return token;
+  });
+
+  // Bounded concurrency: a fixed pool of workers pulls from the enabled
+  // server list, so many configured servers never spawn unbounded parallel
+  // discovery while result order still matches the server order.
+  const results: ServerSyncResult[] = new Array(enabledServers.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(DISCOVERY_CONCURRENCY, enabledServers.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < enabledServers.length) {
+        const index = nextIndex++;
+        results[index] = await syncServer(pi, enabledServers[index]!, state, {
+          env: options?.env,
+          fetchImpl: options?.fetchImpl,
+          signal: options?.signal,
+          syncToken: preassignedTokens[index]!,
+        });
+      }
+    }),
   );
+  return results;
 }
 
 export function removeAndUnregisterServer(

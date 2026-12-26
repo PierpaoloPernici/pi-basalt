@@ -11,12 +11,22 @@ export default async function basaltExtension(
   const state = createRuntimeState();
   const lifecycle = createLifecycle(pi, state);
   const status = createStatus(pi, state, lifecycle);
+  // Shutdown controller: aborting it cancels any in-flight discovery so a
+  // session teardown never leaves stale sync requests racing shutdown.
+  const shutdown = new AbortController();
   status.install();
-  registerBasaltCommand(pi, state, { lifecycle, onRefresh: status.refresh });
+  registerBasaltCommand(pi, state, {
+    lifecycle,
+    onRefresh: status.refresh,
+    signal: shutdown.signal,
+  });
+  pi.on("session_shutdown", () => {
+    shutdown.abort();
+  });
 
   let startupError: string | undefined;
   try {
-    await syncAllServers(pi, state);
+    await syncAllServers(pi, state, { signal: shutdown.signal });
   } catch (err) {
     startupError = err instanceof Error ? err.message : String(err);
   }

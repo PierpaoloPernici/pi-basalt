@@ -10,13 +10,22 @@ import type {
   PiExtensionAPI,
 } from "./types.ts";
 
-type Phase = "loading" | "ready" | "failed" | "unknown";
-
 interface LifecycleOptions {
   env?: NodeJS.ProcessEnv;
   fetchImpl?: typeof fetch;
-  onProgress?: (serverName: string, id: string, phase: Phase) => void;
+  /**
+   * Internal/test tuning only: initial readiness poll delay in milliseconds.
+   * Production callers should leave this unset; readiness polling backs off
+   * adaptively from 500ms toward a 2s cap on its own.
+   */
+  pollIntervalMs?: number;
 }
+
+/** Passive watch jobs stop after this many consecutive idle polls. */
+const MAX_IDLE_POLLS = 5;
+
+/** Readiness poll backoff cap: 500ms -> 1s -> 2s, never beyond this. */
+const MAX_POLL_INTERVAL_MS = 2000;
 
 interface Job {
   controller: AbortController;
@@ -24,7 +33,7 @@ interface Job {
   done: Promise<void>;
 }
 
-function statusOf(rows: BasaltModelRow[], base: string, id: string): Phase {
+function statusOf(rows: BasaltModelRow[], base: string, id: string): "loading" | "ready" | "failed" | "unknown" {
   const row = rows.find((m) => m.id === base) ?? rows.find((m) => m.id === id);
   if (!row) return "unknown";
   if (row.status?.value === "failed") return "failed";
@@ -76,19 +85,21 @@ export function createLifecycle(
       })) as typeof fetch,
     };
 
-    function report(phase: Phase) {
-      options.onProgress?.(name, base, phase);
-    }
-
     async function run() {
-      report("loading");
       notify(ctx, `Loading ${target}…`, "info");
       if (explicit) {
-        await loadModel({ ...server, timeoutMs }, id, request);
+        // The POST uses the client's normal request timeout (server.timeoutMs
+        // ?? 30s); loadTimeoutMs remains the overall readiness deadline and
+        // bounds the request through requestSignal instead.
+        await loadModel(server, id, request);
       }
 
       // Never re-register the provider on every poll. Refresh only at transitions.
       let refresh = explicit;
+      // Adaptive readiness polling: start short, back off toward the 2s cap,
+      // always clamped to the remaining loadTimeoutMs budget.
+      let pollDelay = options.pollIntervalMs ?? 500;
+      let idlePolls = 0;
       while (active() && !expired()) {
         if (refresh) {
           const latest = state.results.get(name)?.server ?? server;
@@ -101,20 +112,31 @@ export function createLifecycle(
           const phase = statusOf([...result.models.map((m) => m.raw), ...result.skippedFailed], base, id);
           if (phase === "unknown") break;
           if (phase === "ready" || phase === "failed") {
-            report(phase);
             const seconds = (elapsed() / 1000).toFixed(1);
             if (phase === "ready") notify(ctx, `Loaded ${target}. Ready in ${seconds}s.`, "info");
             else notify(ctx, `Failed to load ${target} after ${seconds}s.`, "error");
             return;
           }
         }
-        await delay(Math.min(1000, timeoutMs - elapsed()), undefined, { signal: requestSignal, ref: false });
+        await delay(Math.min(pollDelay, timeoutMs - elapsed()), undefined, { signal: requestSignal, ref: false });
         if (!active() || expired()) break;
         const { models } = await fetchModels(server, request);
-        refresh = statusOf(models, base, id) !== "loading";
+        const phase = statusOf(models, base, id);
+        if (phase !== "loading") {
+          // Transition seen: refresh the server state on the next pass.
+          idlePolls = 0;
+          refresh = true;
+        } else if (!explicit) {
+          // Passive observation must not burn the whole readiness deadline on
+          // a model that never wakes up: stop after a bounded run of idle
+          // polls and warn once below. Explicit loads keep polling until
+          // ready, failed or the deadline.
+          idlePolls += 1;
+          if (idlePolls >= MAX_IDLE_POLLS) break;
+        }
+        pollDelay = Math.min(pollDelay * 2, MAX_POLL_INTERVAL_MS);
       }
       if (!active()) return;
-      report("unknown");
       notify(ctx, `Could not confirm readiness of ${target}. Run /basalt refresh.`, "warning");
     }
 
@@ -122,7 +144,6 @@ export function createLifecycle(
       if (!active()) return;
       const failed = !expired() && explicit && err instanceof BasaltClientError &&
         (err.code === "auth" || err.code === "http");
-      report(failed ? "failed" : "unknown");
       const seconds = (elapsed() / 1000).toFixed(1);
       const reason = err instanceof BasaltClientError ? err.code : "request error";
       const message = failed ? "Failed to load" : "Could not confirm readiness of";

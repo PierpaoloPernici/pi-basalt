@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:http";
+import os from "node:os";
+import path from "node:path";
 import { describe, it } from "node:test";
 import {
   BasaltClientError,
@@ -165,7 +168,7 @@ describe("fetchHealth", () => {
       ({
         ok: true,
         status: 200,
-        json: async () => {
+        text: async () => {
           throw error;
         },
       }) as unknown as Response;
@@ -183,6 +186,219 @@ describe("fetchHealth", () => {
           return true;
         },
       );
+    }
+  });
+
+  it("rejects oversized response bodies with invalid_response", async () => {
+    const limit = 10 * 1024 * 1024;
+    // Declared Content-Length over the cap: rejected before reading.
+    await assert.rejects(
+      () =>
+        fetchHealth("http://localhost:8080", {
+          fetchImpl: async () =>
+            new Response(JSON.stringify({ status: "ok" }), {
+              status: 200,
+              headers: {
+                "Content-Type": "application/json",
+                "Content-Length": String(limit + 1),
+              },
+            }),
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof BasaltClientError);
+        assert.equal(err.code, "invalid_response");
+        assert.match(err.message, /10 MiB/);
+        return true;
+      },
+    );
+
+    // Streaming body over the cap (no declared length): rejected while reading.
+    const bigChunk = "x".repeat(1024 * 1024);
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.enqueue(new TextEncoder().encode(bigChunk));
+      },
+    });
+    await assert.rejects(
+      () =>
+        fetchHealth("http://localhost:8080", {
+          fetchImpl: async () =>
+            new Response(stream, {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            }),
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof BasaltClientError);
+        assert.equal(err.code, "invalid_response");
+        assert.match(err.message, /10 MiB/);
+        return true;
+      },
+    );
+  });
+
+  it("cancels the unread body when declared Content-Length exceeds the cap", async () => {
+    const limit = 10 * 1024 * 1024;
+    let cancelled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("{}"));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+
+    await assert.rejects(
+      () =>
+        fetchHealth("http://localhost:8080", {
+          fetchImpl: async () =>
+            new Response(stream, {
+              status: 200,
+              headers: {
+                "Content-Type": "application/json",
+                "Content-Length": String(limit + 1),
+              },
+            }),
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof BasaltClientError);
+        assert.equal(err.code, "invalid_response");
+        assert.match(err.message, /10 MiB/);
+        return true;
+      },
+    );
+    assert.equal(cancelled, true);
+  });
+});
+
+describe("signal option", () => {
+  it("accepts a caller signal on fetchHealth, fetchModels, loadModel and unloadModel", async () => {
+    const controller = new AbortController();
+    const server: BasaltServerConfig = {
+      name: "gpu",
+      baseUrl: "http://localhost:8080/v1",
+      apiKey: "$KEY",
+    };
+    const env = { KEY: "tok-1" };
+    const seenSignals: (AbortSignal | undefined)[] = [];
+    const fetchImpl: typeof fetch = async (_input, init) => {
+      seenSignals.push(init?.signal ?? undefined);
+      return jsonResponse({ status: "ok", data: [], loaded: true, unloaded: true });
+    };
+
+    await fetchHealth("http://localhost:8080", { fetchImpl, signal: controller.signal });
+    await fetchModels(server, { env, fetchImpl, signal: controller.signal });
+    await loadModel(server, "m", { env, fetchImpl, signal: controller.signal });
+    await unloadModel(server, "m", { env, fetchImpl, signal: controller.signal });
+
+    assert.equal(seenSignals.length, 4);
+    // The caller signal is combined with the timeout signal, so the request
+    // signal aborts when the caller signal does.
+    for (const signal of seenSignals) {
+      assert.ok(signal);
+      assert.equal(signal?.aborted, false);
+    }
+    controller.abort();
+    for (const signal of seenSignals) {
+      assert.equal(signal?.aborted, true);
+    }
+  });
+
+  it("classifies an aborted request as timeout while signal.aborted distinguishes it", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    await assert.rejects(
+      () =>
+        fetchHealth("http://localhost:8080", {
+          signal: controller.signal,
+          fetchImpl: async (_input, init) => {
+            // Honour the combined signal like real fetch does.
+            init?.signal?.throwIfAborted();
+            return jsonResponse({ status: "ok" });
+          },
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof BasaltClientError);
+        assert.equal(err.code, "timeout");
+        return true;
+      },
+    );
+    assert.equal(controller.signal.aborted, true);
+  });
+});
+
+describe("async secret resolution in client requests", () => {
+  it("resolves !command apiKey and header values end-to-end with mock fetch", async () => {
+    let seenHeaders = new Headers();
+    await fetchModels(
+      {
+        name: "gpu",
+        baseUrl: "https://gpu.example.com",
+        apiKey: "!printf cmd-key",
+        headers: { "X-Token": "!printf cmd-token" },
+      },
+      {
+        env: {},
+        fetchImpl: async (_input, init) => {
+          seenHeaders = new Headers(init?.headers);
+          return jsonResponse({ data: [] });
+        },
+      },
+    );
+    assert.equal(seenHeaders.get("authorization"), "Bearer cmd-key");
+    assert.equal(seenHeaders.get("x-token"), "cmd-token");
+  });
+
+  it("propagates secret-free resolution errors from client requests", async () => {
+    await assert.rejects(
+      () =>
+        fetchModels(
+          {
+            name: "gpu",
+            baseUrl: "https://gpu.example.com",
+            apiKey: "!   ",
+          },
+          { env: {}, fetchImpl: async () => jsonResponse({ data: [] }) },
+        ),
+      /Secret command must not be empty/,
+    );
+    await assert.rejects(
+      () =>
+        fetchModels(
+          {
+            name: "gpu",
+            baseUrl: "https://gpu.example.com",
+            apiKey: "!exit 1",
+          },
+          { env: {}, fetchImpl: async () => jsonResponse({ data: [] }) },
+        ),
+      /Failed to resolve secret from command/,
+    );
+  });
+
+  it("caches !command resolution across requests within the TTL", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "pi-basalt-client-test-"));
+    try {
+      const counter = path.join(dir, "count");
+      // Each execution appends one byte; the command output is the byte count.
+      const command = `!printf x >> ${counter} && wc -c < ${counter}`;
+      const server: BasaltServerConfig = {
+        name: "gpu",
+        baseUrl: "https://gpu.example.com",
+        apiKey: command,
+      };
+      const env: NodeJS.ProcessEnv = {};
+      const fetchImpl: typeof fetch = async () => jsonResponse({ data: [] });
+
+      const first = await fetchModels(server, { env, fetchImpl });
+      const second = await fetchModels(server, { env, fetchImpl });
+      // Both requests must observe the same cached value; the command ran once.
+      assert.equal(readFileSync(counter, "utf8"), "x");
+      assert.equal(first.models.length, 0);
+      assert.equal(second.models.length, 0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

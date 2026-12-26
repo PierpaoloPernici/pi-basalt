@@ -181,6 +181,8 @@ export interface ServerSyncResult {
   ok: boolean;
   /** True when a newer sync/removal disabled this request: not a failure. */
   superseded?: boolean;
+  /** True when the request was aborted via its signal: not a failure. */
+  aborted?: boolean;
   error?: string;
   errorCode?: BasaltClientErrorCode;
   latencyMs: number;

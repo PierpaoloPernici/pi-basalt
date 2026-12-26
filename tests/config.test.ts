@@ -21,6 +21,7 @@ import {
   readConfigFile,
   removeServer,
   resolveSecretValue,
+  resolveSecretValueAsync,
   saveGlobalConfig,
   upsertServer,
 } from "../src/config.ts";
@@ -30,6 +31,15 @@ function withTempDir(fn: (dir: string) => void): void {
   const dir = mkdtempSync(path.join(os.tmpdir(), "pi-basalt-config-test-"));
   try {
     fn(dir);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function withTempDirAsync(fn: (dir: string) => Promise<void>): Promise<void> {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "pi-basalt-config-test-"));
+  try {
+    await fn(dir);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -93,6 +103,21 @@ describe("normalizeBaseUrl", () => {
     assert.throws(() => normalizeBaseUrl("not-a-url"));
     assert.throws(() => normalizeBaseUrl("ftp://gpu.example.com"));
     assert.throws(() => normalizeBaseUrl("file:///tmp/socket"));
+  });
+
+  it("rejects URLs with query parameters or hash fragments instead of stripping them", () => {
+    assert.throws(
+      () => normalizeBaseUrl("http://localhost:8080/v1?key=secret"),
+      /query parameters are not supported/,
+    );
+    assert.throws(
+      () => normalizeBaseUrl("https://gpu.example.com/basalt#top"),
+      /hash fragments are not supported/,
+    );
+    assert.throws(
+      () => normalizeBaseUrl("https://gpu.example.com?x=1#y"),
+      /query parameters are not supported/,
+    );
   });
 
   it("rejects URLs with embedded credentials instead of dropping them", () => {
@@ -179,6 +204,76 @@ describe("resolveSecretValue", () => {
       },
     );
     assert.throws(() => resolveSecretValue("!   "));
+  });
+});
+
+describe("resolveSecretValueAsync", () => {
+  it("returns undefined for undefined or empty/whitespace values", async () => {
+    assert.equal(await resolveSecretValueAsync(undefined), undefined);
+    assert.equal(await resolveSecretValueAsync(""), undefined);
+    assert.equal(await resolveSecretValueAsync("   \t\n  "), undefined);
+  });
+
+  it("resolves literals and env references like the sync resolver", async () => {
+    const env = { BASALT_KEY: "  my-env-key  ", EMPTY_KEY: "   ", PART: "abc" };
+    assert.equal(await resolveSecretValueAsync("  literal-secret  "), "literal-secret");
+    assert.equal(await resolveSecretValueAsync("$BASALT_KEY", env), "my-env-key");
+    assert.equal(await resolveSecretValueAsync("${BASALT_KEY}", env), "my-env-key");
+    assert.equal(await resolveSecretValueAsync("$MISSING_KEY", env), undefined);
+    assert.equal(await resolveSecretValueAsync("tok-${PART}", env), "tok-abc");
+  });
+
+  it("resolves !command without blocking the event loop", async () => {
+    assert.equal(await resolveSecretValueAsync("!printf '  async-secret\\n'"), "async-secret");
+    assert.equal(await resolveSecretValueAsync("!printf '   '"), undefined);
+
+    // While a slower command runs, timers keep firing: execSync would block.
+    let ticks = 0;
+    const timer = setInterval(() => {
+      ticks += 1;
+    }, 25);
+    try {
+      const val = await resolveSecretValueAsync("!sleep 0.3 && printf ok");
+      assert.equal(val, "ok");
+      assert.ok(ticks >= 2, `expected the event loop to stay free, ticks=${ticks}`);
+    } finally {
+      clearInterval(timer);
+    }
+  });
+
+  it("throws secret-free errors for empty or failing commands", async () => {
+    await assert.rejects(
+      () => resolveSecretValueAsync("!   "),
+      /Secret command must not be empty/,
+    );
+    const secret = "super-secret-token-value";
+    await assert.rejects(
+      () => resolveSecretValueAsync(`!echo ${secret} && exit 1`),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.equal(err.message, "Failed to resolve secret from command");
+        assert.equal(err.message.includes(secret), false);
+        return true;
+      },
+    );
+  });
+
+  it("caches resolved command values per env object within the TTL", async () => {
+    await withTempDirAsync(async (dir) => {
+      const counter = path.join(dir, "count");
+      // Each execution appends one byte; the command output is the byte count.
+      const command = `!printf x >> ${counter} && wc -c < ${counter}`;
+      const env: NodeJS.ProcessEnv = {};
+
+      assert.equal(await resolveSecretValueAsync(command, env), "1");
+      // A second call with the same env object hits the cache: no new execution.
+      assert.equal(await resolveSecretValueAsync(command, env), "1");
+      assert.equal(readFileSync(counter, "utf8"), "x");
+
+      // A different env object gets its own cache entry.
+      assert.equal(await resolveSecretValueAsync(command, { BASALT_KEY: "k" }), "2");
+      assert.equal(readFileSync(counter, "utf8"), "xx");
+    });
   });
 });
 

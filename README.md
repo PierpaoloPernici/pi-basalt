@@ -110,7 +110,7 @@ The `apiKey` field and the values of `headers` support:
 - **`!command`**: executes a shell command (e.g., `!cat ~/.basalt-key`) and keeps the trimmed output in memory only.
 - **Literal string**: stored in `~/.pi/agent/basalt.json` with `0600` permissions.
 
-Resolved API keys and literal header values are never printed by `/basalt list` or included in error messages. HTTP redirects are never followed, so configured credentials are not forwarded to a redirect target. Trailing slashes and trailing `/v1` suffixes on `baseUrl` are normalized automatically; URLs that embed credentials (`https://user:pass@host`) are rejected. When credentials are configured for a plain `http://` URL on a non-loopback host, `/basalt add` and `/basalt edit` show a warning recommending HTTPS. Config files are validated on load, including `baseUrl`, duplicate server names, `maxTokensCap`, `timeoutMs`, `enabled` and `modelOverrides`.
+Resolved API keys and literal header values are never printed by `/basalt list` or included in error messages. HTTP redirects are never followed, so configured credentials are not forwarded to a redirect target. `!command` references resolve asynchronously and are cached for a short time per environment, so readiness polling does not spawn a shell on every request. Trailing slashes and trailing `/v1` suffixes on `baseUrl` are normalized automatically; URLs that embed credentials (`https://user:pass@host`), query parameters or hash fragments are rejected. JSON responses are capped at 10 MiB and rejected when larger. When credentials are configured for a plain `http://` URL on a non-loopback host, `/basalt add` and `/basalt edit` show a warning recommending HTTPS. Config files are validated on load, including `baseUrl`, duplicate server names, `maxTokensCap`, `timeoutMs`, `enabled` and `modelOverrides`.
 
 ---
 
@@ -144,7 +144,7 @@ Set `loadOnSelect` per server in `basalt.json`.
 | `always` | Start loading in the background. |
 | `lazy` | Wait for the first message. |
 
-All extension notifications start with `⬢ Basalt:`, including warnings and errors. Pi shows a notification when loading starts and reports elapsed time when the model is ready. On basic terminals the marker falls back to `*`. Deferred loads are monitored after your first message. If readiness cannot be confirmed, check `/basalt refresh` before retrying.
+All extension notifications start with `⬢ Basalt:`, including warnings and errors. Pi shows a notification when loading starts and reports elapsed time when the model is ready. On basic terminals the marker falls back to `*`. Deferred loads are monitored after your first message; readiness polling backs off from 0.5s to 2s and a passive watch stops after a few idle polls instead of waiting out the full timeout. If readiness cannot be confirmed, check `/basalt refresh` before retrying.
 
 Use `/basalt load` to preload a model without switching to it. Pi reports completion and refreshes the model list automatically. Adapters sharing a base model share one pending load. The default `loadTimeoutMs` is 300000 (five minutes). Set a positive integer in milliseconds to change it independently of the discovery timeout. A client timeout can leave the server loading the model.
 

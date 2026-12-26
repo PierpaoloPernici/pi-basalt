@@ -351,6 +351,220 @@ describe("overlapping syncs", () => {
   }
 });
 
+describe("abort-aware sync", () => {
+  it("marks a pre-aborted sync as aborted without fetching or recording failures", async () => {
+    const mock = createMockPi();
+    const state = createRuntimeState();
+    const controller = new AbortController();
+    controller.abort();
+    let fetchCalls = 0;
+
+    const result = await syncServer(mock.pi, { name: "gpu", baseUrl: "http://gpu:8080" }, state, {
+      signal: controller.signal,
+      fetchImpl: async () => {
+        fetchCalls++;
+        return jsonResponse({ data: [{ id: "m" }] });
+      },
+    });
+
+    assert.equal(fetchCalls, 0);
+    assert.equal(result.ok, false);
+    assert.equal(result.aborted, true);
+    assert.equal(result.superseded, undefined);
+    assert.equal(result.error, "Sync aborted");
+    assert.equal(result.errorCode, undefined);
+    assert.equal(state.results.has("gpu"), false);
+    assert.equal(mock.registerCalls.length, 0);
+    // Aborted results must never be recorded as failures.
+    recordSyncFailure(mock.pi, state, result);
+    assert.equal(state.results.has("gpu"), false);
+  });
+
+  it("marks an in-flight sync aborted when its signal fires mid-request", async () => {
+    const mock = createMockPi();
+    const state = createRuntimeState();
+    const controller = new AbortController();
+    let modelsBegun!: () => void;
+    const modelsStarted = new Promise<void>((resolve) => { modelsBegun = resolve; });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+
+    const pending = syncServer(mock.pi, { name: "gpu", baseUrl: "http://gpu:8080" }, state, {
+      signal: controller.signal,
+      fetchImpl: async () => {
+        modelsBegun();
+        await gate;
+        return jsonResponse({ data: [{ id: "m" }] });
+      },
+    });
+    await modelsStarted;
+    controller.abort();
+    release();
+    const result = await pending;
+
+    assert.equal(result.ok, false);
+    assert.equal(result.aborted, true);
+    assert.equal(result.error, "Sync aborted");
+    assert.equal(result.errorCode, undefined);
+    assert.equal(state.results.has("gpu"), false);
+    assert.equal(mock.registerCalls.length, 0);
+  });
+
+  it("keeps superseded taking precedence over aborted", async () => {
+    const mock = createMockPi();
+    const state = createRuntimeState();
+    const controller = new AbortController();
+    let modelsBegun!: () => void;
+    const modelsStarted = new Promise<void>((resolve) => { modelsBegun = resolve; });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+
+    const pending = syncServer(mock.pi, { name: "gpu", baseUrl: "http://gpu:8080" }, state, {
+      signal: controller.signal,
+      fetchImpl: async () => {
+        modelsBegun();
+        await gate;
+        return jsonResponse({ data: [{ id: "stale" }] });
+      },
+    });
+    await modelsStarted;
+    // A newer sync takes over, then the signal aborts: superseded wins.
+    await syncServer(mock.pi, { name: "gpu", baseUrl: "http://gpu:8080" }, state, {
+      fetchImpl: async () => jsonResponse({ data: [{ id: "fresh" }] }),
+    });
+    controller.abort();
+    release();
+    const stale = await pending;
+
+    assert.equal(stale.ok, false);
+    assert.equal(stale.superseded, true);
+    assert.equal(stale.aborted, undefined);
+    assert.equal(stale.error, "Sync superseded");
+  });
+
+  it("aborts every server sync when the syncAllServers signal is already aborted", async () => {
+    const tmp = makeTempConfigPath();
+    tempDirs.push(tmp.dir);
+    writeConfig(tmp.globalPath, {
+      servers: [
+        { name: "a", baseUrl: "http://a:8080" },
+        { name: "b", baseUrl: "http://b:8080" },
+      ],
+    });
+    const mock = createMockPi();
+    const state = createRuntimeState();
+    const controller = new AbortController();
+    controller.abort();
+
+    const results = await syncAllServers(mock.pi, state, {
+      globalPath: tmp.globalPath,
+      projectPath: tmp.projectPath,
+      signal: controller.signal,
+      fetchImpl: async () => jsonResponse({ data: [] }),
+    });
+
+    assert.equal(results.length, 2);
+    assert.ok(results.every((r) => r.aborted === true && r.ok === false));
+    assert.equal(state.results.size, 0);
+  });
+
+  it("caps discovery concurrency at 4 workers and keeps the enabled server order", async () => {
+    const tmp = makeTempConfigPath();
+    tempDirs.push(tmp.dir);
+    const names = ["s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8"];
+    writeConfig(tmp.globalPath, {
+      servers: names.map((name, i) => ({
+        name,
+        baseUrl: `http://${name}:8080`,
+        ...(i === 3 ? { enabled: false } : {}),
+      })),
+    });
+
+    const mock = createMockPi();
+    const state = createRuntimeState();
+    let active = 0;
+    let peak = 0;
+    const fetchImpl: typeof fetch = async (input) => {
+      active++;
+      peak = Math.max(peak, active);
+      // Yield so overlapping requests can accumulate and expose the real peak.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      active--;
+      const name = String(input).match(/http:\/\/([a-z0-9]+):8080/)?.[1] ?? "?";
+      return jsonResponse({ data: [{ id: `${name}-model` }] });
+    };
+
+    const results = await syncAllServers(mock.pi, state, {
+      globalPath: tmp.globalPath,
+      projectPath: tmp.projectPath,
+      fetchImpl,
+    });
+
+    // Disabled server skipped; order matches the enabled server order.
+    assert.deepEqual(results.map((r) => r.server.name), names.filter((n) => n !== "s3"));
+    assert.ok(results.every((r) => r.ok));
+    assert.ok(peak <= 4, `peak concurrency ${peak} exceeds the cap of 4`);
+    assert.ok(peak >= 2, "discovery should actually run in parallel");
+  });
+
+  it("does not register servers from an outdated snapshot after a newer refresh removes them", async () => {
+    const tmp = makeTempConfigPath();
+    tempDirs.push(tmp.dir);
+    const names = ["s0", "s1", "s2", "s3", "s4"];
+    writeConfig(tmp.globalPath, {
+      servers: names.map((name) => ({ name, baseUrl: `http://${name}:8080` })),
+    });
+
+    const mock = createMockPi();
+    const state = createRuntimeState();
+    const fetched: string[] = [];
+    let releaseFirstFour!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseFirstFour = resolve;
+    });
+    let firstFourStarted!: () => void;
+    const allInFlight = new Promise<void>((resolve) => {
+      firstFourStarted = resolve;
+    });
+    let started = 0;
+
+    const fetchImpl: typeof fetch = async (input) => {
+      const name = String(input).match(/http:\/\/([a-z0-9]+):8080/)?.[1] ?? "?";
+      fetched.push(name);
+      started += 1;
+      if (started === 4) firstFourStarted();
+      await gate;
+      return jsonResponse({ data: [{ id: `${name}-model` }] });
+    };
+
+    const firstRefresh = syncAllServers(mock.pi, state, {
+      globalPath: tmp.globalPath,
+      projectPath: tmp.projectPath,
+      fetchImpl,
+    });
+
+    await allInFlight;
+    // A newer refresh sees an empty configuration and removes every server
+    // while the first refresh still has its fifth server queued.
+    writeConfig(tmp.globalPath, { servers: [] });
+    await syncAllServers(mock.pi, state, {
+      globalPath: tmp.globalPath,
+      projectPath: tmp.projectPath,
+      fetchImpl,
+    });
+    releaseFirstFour();
+    const results = await firstRefresh;
+
+    assert.deepEqual(fetched, names.slice(0, 4));
+    assert.equal(results.length, names.length);
+    assert.ok(results.every((r) => r.ok === false && r.superseded === true));
+    assert.equal(mock.registered.size, 0);
+    assert.equal(mock.registerCalls.length, 0);
+    assert.equal(state.results.size, 0);
+    assert.equal(state.syncTokens?.size, 0);
+  });
+});
+
 describe("provider registration signatures", () => {
   it("skips registerProvider when the server config and models are unchanged", async () => {
     const mock = createMockPi();

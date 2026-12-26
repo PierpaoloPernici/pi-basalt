@@ -1,4 +1,4 @@
-import { normalizeBaseUrl, resolveSecretValue } from "./config.ts";
+import { normalizeBaseUrl, resolveSecretValueAsync } from "./config.ts";
 import type {
   BasaltHealthResponse,
   BasaltModelRow,
@@ -110,12 +110,13 @@ function collectMessageSecrets(
  * Resolves header secret references against env. Undefined/empty resolved
  * values are skipped so unresolved references are never sent verbatim.
  * Resolution errors (e.g. failing !command) propagate with their existing
- * secret-free message.
+ * secret-free message. !command resolution is async and cached (see
+ * resolveSecretValueAsync).
  */
-function resolveHeaderValues(
+async function resolveHeaderValues(
   headers: Record<string, string> | undefined,
   env?: NodeJS.ProcessEnv,
-): Record<string, string> {
+): Promise<Record<string, string>> {
   const resolved: Record<string, string> = {};
   if (!headers) {
     return resolved;
@@ -125,7 +126,7 @@ function resolveHeaderValues(
     if (!trimmedKey) {
       continue;
     }
-    const resolvedValue = resolveSecretValue(value, env);
+    const resolvedValue = await resolveSecretValueAsync(value, env);
     if (resolvedValue === undefined || !resolvedValue.trim()) {
       continue;
     }
@@ -134,13 +135,90 @@ function resolveHeaderValues(
   return resolved;
 }
 
+/** Upper bound for a JSON response body (10 MiB). */
+const MAX_RESPONSE_BODY_BYTES = 10 * 1024 * 1024;
+
+function oversizeBodyError(status: number): BasaltClientError {
+  return new BasaltClientError(
+    "Basalt server returned a response exceeding the 10 MiB limit",
+    "invalid_response",
+    status,
+  );
+}
+
+/**
+ * Reads the response body with a hard byte cap. A declared Content-Length
+ * above the limit is rejected before reading; otherwise the stream is read
+ * chunk by chunk and cancelled as soon as the cap is exceeded. Timeouts
+ * raised while reading stay classified as timeouts by the caller.
+ */
+async function readResponseBody(response: Response): Promise<string> {
+  const declaredLength = Number(response.headers?.get("content-length"));
+  if (Number.isFinite(declaredLength) && declaredLength > MAX_RESPONSE_BODY_BYTES) {
+    // Release the unread body before failing so the connection is not kept
+    // busy by a response that will never be consumed.
+    try {
+      await response.body?.cancel();
+    } catch {
+      // Ignore cancellation failures: the oversize error is what matters.
+    }
+    throw oversizeBodyError(response.status);
+  }
+
+  const body = response.body;
+  if (!body || typeof body.getReader !== "function") {
+    // Responses without a stream body (e.g. test doubles): read as text.
+    return typeof response.text === "function" ? response.text() : "";
+  }
+
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let size = 0;
+  let text = "";
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      if (!value) {
+        continue;
+      }
+      size += value.byteLength;
+      if (size > MAX_RESPONSE_BODY_BYTES) {
+        // Stop the server early instead of buffering the full payload.
+        await reader.cancel().catch(() => {});
+        throw oversizeBodyError(response.status);
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+    text += decoder.decode();
+  } catch (err) {
+    if (err instanceof BasaltClientError) {
+      throw err;
+    }
+    // Timeouts and aborts while reading the capped stream are rethrown so the
+    // caller can classify them as timeouts.
+    throw err;
+  }
+  return text;
+}
+
 async function performJsonRequest(
   url: string,
   init: RequestInit,
   timeoutMs: number,
   fetchImpl: typeof fetch,
   secrets?: string[],
+  signal?: AbortSignal,
 ): Promise<{ body: Record<string, unknown>; status: number }> {
+  // The per-request timeout is combined with any caller-supplied abort signal.
+  // Aborted requests keep being classified as timeouts; callers distinguish
+  // them via their own signal.aborted.
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const requestSignal = signal
+    ? AbortSignal.any([timeoutSignal, signal])
+    : timeoutSignal;
   let response: Response;
   try {
     response = await fetchImpl(url, {
@@ -148,7 +226,7 @@ async function performJsonRequest(
       // Never follow redirects: configured headers may carry credentials
       // that must not leak to a redirect target on another origin.
       redirect: "error",
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: requestSignal,
     });
   } catch (err) {
     if (isTimeoutError(err)) {
@@ -183,8 +261,13 @@ async function performJsonRequest(
 
   let parsed: unknown;
   try {
-    parsed = await response.json();
+    const text = await readResponseBody(response);
+    parsed = JSON.parse(text);
   } catch (err) {
+    // Oversize bodies and timeout/abort errors keep their own classification.
+    if (err instanceof BasaltClientError) {
+      throw err;
+    }
     // The request timeout may fire while the body is still being read; in
     // that case the failure is a timeout, not an invalid response.
     if (isTimeoutError(err)) {
@@ -213,7 +296,11 @@ async function performJsonRequest(
 
 export async function fetchHealth(
   baseUrl: string,
-  options?: { timeoutMs?: number; fetchImpl?: typeof fetch },
+  options?: {
+    timeoutMs?: number;
+    fetchImpl?: typeof fetch;
+    signal?: AbortSignal;
+  },
 ): Promise<BasaltHealthResponse> {
   const url = `${normalizeBaseUrl(baseUrl)}/health`;
   const timeoutMs = options?.timeoutMs ?? 5000;
@@ -224,6 +311,8 @@ export async function fetchHealth(
     { method: "GET" },
     timeoutMs,
     fetchImpl,
+    undefined,
+    options?.signal,
   );
 
   return body as BasaltHealthResponse;
@@ -231,11 +320,15 @@ export async function fetchHealth(
 
 export async function fetchModels(
   server: BasaltServerConfig,
-  options?: { env?: NodeJS.ProcessEnv; fetchImpl?: typeof fetch },
+  options?: {
+    env?: NodeJS.ProcessEnv;
+    fetchImpl?: typeof fetch;
+    signal?: AbortSignal;
+  },
 ): Promise<{ models: BasaltModelRow[]; latencyMs: number }> {
-  const apiKey = resolveSecretValue(server.apiKey, options?.env);
+  const apiKey = await resolveSecretValueAsync(server.apiKey, options?.env);
   const url = `${normalizeBaseUrl(server.baseUrl)}/v1/models`;
-  const resolvedHeaders = resolveHeaderValues(server.headers, options?.env);
+  const resolvedHeaders = await resolveHeaderValues(server.headers, options?.env);
   const headers = buildAuthHeaders(apiKey, resolvedHeaders);
   const timeoutMs = server.timeoutMs ?? 5000;
   const fetchImpl = options?.fetchImpl ?? globalThis.fetch;
@@ -247,6 +340,7 @@ export async function fetchModels(
     timeoutMs,
     fetchImpl,
     collectMessageSecrets(apiKey, resolvedHeaders),
+    options?.signal,
   );
   const latencyMs = Math.max(0, Math.round(performance.now() - start));
 
@@ -284,11 +378,15 @@ function buildJsonPostHeaders(
 export async function loadModel(
   server: BasaltServerConfig,
   modelId?: string,
-  options?: { env?: NodeJS.ProcessEnv; fetchImpl?: typeof fetch },
+  options?: {
+    env?: NodeJS.ProcessEnv;
+    fetchImpl?: typeof fetch;
+    signal?: AbortSignal;
+  },
 ): Promise<Record<string, unknown>> {
-  const apiKey = resolveSecretValue(server.apiKey, options?.env);
+  const apiKey = await resolveSecretValueAsync(server.apiKey, options?.env);
   const url = `${normalizeBaseUrl(server.baseUrl)}/v1/load`;
-  const resolvedHeaders = resolveHeaderValues(server.headers, options?.env);
+  const resolvedHeaders = await resolveHeaderValues(server.headers, options?.env);
   const headers = buildJsonPostHeaders(apiKey, resolvedHeaders);
   const timeoutMs = server.timeoutMs ?? 30000;
   const fetchImpl = options?.fetchImpl ?? globalThis.fetch;
@@ -304,6 +402,7 @@ export async function loadModel(
     timeoutMs,
     fetchImpl,
     collectMessageSecrets(apiKey, resolvedHeaders),
+    options?.signal,
   );
 
   return body;
@@ -312,11 +411,15 @@ export async function loadModel(
 export async function unloadModel(
   server: BasaltServerConfig,
   modelId?: string,
-  options?: { env?: NodeJS.ProcessEnv; fetchImpl?: typeof fetch },
+  options?: {
+    env?: NodeJS.ProcessEnv;
+    fetchImpl?: typeof fetch;
+    signal?: AbortSignal;
+  },
 ): Promise<Record<string, unknown>> {
-  const apiKey = resolveSecretValue(server.apiKey, options?.env);
+  const apiKey = await resolveSecretValueAsync(server.apiKey, options?.env);
   const url = `${normalizeBaseUrl(server.baseUrl)}/v1/unload`;
-  const resolvedHeaders = resolveHeaderValues(server.headers, options?.env);
+  const resolvedHeaders = await resolveHeaderValues(server.headers, options?.env);
   const headers = buildJsonPostHeaders(apiKey, resolvedHeaders);
   const timeoutMs = server.timeoutMs ?? 15000;
   const fetchImpl = options?.fetchImpl ?? globalThis.fetch;
@@ -332,6 +435,7 @@ export async function unloadModel(
     timeoutMs,
     fetchImpl,
     collectMessageSecrets(apiKey, resolvedHeaders),
+    options?.signal,
   );
 
   return body;

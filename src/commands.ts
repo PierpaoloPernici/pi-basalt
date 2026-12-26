@@ -47,6 +47,7 @@ export interface BasaltCommandOptions {
   fetchImpl?: typeof fetch;
   lifecycle?: ReturnType<typeof createLifecycle>;
   onRefresh?: () => void;
+  signal?: AbortSignal;
 }
 
 type CommandRuntime = BasaltCommandOptions & Required<Pick<BasaltCommandOptions, "lifecycle">>;
@@ -163,10 +164,14 @@ function summarizeRefresh(results: ServerSyncResult[], previous: Map<string, Ser
     };
   }
 
-  // Superseded results belong to older requests that a newer sync replaced;
-  // they are not failures and must not be reported.
-  const current = results.filter((result) => !result.superseded);
+  // Superseded results belong to older requests that a newer sync replaced,
+  // and aborted results belong to cancelled requests (e.g. shutdown); neither
+  // is a failure and neither must be reported.
+  const current = results.filter((result) => !result.superseded && !result.aborted);
   if (current.length === 0) {
+    if (results.every((result) => result.aborted)) {
+      return { message: "Server sync was aborted.", level: "info" };
+    }
     return {
       message: "Server sync was superseded by a newer request.",
       level: "info",
@@ -211,6 +216,7 @@ async function handleRefresh(
     projectPath: options?.projectPath,
     env: options?.env,
     fetchImpl: options?.fetchImpl,
+    signal: options?.signal,
   });
   options?.onRefresh?.();
   const summary = summarizeRefresh(results, previous);
@@ -282,7 +288,10 @@ async function handleAdd(
 
   let health: BasaltHealthResponse | undefined;
   try {
-    health = await fetchHealth(baseUrl, { fetchImpl: options?.fetchImpl });
+    health = await fetchHealth(baseUrl, {
+      fetchImpl: options?.fetchImpl,
+      ...(options?.signal ? { signal: options.signal } : {}),
+    });
   } catch {
     // Health endpoint check is best-effort before API key prompt.
   }
@@ -327,13 +336,16 @@ async function handleAdd(
     deferFailure: true,
     env: options?.env,
     fetchImpl: options?.fetchImpl,
+    signal: options?.signal,
   });
 
-  // A newer sync took over while validating: never offer to save a config that
-  // this flow did not actually validate.
-  if (result.superseded) {
+  // A newer sync took over or the request was aborted while validating:
+  // never offer to save a config that this flow did not actually validate.
+  if (result.superseded || result.aborted) {
     notify(ctx,
-      `Validation for "${name}" was superseded by a newer sync. Run /basalt add again.`,
+      result.aborted
+        ? `Validation for "${name}" was aborted. Run /basalt add again.`
+        : `Validation for "${name}" was superseded by a newer sync. Run /basalt add again.`,
       "info",
     );
     return;
@@ -567,13 +579,17 @@ async function handleEdit(
     deferFailure: true,
     env: options?.env,
     fetchImpl: options?.fetchImpl,
+    signal: options?.signal,
   });
 
-  // A newer sync took over while validating: never offer to save an outdated
-  // configuration or report a false validation failure.
-  if (result.superseded) {
+  // A newer sync took over or the request was aborted while validating:
+  // never offer to save an outdated configuration or report a false
+  // validation failure.
+  if (result.superseded || result.aborted) {
     notify(ctx,
-      `Validation for "${name}" was superseded by a newer sync. Run /basalt edit ${name} again.`,
+      result.aborted
+        ? `Validation for "${name}" was aborted. Run /basalt edit ${name} again.`
+        : `Validation for "${name}" was superseded by a newer sync. Run /basalt edit ${name} again.`,
       "info",
     );
     return;
@@ -937,6 +953,7 @@ async function handleModelLifecycle(
     await unloadModel(target.server, target.modelId, {
       env: options.env,
       fetchImpl: options.fetchImpl,
+      ...(options.signal ? { signal: options.signal } : {}),
     });
   } catch (err) {
     const safeError = scrubSecret(errorMessage(err), target.server.apiKey);
@@ -950,13 +967,16 @@ async function handleModelLifecycle(
   const refreshed = await syncServer(pi, target.server, state, {
     env: options?.env,
     fetchImpl: options?.fetchImpl,
+    signal: options?.signal,
   });
   options.onRefresh?.();
 
   const unloadedTarget = `"${target.server.name}/${target.modelId}"`;
-  if (refreshed.superseded) {
+  if (refreshed.superseded || refreshed.aborted) {
     notify(ctx,
-      `Unloaded ${unloadedTarget}. A newer sync replaced the refresh; run /basalt refresh to see the updated state.`,
+      refreshed.aborted
+        ? `Unloaded ${unloadedTarget}. The refresh was aborted; run /basalt refresh to see the updated state.`
+        : `Unloaded ${unloadedTarget}. A newer sync replaced the refresh; run /basalt refresh to see the updated state.`,
       "info",
     );
     return;

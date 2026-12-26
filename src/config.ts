@@ -1,4 +1,4 @@
-import { execSync } from "node:child_process";
+import { exec, execSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
   fchmodSync,
@@ -53,6 +53,19 @@ export function normalizeBaseUrl(url: string): string {
     );
   }
 
+  // Query parameters and hash fragments are rejected instead of silently
+  // stripped: a configured URL must reach the server exactly as written.
+  if (parsed.search) {
+    throw new Error(
+      "Invalid Basalt base URL: query parameters are not supported",
+    );
+  }
+  if (parsed.hash) {
+    throw new Error(
+      "Invalid Basalt base URL: hash fragments are not supported",
+    );
+  }
+
   let pathname = parsed.pathname.replace(/\/+$/, "");
   if (pathname.endsWith("/v1")) {
     pathname = pathname.slice(0, -3).replace(/\/+$/, "");
@@ -97,40 +110,11 @@ export function isSecretReference(value?: string): boolean {
     (trimmed.startsWith("!") && trimmed.length > 1);
 }
 
-export function resolveSecretValue(
-  value: string | undefined,
-  env?: NodeJS.ProcessEnv,
+/** Shared env-reference and literal handling for the sync and async resolvers. */
+function resolveSecretLiteral(
+  trimmed: string,
+  sourceEnv: NodeJS.ProcessEnv,
 ): string | undefined {
-  if (value === undefined) {
-    return undefined;
-  }
-
-  const trimmed = value.trim();
-  if (!trimmed) {
-    return undefined;
-  }
-
-  if (trimmed.startsWith("!")) {
-    const command = trimmed.slice(1).trim();
-    if (!command) {
-      throw new Error("Secret command must not be empty");
-    }
-
-    try {
-      const output = execSync(command, {
-        encoding: "utf8",
-        timeout: 5000,
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-      const resolved = output.trim();
-      return resolved.length > 0 ? resolved : undefined;
-    } catch {
-      throw new Error("Failed to resolve secret from command");
-    }
-  }
-
-  const sourceEnv = env ?? process.env;
-
   const bracedMatch = EXACT_ENV_BRACED_RE.exec(trimmed);
   if (bracedMatch) {
     const resolved = sourceEnv[bracedMatch[1]]?.trim();
@@ -154,6 +138,158 @@ export function resolveSecretValue(
   }
 
   return trimmed;
+}
+
+export function resolveSecretValue(
+  value: string | undefined,
+  env?: NodeJS.ProcessEnv,
+): string | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+
+  if (trimmed.startsWith("!")) {
+    const command = trimmed.slice(1).trim();
+    if (!command) {
+      throw new Error("Secret command must not be empty");
+    }
+
+    try {
+      const output = execSync(command, {
+        encoding: "utf8",
+        timeout: SECRET_COMMAND_TIMEOUT_MS,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      const resolved = output.trim();
+      return resolved.length > 0 ? resolved : undefined;
+    } catch {
+      throw new Error("Failed to resolve secret from command");
+    }
+  }
+
+  return resolveSecretLiteral(trimmed, env ?? process.env);
+}
+
+const SECRET_COMMAND_TIMEOUT_MS = 5000;
+const SECRET_COMMAND_CACHE_TTL_MS = 30_000;
+const SECRET_COMMAND_CACHE_MAX_ENTRIES = 64;
+
+interface SecretCommandCacheEntry {
+  value: string | undefined;
+  expiresAt: number;
+}
+
+/**
+ * Resolved !command values are cached per env object for a short TTL so
+ * lifecycle polling does not spawn a shell on every request. The cache is
+ * bounded; the oldest entries are evicted when it overflows.
+ */
+const secretCommandCaches = new WeakMap<NodeJS.ProcessEnv, Map<string, SecretCommandCacheEntry>>();
+
+function getSecretCommandCache(
+  env: NodeJS.ProcessEnv,
+): Map<string, SecretCommandCacheEntry> {
+  let cache = secretCommandCaches.get(env);
+  if (!cache) {
+    cache = new Map<string, SecretCommandCacheEntry>();
+    secretCommandCaches.set(env, cache);
+  }
+  return cache;
+}
+
+function cacheSecretCommandValue(
+  cache: Map<string, SecretCommandCacheEntry>,
+  command: string,
+  value: string | undefined,
+): void {
+  const now = Date.now();
+  // Drop expired entries, then keep the cache bounded by eviction order.
+  for (const [key, entry] of cache) {
+    if (entry.expiresAt <= now) {
+      cache.delete(key);
+    }
+  }
+  cache.delete(command);
+  cache.set(command, { value, expiresAt: now + SECRET_COMMAND_CACHE_TTL_MS });
+  while (cache.size > SECRET_COMMAND_CACHE_MAX_ENTRIES) {
+    const oldest = cache.keys().next();
+    if (oldest.done) {
+      break;
+    }
+    cache.delete(oldest.value);
+  }
+}
+
+function execSecretCommand(command: string): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    exec(
+      command,
+      {
+        encoding: "utf8",
+        timeout: SECRET_COMMAND_TIMEOUT_MS,
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+      (err, stdout) => {
+        if (err) {
+          reject(err);
+          return;
+        }
+        resolve(stdout);
+      },
+    );
+  });
+}
+
+/**
+ * Async counterpart of resolveSecretValue. !command references run without
+ * blocking the event loop (no execSync on request paths) and their resolved
+ * values are cached per env object for a short TTL. Error messages match the
+ * synchronous resolver and never echo command output.
+ */
+export async function resolveSecretValueAsync(
+  value: string | undefined,
+  env?: NodeJS.ProcessEnv,
+): Promise<string | undefined> {
+  if (value === undefined) {
+    return undefined;
+  }
+
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+
+  if (!trimmed.startsWith("!")) {
+    return resolveSecretValue(trimmed, env);
+  }
+
+  const command = trimmed.slice(1).trim();
+  if (!command) {
+    throw new Error("Secret command must not be empty");
+  }
+
+  const sourceEnv = env ?? process.env;
+  const cache = getSecretCommandCache(sourceEnv);
+  const cached = cache.get(command);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.value;
+  }
+
+  let output: string;
+  try {
+    output = await execSecretCommand(command);
+  } catch {
+    throw new Error("Failed to resolve secret from command");
+  }
+  const resolved = output.trim();
+  const result = resolved.length > 0 ? resolved : undefined;
+  cacheSecretCommandValue(cache, command, result);
+  return result;
 }
 
 export function readConfigFile(filePath: string): BasaltConfigFile | null {

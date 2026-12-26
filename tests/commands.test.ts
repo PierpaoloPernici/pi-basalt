@@ -1366,6 +1366,80 @@ describe("registerBasaltCommand", () => {
     assert.equal(removeState.results.has("basalt"), true);
   });
 
+  it("reports an aborted refresh neutrally without recording failures", async () => {
+    const paths = createTempPaths();
+    const server = { name: "gpu", baseUrl: "http://127.0.0.1:8080" };
+    fs.writeFileSync(paths.globalPath, JSON.stringify({ servers: [server] }));
+
+    const mock = createMockPi();
+    const state = createRuntimeState();
+    const controller = new AbortController();
+    controller.abort();
+    registerBasaltCommand(mock.api, state, {
+      ...paths,
+      env: {},
+      signal: controller.signal,
+      fetchImpl: async () => jsonResponse({ data: [{ id: "a" }] }),
+    });
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx();
+    await mock.commandHandler("refresh", ctx.ctx);
+
+    assert.equal(ctx.notifications.length, 1);
+    assert.equal(ctx.notifications[0]?.level, "info");
+    assert.match(ctx.notifications[0]?.msg ?? "", /aborted/i);
+    assert.doesNotMatch(ctx.notifications[0]?.msg ?? "", /unreachable|failed|timed out/i);
+    // An aborted sync must not unregister or record anything for the server.
+    assert.equal(state.results.has("gpu"), false);
+    assert.deepEqual(mock.unregistered, []);
+    assert.equal(mock.providers.has("gpu"), false);
+  });
+
+  it("aborts add validation when the command signal fires mid-request", async () => {
+    const paths = createTempPaths();
+    fs.writeFileSync(paths.globalPath, JSON.stringify({ servers: [] }));
+
+    let modelsBegun!: () => void;
+    const modelsStarted = new Promise<void>((resolve) => { modelsBegun = resolve; });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let blockModels = true;
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/health")) return jsonResponse({ status: "ok" });
+      if (url.endsWith("/v1/models") && blockModels) {
+        blockModels = false;
+        modelsBegun();
+        await gate;
+      }
+      return jsonResponse({ data: [{ id: "qwen" }] });
+    };
+
+    const mock = createMockPi();
+    const state = createRuntimeState();
+    const controller = new AbortController();
+    registerBasaltCommand(mock.api, state, { ...paths, env: {}, signal: controller.signal, fetchImpl });
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx({
+      mode: "tui",
+      inputs: ["gpu", "http://127.0.0.1:8080", ""],
+      selects: ["openai-completions"],
+    });
+    const adding = mock.commandHandler("add", ctx.ctx);
+    await modelsStarted;
+    controller.abort();
+    release();
+    await adding;
+
+    assert.equal(ctx.confirmPrompts.length, 0, "no save-anyway prompt for an aborted sync");
+    const saved = JSON.parse(fs.readFileSync(paths.globalPath, "utf8")) as { servers: unknown[] };
+    assert.equal(saved.servers.length, 0, "nothing is saved for an aborted validation");
+    assert.equal(ctx.notifications.at(-1)?.level, "info");
+    assert.match(ctx.notifications.at(-1)?.msg ?? "", /aborted/i);
+  });
+
   it("reports a fully superseded refresh neutrally", async () => {
     const paths = createTempPaths();
     const server = { name: "gpu", baseUrl: "http://127.0.0.1:8080" };
