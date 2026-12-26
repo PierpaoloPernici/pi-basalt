@@ -118,7 +118,9 @@ export function createLifecycle(
             return;
           }
         }
-        await delay(Math.min(pollDelay, timeoutMs - elapsed()), undefined, { signal: requestSignal, ref: false });
+        // Keep the readiness wait referenced: an awaited load must not let a
+        // headless process exit while its poll timer is still pending.
+        await delay(Math.min(pollDelay, timeoutMs - elapsed()), undefined, { signal: requestSignal });
         if (!active() || expired()) break;
         const { models } = await fetchModels(server, request);
         const phase = statusOf(models, base, id);

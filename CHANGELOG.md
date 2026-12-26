@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Keep the readiness poll timer referenced so a pending model load never lets a headless process exit early; this also stops Node 22 CI runs from being cancelled when the event loop empties during the wait.
+
 ## [0.3.0] - 2026-12-26
 
 ### Security
