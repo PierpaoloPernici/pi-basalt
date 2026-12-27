@@ -622,7 +622,7 @@ describe("fetchModels", () => {
     );
   });
 
-  it("does not redact short header values from messages", async () => {
+  it("redacts short header values from messages", async () => {
     await assert.rejects(
       () =>
         fetchModels(
@@ -642,7 +642,10 @@ describe("fetchModels", () => {
       (err: unknown) => {
         assert.ok(err instanceof BasaltClientError);
         assert.equal(err.code, "network");
-        assert.match(err.message, /device error on dev lane/);
+        // Every non-empty resolved secret is redacted, including short
+        // header values: the echoed value never survives verbatim.
+        assert.equal(err.message.includes("dev"), false);
+        assert.match(err.message, /\[REDACTED\]/);
         return true;
       },
     );
@@ -924,5 +927,294 @@ describe("loadModel and unloadModel", () => {
     assert.equal(seenLoadHeaders.get("x-token"), "hdr-secret");
     assert.equal(seenLoadHeaders.get("authorization"), "Bearer tok-1");
     assert.equal(seenUnloadHeaders.get("x-token"), "hdr-secret");
+  });
+});
+
+describe("HTTP error detail extraction", () => {
+  it("extracts a sanitized detail from a structured JSON error body", async () => {
+    const secret = "super-secret-do-not-leak";
+    await assert.rejects(
+      () =>
+        fetchModels(
+          { name: "gpu", baseUrl: "https://gpu.example.com", apiKey: "$TEST_API_KEY" },
+          {
+            env: { TEST_API_KEY: secret },
+            fetchImpl: async () =>
+              jsonResponse({ error: { message: `load failed: ${secret}` } }, 500),
+          },
+        ),
+      (err: unknown) => {
+        assert.ok(err instanceof BasaltClientError);
+        // The canned message and code stay exactly as before.
+        assert.equal(err.message, "Basalt server returned HTTP 500");
+        assert.equal(err.code, "http");
+        assert.equal(err.status, 500);
+        assert.equal(err.detail, "load failed: [REDACTED]");
+        assert.equal(err.detail?.includes(secret), false);
+        return true;
+      },
+    );
+  });
+
+  it("accepts string error, reason and top-level message fields", async () => {
+    const cases: Array<[unknown, string]> = [
+      [{ error: "disk full" }, "disk full"],
+      [{ reason: "gpu busy" }, "gpu busy"],
+      [{ message: "quota exceeded" }, "quota exceeded"],
+      [{ error: { message: "engine error" }, reason: "ignored" }, "engine error"],
+    ];
+    for (const [body, expected] of cases) {
+      await assert.rejects(
+        () =>
+          fetchHealth("http://localhost:8080", {
+            fetchImpl: async () => jsonResponse(body, 500),
+          }),
+        (err: unknown) => {
+          assert.ok(err instanceof BasaltClientError);
+          assert.equal(err.message, "Basalt server returned HTTP 500");
+          assert.equal(err.code, "http");
+          assert.equal(err.detail, expected);
+          return true;
+        },
+      );
+    }
+  });
+
+  it("collapses control characters and caps the detail length", async () => {
+    await assert.rejects(
+      () =>
+        fetchHealth("http://localhost:8080", {
+          fetchImpl: async () =>
+            jsonResponse({ error: { message: "line one\nline two\tkey" } }, 500),
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof BasaltClientError);
+        assert.equal(err.detail, "line one line two key");
+        return true;
+      },
+    );
+    await assert.rejects(
+      () =>
+        fetchHealth("http://localhost:8080", {
+          fetchImpl: async () => jsonResponse({ error: "x".repeat(500) }, 500),
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof BasaltClientError);
+        assert.equal(err.detail?.length, 200);
+        return true;
+      },
+    );
+  });
+
+  it("never exposes plain-text or invalid-shaped error bodies", async () => {
+    const bodies = [
+      "sensitive content",
+      "not-json",
+      '["array"]',
+      "{}",
+      '{"error": 42}',
+      '{"error": {"message": 42}}',
+      '{"message": null}',
+      '{"error": {"message": "   "}}',
+    ];
+    for (const body of bodies) {
+      await assert.rejects(
+        () =>
+          fetchHealth("http://localhost:8080", {
+            fetchImpl: async () => new Response(body, { status: 500 }),
+          }),
+        (err: unknown) => {
+          assert.ok(err instanceof BasaltClientError);
+          assert.equal(err.message, "Basalt server returned HTTP 500");
+          assert.equal(err.code, "http");
+          assert.equal(err.detail, undefined);
+          return true;
+        },
+      );
+    }
+  });
+
+  it("keeps canned auth messages exact while redacting detail", async () => {
+    const secret = "auth-secret-401";
+    await assert.rejects(
+      () =>
+        fetchModels(
+          { name: "gpu", baseUrl: "https://gpu.example.com", apiKey: "$TEST_API_KEY" },
+          {
+            env: { TEST_API_KEY: secret },
+            fetchImpl: async () =>
+              jsonResponse({ error: { message: `bad key ${secret}` } }, 401),
+          },
+        ),
+      (err: unknown) => {
+        assert.ok(err instanceof BasaltClientError);
+        assert.equal(err.message, "Authentication failed (HTTP 401)");
+        assert.equal(err.code, "auth");
+        assert.equal(err.status, 401);
+        assert.equal(err.detail, "bad key [REDACTED]");
+        assert.equal(err.detail?.includes(secret), false);
+        return true;
+      },
+    );
+  });
+
+  it("survives unreadable bodies without changing the thrown error", async () => {
+    const broken = {
+      ok: false,
+      status: 500,
+      headers: new Headers(),
+      body: {
+        cancel: () => {
+          throw new Error("cancel failed");
+        },
+      },
+      text: async () => {
+        throw new Error("read failed");
+      },
+    } as unknown as Response;
+    await assert.rejects(
+      () =>
+        fetchHealth("http://localhost:8080", {
+          fetchImpl: async () => broken,
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof BasaltClientError);
+        assert.equal(err.message, "Basalt server returned HTTP 500");
+        assert.equal(err.code, "http");
+        assert.equal(err.status, 500);
+        assert.equal(err.detail, undefined);
+        return true;
+      },
+    );
+  });
+
+  it("falls through an empty error.message to reason and message", async () => {
+    // A blank error.message must not block the next candidates.
+    await assert.rejects(
+      () =>
+        fetchHealth("http://localhost:8080", {
+          fetchImpl: async () =>
+            jsonResponse({ error: { message: "   " }, reason: "gpu busy" }, 500),
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof BasaltClientError);
+        assert.equal(err.detail, "gpu busy");
+        return true;
+      },
+    );
+    await assert.rejects(
+      () =>
+        fetchHealth("http://localhost:8080", {
+          fetchImpl: async () =>
+            jsonResponse({ error: "", message: "quota exceeded" }, 500),
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof BasaltClientError);
+        assert.equal(err.detail, "quota exceeded");
+        return true;
+      },
+    );
+    // Nothing usable anywhere: still no detail.
+    await assert.rejects(
+      () =>
+        fetchHealth("http://localhost:8080", {
+          fetchImpl: async () =>
+            jsonResponse({ error: { message: "" }, reason: "  " }, 500),
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof BasaltClientError);
+        assert.equal(err.detail, undefined);
+        return true;
+      },
+    );
+  });
+
+  it("throws promptly on an endless error body without a detail", async () => {
+    // The error body never completes and never yields a full JSON object:
+    // only the extraction's own short deadline can end it, long before the
+    // 5000ms request timeout.
+    const started = performance.now();
+    await assert.rejects(
+      () =>
+        fetchModels(
+          { name: "gpu", baseUrl: "http://localhost:8080", timeoutMs: 5000 },
+          {
+            fetchImpl: async () =>
+              new Response(
+                new ReadableStream<Uint8Array>({
+                  start() {
+                    // Never enqueues, never closes, never errors.
+                  },
+                }),
+                { status: 500 },
+              ),
+          },
+        ),
+      (err: unknown) => {
+        assert.ok(err instanceof BasaltClientError);
+        // The classification and canned message stay exactly as before.
+        assert.equal(err.message, "Basalt server returned HTTP 500");
+        assert.equal(err.code, "http");
+        assert.equal(err.status, 500);
+        assert.equal(err.detail, undefined);
+        return true;
+      },
+    );
+    const elapsedMs = performance.now() - started;
+    assert.ok(
+      elapsedMs < 2500,
+      `expected a prompt error despite the endless body, took ${elapsedMs.toFixed(0)}ms`,
+    );
+  });
+
+  it("gives up on slow-dripping bodies and reads small valid bodies within the prefix", async () => {
+    // A body that drips one byte at a time never reaches the prefix budget:
+    // the extraction deadline wins and no detail is exposed.
+    const started = performance.now();
+    await assert.rejects(
+      () =>
+        fetchHealth("http://localhost:8080", {
+          fetchImpl: async () =>
+            new Response(
+              new ReadableStream<Uint8Array>({
+                start(controller) {
+                  const drip = setInterval(() => {
+                    try {
+                      controller.enqueue(new Uint8Array([0x7b])); // "{"
+                    } catch {
+                      // The stream was cancelled: stop dripping.
+                      clearInterval(drip);
+                    }
+                  }, 40);
+                },
+              }),
+              { status: 500 },
+            ),
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof BasaltClientError);
+        assert.equal(err.code, "http");
+        assert.equal(err.detail, undefined);
+        return true;
+      },
+    );
+    assert.ok(
+      performance.now() - started < 2500,
+      "slow-dripping bodies must not stall the error path",
+    );
+
+    // A small valid JSON body well within the prefix still extracts detail.
+    await assert.rejects(
+      () =>
+        fetchHealth("http://localhost:8080", {
+          fetchImpl: async () =>
+            jsonResponse({ error: { message: "disk full" } }, 500),
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof BasaltClientError);
+        assert.equal(err.detail, "disk full");
+        return true;
+      },
+    );
   });
 });

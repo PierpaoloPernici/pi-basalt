@@ -118,6 +118,172 @@ describe("sync", () => {
     assert.deepEqual(mock.unregisterCalls, []);
   });
 
+  it("redacts server secrets echoed in failed-row status errors", async () => {
+    const mock = createMockPi();
+    const state = createRuntimeState();
+    const server: BasaltServerConfig = {
+      name: "gpu",
+      baseUrl: "http://gpu:8080",
+      // apiKey resolves via env; the header value is a literal.
+      apiKey: "$GPU_KEY",
+      headers: { "X-Token": "hdr-secret-value" },
+    };
+
+    const result = await syncServer(mock.pi, server, state, {
+      env: { GPU_KEY: "resolved-api-key" },
+      fetchImpl: async () =>
+        jsonResponse({
+          data: [
+            { id: "ready", status: { value: "loaded" } },
+            {
+              id: "dead",
+              status: {
+                value: "failed",
+                error: "auth failed: resolved-api-key and hdr-secret-value",
+              },
+            },
+          ],
+        }),
+    });
+
+    assert.equal(result.ok, true);
+    assert.equal(result.skippedFailed.length, 1);
+    assert.equal(
+      result.skippedFailed[0]?.status?.error,
+      "auth failed: [REDACTED] and [REDACTED]",
+    );
+    // Neither the resolved apiKey nor the literal header value survives in
+    // any mapped or failed row.
+    const rowsText = JSON.stringify({
+      models: result.models,
+      skippedFailed: result.skippedFailed,
+    });
+    assert.equal(rowsText.includes("resolved-api-key"), false);
+    assert.equal(rowsText.includes("hdr-secret-value"), false);
+    // The rendered list stays secret-free as well (the server config itself
+    // keeps its configured values by design; only rows are redacted).
+    const { formatServerList } = await import("../src/ui.ts");
+    const rendered = formatServerList(state);
+    assert.equal(rendered.includes("resolved-api-key"), false);
+    assert.equal(rendered.includes("hdr-secret-value"), false);
+    assert.match(rendered, /\[REDACTED\]/);
+  });
+
+  it("redacts a literal apiKey echoed in failed rows and tolerates unresolved references", async () => {
+    const mock = createMockPi();
+    const state = createRuntimeState();
+    const server: BasaltServerConfig = {
+      name: "gpu",
+      baseUrl: "http://gpu:8080",
+      // A literal key is redacted at any length (even two characters); an
+      // env reference whose variable is missing resolves to nothing and
+      // never blocks the sync.
+      apiKey: "xy",
+      headers: { "X-Ref": "$MISSING_VAR" },
+    };
+
+    const result = await syncServer(mock.pi, server, state, {
+      env: {},
+      fetchImpl: async () =>
+        jsonResponse({
+          data: [
+            {
+              id: "dead",
+              status: { value: "failed", error: "token xy expired" },
+            },
+          ],
+        }),
+    });
+
+    assert.equal(result.ok, true);
+    assert.equal(result.skippedFailed[0]?.status?.error, "token [REDACTED] expired");
+  });
+
+  it("redacts the credential sent with the request even if env changes mid-flight", async () => {
+    const mock = createMockPi();
+    const state = createRuntimeState();
+    const env: NodeJS.ProcessEnv = { GPU_KEY: "sent-api-key" };
+    const server: BasaltServerConfig = {
+      name: "gpu",
+      baseUrl: "http://gpu:8080",
+      apiKey: "$GPU_KEY",
+    };
+
+    const result = await syncServer(mock.pi, server, state, {
+      env,
+      fetchImpl: async () => {
+        // The credential rotates while the request is in flight: redaction
+        // must keep using the value that was actually resolved and sent,
+        // never the newer env value.
+        env.GPU_KEY = "rotated-api-key";
+        return jsonResponse({
+          data: [
+            {
+              id: "dead",
+              status: {
+                value: "failed",
+                error: "auth failed: sent-api-key",
+              },
+            },
+          ],
+        });
+      },
+    });
+
+    assert.equal(result.ok, true);
+    assert.equal(
+      result.skippedFailed[0]?.status?.error,
+      "auth failed: [REDACTED]",
+    );
+    const rowsText = JSON.stringify({
+      models: result.models,
+      skippedFailed: result.skippedFailed,
+    });
+    // The sent secret is redacted and the later rotation never leaks.
+    assert.equal(rowsText.includes("sent-api-key"), false);
+    assert.equal(rowsText.includes("rotated-api-key"), false);
+    // The rendered /basalt status-style list stays secret-free too.
+    const { formatServerList } = await import("../src/ui.ts");
+    const rendered = formatServerList(state);
+    assert.equal(rendered.includes("sent-api-key"), false);
+    assert.equal(rendered.includes("rotated-api-key"), false);
+    assert.match(rendered, /\[REDACTED\]/);
+  });
+
+  it("redacts a short header value echoed in a failed row", async () => {
+    const mock = createMockPi();
+    const state = createRuntimeState();
+    const server: BasaltServerConfig = {
+      name: "gpu",
+      baseUrl: "http://gpu:8080",
+      // A header value below the old 4-character guard is redacted too.
+      headers: { "X-Short": "ab" },
+    };
+
+    const result = await syncServer(mock.pi, server, state, {
+      fetchImpl: async () =>
+        jsonResponse({
+          data: [
+            {
+              id: "dead",
+              status: { value: "failed", error: "token ab expired" },
+            },
+          ],
+        }),
+    });
+
+    assert.equal(result.ok, true);
+    assert.equal(
+      result.skippedFailed[0]?.status?.error,
+      "token [REDACTED] expired",
+    );
+    // The rendered /basalt status-style list contains no secret.
+    const { formatServerList } = await import("../src/ui.ts");
+    const rendered = formatServerList(state);
+    assert.equal(rendered.includes("token ab expired"), false);
+    assert.match(rendered, /\[REDACTED\]/);
+  });
+
   it("refreshes models on subsequent sync and removes stale models until recovery", async () => {
     const mock = createMockPi();
     const state = createRuntimeState();

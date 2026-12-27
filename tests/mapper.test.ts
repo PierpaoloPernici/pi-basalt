@@ -334,6 +334,64 @@ describe("mapBasaltModels", () => {
     const noStart = mapBasaltModels([{ id: "ok" }], baseServer);
     assert.equal(noStart.hasStarting, false);
   });
+
+  it("redacts configured and resolved secrets echoed in status errors", () => {
+    const rows = [
+      { id: "ready", status: { value: "loaded" } },
+      {
+        id: "dead",
+        status: {
+          value: "failed",
+          error: "auth failed for sk-literal-123 and hdr-secret-value",
+        },
+      },
+      {
+        id: "warned",
+        status: { value: "loaded", error: "degraded with hdr-secret-value" },
+      },
+    ];
+
+    // Without secrets the errors pass through untouched (existing callers).
+    const plain = mapBasaltModels(rows, baseServer);
+    assert.equal(
+      plain.skippedFailed[0]?.status?.error,
+      "auth failed for sk-literal-123 and hdr-secret-value",
+    );
+
+    const res = mapBasaltModels(rows, baseServer, [
+      "sk-literal-123",
+      "hdr-secret-value",
+    ]);
+    // Failed rows keep their place but lose the echoed credentials.
+    assert.deepEqual(
+      res.skippedFailed.map((m) => m.id),
+      ["dead"],
+    );
+    assert.equal(
+      res.skippedFailed[0]?.status?.error,
+      "auth failed for [REDACTED] and [REDACTED]",
+    );
+    // Mapped rows carrying a status error are redacted too, raw included.
+    const warned = res.mapped.find((m) => m.config.id === "warned");
+    assert.ok(warned);
+    assert.equal(warned.statusError, "degraded with [REDACTED]");
+    assert.equal(warned.raw.status?.error, "degraded with [REDACTED]");
+    // The secret never survives anywhere in the mapped output.
+    const serialized = JSON.stringify(res);
+    assert.equal(serialized.includes("sk-literal-123"), false);
+    assert.equal(serialized.includes("hdr-secret-value"), false);
+  });
+
+  it("redacts secrets in single-row mapping via the optional argument", () => {
+    const row = { id: "warned", status: { value: "loaded", error: "key sk-one leaked" } };
+    const mapped = mapBasaltModel(row, baseServer, ["sk-one"]);
+    assert.ok(mapped);
+    assert.equal(mapped.statusError, "key [REDACTED] leaked");
+    // Without secrets the behavior is unchanged.
+    const plain = mapBasaltModel(row, baseServer);
+    assert.ok(plain);
+    assert.equal(plain.statusError, "key sk-one leaked");
+  });
 });
 
 describe("defensive model row mapping", () => {

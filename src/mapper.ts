@@ -1,4 +1,5 @@
 import { normalizeBaseUrl } from "./config.ts";
+import { redactSecrets } from "./sanitize.ts";
 import type {
   BasaltApiProtocol,
   BasaltModelRow,
@@ -169,6 +170,15 @@ function asNonEmptyString(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() !== "" ? value : undefined;
 }
 
+/** Redacts known secrets from a normalized row's status error, if any. */
+function redactStatusError(row: BasaltModelRow, secrets: string[]): void {
+  const status = row.status;
+  if (secrets.length === 0) return;
+  if (status !== undefined && typeof status.error === "string") {
+    status.error = redactSecrets(status.error, secrets);
+  }
+}
+
 function asFiniteNumber(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) ? value : undefined;
 }
@@ -237,20 +247,18 @@ function normalizeModelRow(value: unknown): BasaltModelRow | null {
   return row;
 }
 
-export function mapBasaltModel(
-  row: unknown,
+/**
+ * Builds the mapped display model from an already-normalized (and, when the
+ * caller redacted secrets, already-redacted) row. Pure mapping only: no
+ * status filtering, no normalization and no redaction happen here, so
+ * callers decide once per row whether it is failed/unloaded and whether its
+ * error text still needs redaction.
+ */
+function buildMappedModel(
+  normalized: BasaltModelRow,
   server: BasaltServerConfig,
-): MappedBasaltModel | null {
-  const normalized = normalizeModelRow(row);
-  if (normalized === null) return null;
-
+): MappedBasaltModel {
   const status = normalized.status?.value ?? "loaded";
-  if (status === "failed") {
-    return null;
-  }
-  if (status === "unloaded" && server.includeUnloaded === false) {
-    return null;
-  }
 
   const override = server.modelOverrides?.[normalized.id];
   const contextWindow =
@@ -330,9 +338,47 @@ export function mapBasaltModel(
   };
 }
 
+export function mapBasaltModel(
+  row: unknown,
+  server: BasaltServerConfig,
+  secrets: string[] = [],
+): MappedBasaltModel | null {
+  const normalized = normalizeModelRow(row);
+  if (normalized === null) return null;
+  // Server-supplied failure reasons may echo credentials: redact before the
+  // row reaches any mapped output (raw included).
+  redactStatusError(normalized, secrets);
+
+  const status = normalized.status?.value ?? "loaded";
+  if (status === "failed") {
+    return null;
+  }
+  if (status === "unloaded" && server.includeUnloaded === false) {
+    return null;
+  }
+  return buildMappedModel(normalized, server);
+}
+
+/**
+ * Builds a display model for `/basalt info` from an already-normalized and
+ * already-redacted failed row (e.g. an entry of a sync result's
+ * `skippedFailed`). The stored row is neither mutated nor redacted again;
+ * only the display mapping runs. Returns null when the row cannot produce a
+ * display model.
+ */
+export function mapBasaltModelForDetails(
+  row: unknown,
+  server: BasaltServerConfig,
+): MappedBasaltModel | null {
+  const normalized = normalizeModelRow(row);
+  if (normalized === null) return null;
+  return buildMappedModel(normalized, server);
+}
+
 export function mapBasaltModels(
   rows: unknown[],
   server: BasaltServerConfig,
+  secrets: string[] = [],
 ): {
   mapped: MappedBasaltModel[];
   skippedFailed: BasaltModelRow[];
@@ -345,15 +391,16 @@ export function mapBasaltModels(
     const normalized = normalizeModelRow(entry);
     // Rows without a plain-object shape or a valid id are dropped silently.
     if (normalized === null) continue;
+    redactStatusError(normalized, secrets);
     const status = normalized.status?.value ?? "loaded";
     if (status === "failed") {
       skippedFailed.push(normalized);
       continue;
     }
-    const item = mapBasaltModel(normalized, server);
-    if (item !== null) {
-      mapped.push(item);
+    if (status === "unloaded" && server.includeUnloaded === false) {
+      continue;
     }
+    mapped.push(buildMappedModel(normalized, server));
   }
 
   const hasStarting = mapped.some((m) => m.status === "starting");

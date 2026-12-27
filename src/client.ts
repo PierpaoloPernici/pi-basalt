@@ -1,4 +1,5 @@
 import { normalizeBaseUrl, resolveSecretValueAsync } from "./config.ts";
+import { collectSecrets, redactSecrets, sanitizeText } from "./sanitize.ts";
 import type {
   BasaltHealthResponse,
   BasaltMetricsResponse,
@@ -16,6 +17,12 @@ export type BasaltClientErrorCode =
 export class BasaltClientError extends Error {
   code: BasaltClientErrorCode;
   status?: number;
+  /**
+   * Best-effort sanitized server reason extracted from a JSON error body.
+   * Never contains raw body text or credentials; undefined when nothing
+   * safe could be extracted.
+   */
+  detail?: string;
 
   constructor(
     message: string,
@@ -60,15 +67,15 @@ export function buildAuthHeaders(
   return headers;
 }
 
+/** Maximum length of a sanitized server-derived message. */
+const MESSAGE_MAX_LENGTH = 200;
+
+/**
+ * Redacts known secrets, collapses control characters to single spaces and
+ * caps the result (surrogate-safe) via the central sanitizer.
+ */
 function sanitizeMessage(text: string, secrets?: string[]): string {
-  let sanitized = text;
-  for (const secret of secrets ?? []) {
-    const trimmedSecret = secret?.trim();
-    if (trimmedSecret) {
-      sanitized = sanitized.replaceAll(trimmedSecret, "[REDACTED]");
-    }
-  }
-  return sanitized.trim().slice(0, 200);
+  return sanitizeText(redactSecrets(text, secrets), MESSAGE_MAX_LENGTH);
 }
 
 function isTimeoutError(err: unknown): boolean {
@@ -81,30 +88,6 @@ function isTimeoutError(err: unknown): boolean {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-/**
- * Header values may be literal strings or secret references ($ENV, ${ENV},
- * !command). Collect every secret that could appear verbatim in an error
- * message so sanitizeMessage can redact it. Short values are skipped:
- * redacting them would mangle unrelated messages.
- */
-function collectMessageSecrets(
-  apiKey?: string,
-  headers?: Record<string, string>,
-): string[] {
-  const secrets: string[] = [];
-  const trimmedKey = apiKey?.trim();
-  if (trimmedKey) {
-    secrets.push(trimmedKey);
-  }
-  for (const value of Object.values(headers ?? {})) {
-    const trimmed = value?.trim();
-    if (trimmed && trimmed.length >= 4) {
-      secrets.push(trimmed);
-    }
-  }
-  return secrets;
 }
 
 /**
@@ -205,6 +188,125 @@ async function readResponseBody(response: Response): Promise<string> {
   return text;
 }
 
+/** Prefix budget for error-detail extraction: enough for a JSON reason field. */
+const ERROR_DETAIL_MAX_BYTES = 8192;
+
+/**
+ * Hard deadline for error-detail extraction. A slow-dripping or endless
+ * error body can never stall the thrown error for the request timeout; the
+ * reader/body is cancelled promptly and the extraction gives up.
+ */
+const ERROR_DETAIL_TIMEOUT_MS = 1000;
+
+/**
+ * Best-effort extraction of a sanitized server reason from a non-ok error
+ * body. Only a parsed JSON object contributes, via its known reason fields
+ * (`error.message` for object `error`, string `error`, `reason`, `message`);
+ * only non-empty values count after trimming, so an empty `error.message`
+ * falls through to the next candidate. Raw/plain-text bodies are never
+ * exposed. Only a small prefix is read within a short dedicated deadline,
+ * so the error path never waits on a slow body; incomplete reads, timeouts
+ * and read failures simply yield `undefined`. Never throws and never changes
+ * the thrown error classification.
+ */
+async function extractErrorDetail(
+  response: Response,
+  secrets?: string[],
+): Promise<string | undefined> {
+  // The dedicated deadline races every read step: when it fires, the
+  // rejection cancels the reader in the finally block below.
+  const deadline = AbortSignal.timeout(ERROR_DETAIL_TIMEOUT_MS);
+  const stalled = new Promise<never>((_resolve, reject) => {
+    if (deadline.aborted) {
+      reject(deadline.reason);
+      return;
+    }
+    deadline.addEventListener("abort", () => reject(deadline.reason), { once: true });
+  });
+  // The race may settle before the deadline fires; swallow its late rejection.
+  stalled.catch(() => {});
+
+  const body = response.body;
+  const reader = body && typeof body.getReader === "function"
+    ? body.getReader()
+    : undefined;
+  let text: string | undefined;
+  try {
+    if (reader) {
+      const decoder = new TextDecoder();
+      let size = 0;
+      let chunks = "";
+      for (;;) {
+        const { done, value } = await Promise.race([reader.read(), stalled]);
+        if (done) break;
+        if (value) {
+          const remaining = ERROR_DETAIL_MAX_BYTES - size;
+          if (remaining <= 0) break;
+          const slice = value.byteLength > remaining
+            ? value.subarray(0, remaining)
+            : value;
+          chunks += decoder.decode(slice, { stream: true });
+          size += slice.byteLength;
+        }
+        // Stop at the prefix budget: the remainder of the body is irrelevant
+        // and must never be buffered.
+        if (size >= ERROR_DETAIL_MAX_BYTES) break;
+      }
+      text = chunks + decoder.decode();
+    } else if (typeof response.text === "function") {
+      // Responses without a stream body (e.g. test doubles): best-effort
+      // text within the same deadline.
+      text = await Promise.race([response.text(), stalled]);
+    }
+  } catch {
+    // Timeout or read failure: no detail, classification untouched.
+    return undefined;
+  } finally {
+    // Release the reader/body without ever waiting on a cancel that may
+    // never resolve: cancellation is fire-and-forget here.
+    try {
+      if (reader) {
+        void reader.cancel().catch(() => {});
+      } else if (body) {
+        void body.cancel().catch(() => {});
+      }
+    } catch {
+      // Already consumed or cancellation unsupported: nothing to do.
+    }
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text ?? "");
+  } catch {
+    // Incomplete prefix or invalid JSON: nothing safe to expose.
+    return undefined;
+  }
+  if (!isRecord(parsed)) return undefined;
+  const error = parsed.error;
+  // Only non-empty values (after trimming) count, in candidate order.
+  const nonEmpty = (value: unknown): value is string =>
+    typeof value === "string" && value.trim() !== "";
+  let raw: unknown;
+  if (isRecord(error) && nonEmpty(error.message)) {
+    raw = error.message;
+  } else if (nonEmpty(error)) {
+    raw = error;
+  } else if (nonEmpty(parsed.reason)) {
+    raw = parsed.reason;
+  } else if (nonEmpty(parsed.message)) {
+    raw = parsed.message;
+  }
+  if (typeof raw !== "string") return undefined;
+  // Collapse control characters (C0, DEL and C1) first so no secret can hide
+  // across a newline, then redact and cap via the standard sanitizer.
+  const detail = sanitizeMessage(
+    raw.replace(/[\u0000-\u001f\u007f-\u009f]+/g, " "),
+    secrets,
+  );
+  return detail.length > 0 ? detail : undefined;
+}
+
 async function performJsonRequest(
   url: string,
   init: RequestInit,
@@ -245,19 +347,23 @@ async function performJsonRequest(
   }
 
   if (response.status === 401 || response.status === 403) {
-    throw new BasaltClientError(
+    const err = new BasaltClientError(
       `Authentication failed (HTTP ${response.status})`,
       "auth",
       response.status,
     );
+    err.detail = await extractErrorDetail(response, secrets);
+    throw err;
   }
 
   if (!response.ok) {
-    throw new BasaltClientError(
+    const err = new BasaltClientError(
       `Basalt server returned HTTP ${response.status}`,
       "http",
       response.status,
     );
+    err.detail = await extractErrorDetail(response, secrets);
+    throw err;
   }
 
   let parsed: unknown;
@@ -345,7 +451,7 @@ export async function fetchMetrics(
     { method: "GET", headers },
     timeoutMs,
     fetchImpl,
-    collectMessageSecrets(apiKey, resolvedHeaders),
+    collectSecrets(apiKey, resolvedHeaders),
     options?.signal,
   );
 
@@ -359,7 +465,7 @@ export async function fetchModels(
     fetchImpl?: typeof fetch;
     signal?: AbortSignal;
   },
-): Promise<{ models: BasaltModelRow[]; latencyMs: number }> {
+): Promise<{ models: BasaltModelRow[]; latencyMs: number; secrets: string[] }> {
   const apiKey = await resolveSecretValueAsync(server.apiKey, options?.env);
   const url = `${normalizeBaseUrl(server.baseUrl)}/v1/models`;
   const resolvedHeaders = await resolveHeaderValues(server.headers, options?.env);
@@ -367,13 +473,18 @@ export async function fetchModels(
   const timeoutMs = server.timeoutMs ?? 5000;
   const fetchImpl = options?.fetchImpl ?? globalThis.fetch;
 
+  // The exact secrets resolved and sent for THIS request: callers use them
+  // to redact anything the server echoes back (e.g. failed-row status
+  // errors), so redaction can never drift from what was transmitted.
+  const secrets = collectSecrets(apiKey, resolvedHeaders);
+
   const start = performance.now();
   const { body, status } = await performJsonRequest(
     url,
     { method: "GET", headers },
     timeoutMs,
     fetchImpl,
-    collectMessageSecrets(apiKey, resolvedHeaders),
+    secrets,
     options?.signal,
   );
   const latencyMs = Math.max(0, Math.round(performance.now() - start));
@@ -392,7 +503,7 @@ export async function fetchModels(
     );
   }
 
-  return { models, latencyMs };
+  return { models, latencyMs, secrets };
 }
 
 function buildJsonPostHeaders(
@@ -435,7 +546,7 @@ export async function loadModel(
     },
     timeoutMs,
     fetchImpl,
-    collectMessageSecrets(apiKey, resolvedHeaders),
+    collectSecrets(apiKey, resolvedHeaders),
     options?.signal,
   );
 
@@ -468,7 +579,7 @@ export async function unloadModel(
     },
     timeoutMs,
     fetchImpl,
-    collectMessageSecrets(apiKey, resolvedHeaders),
+    collectSecrets(apiKey, resolvedHeaders),
     options?.signal,
   );
 

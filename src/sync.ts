@@ -92,13 +92,19 @@ export async function syncServer(
   try {
     // An already-aborted signal fails fast instead of issuing a request.
     options?.signal?.throwIfAborted();
-    const { models, latencyMs } = await fetchModels(server, options);
+    const { models, latencyMs, secrets } = await fetchModels(server, options);
+    // Credential resolution happened inside the request; re-check
+    // abort/supersede before mapping or registering on behalf of a stale
+    // sync. Redaction uses the secrets resolved and sent for THIS request,
+    // so an env mutation or changed !command output while the request was
+    // in flight can never leak the actually-sent credential into a
+    // failed-row status.error.
     options?.signal?.throwIfAborted();
     // A newer sync, removal or disable superseded this request: not a failure.
     if (tokens.get(server.name) !== syncToken) {
       return supersededResult(server, syncToken, startedAt);
     }
-    const { mapped, skippedFailed, hasStarting } = mapBasaltModels(models, server);
+    const { mapped, skippedFailed, hasStarting } = mapBasaltModels(models, server, secrets);
     const providerId = formatProviderId(server.name);
     // Re-register only when the provider is unknown or its config changed.
     const providerConfig = buildProviderConfig(server, mapped);
