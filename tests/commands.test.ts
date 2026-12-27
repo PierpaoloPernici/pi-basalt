@@ -595,7 +595,7 @@ describe("registerBasaltCommand", () => {
     assert.ok(browse.selectPrompts[1].options.includes(`${loadedRow}  · current`));
 
     const messages = ctx.notifications.map((n) => n.msg);
-    assert.ok(messages.some((m) => m.includes("Model: qwen3-8b") && m.includes("Status:")));
+    assert.ok(messages.some((m) => /Basalt: qwen3-8b\n/.test(m) && /Status/.test(m)));
     assert.ok(messages.some((m) => m.includes('Loaded "local/qwen3-8b"')));
     assert.ok(messages.some((m) => m.includes("Switched to local/qwen3-8b.")));
   });
@@ -2203,6 +2203,22 @@ describe("/basalt doctor", () => {
     return async () => jsonResponse({ status: "ok", model: "qwen", loaded: true });
   }
 
+  it("reports an empty server list without failing", async () => {
+    const paths = createTempPaths();
+    fs.writeFileSync(paths.globalPath, JSON.stringify({ servers: [] }));
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, createRuntimeState(), {
+      ...paths,
+      env: {},
+      fetchImpl: healthyFetch(),
+    });
+    assert.ok(mock.commandHandler);
+    const ctx = createMockCtx();
+    await mock.commandHandler("doctor", ctx.ctx);
+    assert.equal(ctx.notifications[0]?.level, "info");
+    assert.match(ctx.notifications[0]?.msg ?? "", /\n\n  Servers\n    · none configured\n/);
+  });
+
   it("reports config files, BASALT_URL, servers, credentials and health", async () => {
     const paths = createTempPaths();
     fs.writeFileSync(paths.globalPath, JSON.stringify({
@@ -2250,14 +2266,51 @@ describe("/basalt doctor", () => {
     const msg = ctx.notifications[0]?.msg ?? "";
     assert.ok(msg.includes(paths.globalPath), "global config path reported");
     assert.ok(msg.includes(paths.projectPath), "project config path reported");
-    assert.match(msg, /Global config .*: found/);
-    assert.match(msg, /Project config .*: found/);
-    assert.match(msg, /BASALT_URL fallback: absent/);
-    assert.match(msg, /gpu \(global, enabled\): apiKey reference resolved \(env set\); header "X-Custom" literal \(hidden\)/);
-    assert.match(msg, /offline \(global, enabled\): no credentials/);
-    assert.match(msg, /proj \(project, enabled\): no credentials/);
-    assert.match(msg, /gpu: health ok · \d+ms; 1 model discovered; provider registered/);
-    assert.match(msg, /Node v[\d.]+: ok \(requires >=22\.18\)/);
+    // Pin the aligned doctor layout: 4-space indent, label padded to 15
+    // columns plus one space, state column padded to 12 columns plus two.
+    const expectedGlobalRow =
+      `    ${"Global config".padEnd(15)} ${"✓ found".padEnd(12)}  ${paths.globalPath}`;
+    const expectedProjectRow =
+      `    ${"Project config".padEnd(15)} ${"✓ found".padEnd(12)}  ${paths.projectPath}`;
+    assert.ok(msg.includes(expectedGlobalRow), "aligned global config row present");
+    assert.ok(msg.includes(expectedProjectRow), "aligned project config row present");
+    // The state column aligns: both paths start at the same column.
+    assert.equal(
+      expectedGlobalRow.indexOf(paths.globalPath),
+      expectedProjectRow.indexOf(paths.projectPath),
+    );
+    assert.match(msg, /\n\n  Servers\n/);
+    assert.match(msg, /\n\n  Runtime\n/);
+    assert.match(msg, /Global config\s+.*✓ found/);
+    assert.match(msg, /Project config\s+.*✓ found/);
+    assert.match(msg, /BASALT_URL\s+· absent/);
+    // Server blocks: 4-space heading, 6-space detail rows with labels padded
+    // to 12 columns plus one space, so values align at least two spaces after
+    // the longest label.
+    assert.ok(msg.includes("    gpu  global · enabled"), "server heading indented 4");
+    const credLine = msg.split("\n").find((l) => l.startsWith("      Credentials")) ?? "";
+    assert.ok(
+      credLine.startsWith("      Credentials  apiKey reference resolved (env set)"),
+      "credentials value starts two spaces after the label",
+    );
+    const healthLine = msg.split("\n").find((l) => l.startsWith("      Health")) ?? "";
+    assert.match(healthLine, /^      Health\s+✓ ok · \d+ms$/);
+    assert.equal(healthLine.indexOf("✓"), credLine.indexOf("apiKey"), "detail values align");
+    assert.match(msg, /Credentials\s+apiKey reference resolved \(env set\); header "X-Custom" literal \(hidden\)/);
+    assert.match(msg, /gpu\s+global · enabled/);
+    assert.match(msg, /Credentials\s+none/);
+    assert.match(msg, /proj\s+project · enabled/);
+    assert.match(msg, /Health\s+✓ ok · \d+ms/);
+    assert.match(msg, /Models\s+1 model discovered · provider registered/);
+    assert.match(msg, /Node\s+v[\d.]+\s+✓ ok \(requires >=22\.18\)/);
+    // Grouped sections: title at column 0, indented headers, blank lines kept
+    // but never load-bearing.
+    assert.match(msg, /Basalt: Diagnostics\n  Config\n/);
+    assert.match(msg, /^  Servers$/m);
+    assert.match(msg, /^  Runtime$/m);
+    assert.match(msg, /\n\n  Servers\n/);
+    assert.match(msg, /    Global config\s+ /);
+    assert.match(msg, /    BASALT_URL\s+ /);
     // Secret values and reference syntax must never be echoed.
     assert.equal(msg.includes("env-secret-value"), false);
     assert.equal(msg.includes("literal-header-value"), false);
@@ -2283,7 +2336,7 @@ describe("/basalt doctor", () => {
 
     assert.equal(ctx.notifications.length, 1);
     assert.equal(ctx.notifications[0]?.level, "warning");
-    assert.match(ctx.notifications[0]?.msg ?? "", /gpu \(global, enabled\): apiKey reference unresolved \(env missing\)/);
+    assert.match(ctx.notifications[0]?.msg ?? "", /Credentials\s+apiKey reference unresolved \(env missing\)/);
   });
 
   it("never executes !command secret references", async () => {
@@ -2371,8 +2424,8 @@ describe("/basalt doctor", () => {
 
     assert.deepEqual(probedHosts, ["gpu.example.com"], "disabled servers are never probed");
     const msg = ctx.notifications[0]?.msg ?? "";
-    assert.match(msg, /off \(global, disabled\): no credentials/);
-    assert.match(msg, /off: health skipped \(disabled\)/);
+    assert.match(msg, /off\s+global · disabled/);
+    assert.match(msg, /Health\s+skipped \(disabled\)/);
     // A disabled server alone must not fail doctor.
     assert.equal(ctx.notifications[0]?.level, "info");
   });
@@ -2395,7 +2448,8 @@ describe("/basalt doctor", () => {
     await mock.commandHandler("doctor", ctx.ctx);
 
     const msg = ctx.notifications[0]?.msg ?? "";
-    assert.match(msg, /gpu: health ok · \d+ms; not synced yet; run \/basalt refresh/);
+    assert.match(msg, /Health\s+✓ ok · \d+ms/);
+    assert.match(msg, /Models\s+not synced yet · run \/basalt refresh/);
   });
 
   it("flags an invalid BASALT_URL without echoing the value", async () => {
@@ -2414,7 +2468,7 @@ describe("/basalt doctor", () => {
     assert.equal(ctx.notifications.length, 1);
     assert.equal(ctx.notifications[0]?.level, "warning");
     const msg = ctx.notifications[0]?.msg ?? "";
-    assert.match(msg, /BASALT_URL fallback: present \(invalid URL\)/);
+    assert.match(msg, /BASALT_URL\s+✕ present \(invalid URL\)/);
     assert.equal(msg.includes("not a url"), false, "the raw value is never echoed");
   });
 
@@ -2442,8 +2496,8 @@ describe("/basalt doctor", () => {
 
     assert.equal(ctx.notifications[0]?.level, "warning", "a non-ok status fails doctor");
     const msg = ctx.notifications[0]?.msg ?? "";
-    assert.match(msg, /degraded: health degraded · \d+ms/);
-    assert.match(msg, /booting: health starting · \d+ms/);
+    assert.match(msg, /Health\s+✕ degraded · \d+ms/);
+    assert.match(msg, /Health\s+◐ starting · \d+ms/);
   });
 
   it("treats loading health statuses as healthy", async () => {
@@ -2464,7 +2518,7 @@ describe("/basalt doctor", () => {
     await mock.commandHandler("doctor", ctx.ctx);
 
     assert.equal(ctx.notifications[0]?.level, "info");
-    assert.match(ctx.notifications[0]?.msg ?? "", /booting: health loading · \d+ms/);
+    assert.match(ctx.notifications[0]?.msg ?? "", /Health\s+◐ loading · \d+ms/);
   });
 
   it("stays neutral when the command signal is aborted", async () => {
@@ -2495,8 +2549,9 @@ describe("/basalt doctor", () => {
     assert.equal(ctx.notifications.length, 1);
     assert.equal(ctx.notifications[0]?.level, "info", "aborted work is neutral");
     const msg = ctx.notifications[0]?.msg ?? "";
-    assert.doesNotMatch(msg, /health/);
-    assert.match(msg, /gpu \(global, enabled\): no credentials/);
+    assert.doesNotMatch(msg, /[Hh]ealth/);
+    assert.match(msg, /gpu\s+global · enabled/);
+    assert.match(msg, /Credentials\s+none/);
   });
 
   it("reports invalid config files without throwing", async () => {
@@ -2517,10 +2572,13 @@ describe("/basalt doctor", () => {
     assert.equal(ctx.notifications.length, 1);
     assert.equal(ctx.notifications[0]?.level, "warning");
     const msg = ctx.notifications[0]?.msg ?? "";
-    assert.match(msg, /Global config .*: invalid/);
+    assert.match(msg, /Global config\s+.*✕ invalid/);
     assert.match(msg, /Invalid JSON/);
     // The merged server list is unusable: report it and skip per-server output.
-    assert.match(msg, /Server list: invalid \(Invalid JSON/);
+    assert.match(msg, /    ✕ server list invalid \(Invalid JSON/);
+    // Runtime reporting still runs when the server list is unusable.
+    assert.match(msg, /^  Runtime$/m);
+    assert.match(msg, /Node\s+v[\d.]+/);
   });
 
   it("warns about literal credentials over plain HTTP without echoing them", async () => {
@@ -2544,8 +2602,12 @@ describe("/basalt doctor", () => {
     assert.equal(ctx.notifications.length, 1);
     assert.equal(ctx.notifications[0]?.level, "warning");
     const msg = ctx.notifications[0]?.msg ?? "";
-    assert.match(msg, /gpu \(global, enabled\): apiKey literal \(hidden\)/);
-    assert.match(msg, /Warning: "gpu" sends credentials over plain HTTP \(gpu\.example\.com\)/);
+    assert.match(msg, /Credentials\s+apiKey literal \(hidden\)/);
+    assert.match(msg, /Warning\s+gpu sends credentials over plain HTTP \(gpu\.example\.com\)\. Use HTTPS\./);
+    assert.ok(
+      msg.indexOf("Models") < msg.indexOf("Warning"),
+      "Warning row follows Models in the server block",
+    );
     assert.equal(msg.includes(secret), false);
   });
 
@@ -2564,8 +2626,8 @@ describe("/basalt doctor", () => {
 
     assert.equal(ctx.notifications.length, 1);
     const msg = ctx.notifications[0]?.msg ?? "";
-    assert.match(msg, /BASALT_URL fallback: present \(env\.example\.com\)/);
-    assert.match(msg, /basalt \(BASALT_URL, enabled\)/);
+    assert.match(msg, /BASALT_URL\s+✓ present \(env\.example\.com\)/);
+    assert.match(msg, /basalt\s+BASALT_URL · enabled/);
   });
 
   it("flags BASALT_URL values that normalizeBaseUrl refuses without echoing them", async () => {
@@ -2590,7 +2652,7 @@ describe("/basalt doctor", () => {
       assert.equal(ctx.notifications.length, 1, label);
       assert.equal(ctx.notifications[0]?.level, "warning", label);
       const msg = ctx.notifications[0]?.msg ?? "";
-      assert.match(msg, /BASALT_URL fallback: present \(invalid URL\)/, label);
+      assert.match(msg, /BASALT_URL\s+✕ present \(invalid URL\)/, label);
       assert.equal(msg.includes(value), false, `${label}: raw value never echoed`);
       assert.equal(msg.includes("user:pass"), false, label);
       assert.equal(msg.includes("token=abc"), false, label);
@@ -2659,8 +2721,8 @@ describe("/basalt doctor", () => {
     assert.equal(ctx.notifications.length, 1);
     assert.equal(ctx.notifications[0]?.level, "info", "mid-flight abort is neutral");
     const msg = ctx.notifications[0]?.msg ?? "";
-    assert.doesNotMatch(msg, /health/);
-    assert.match(msg, /gpu \(global, enabled\): no credentials/);
+    assert.doesNotMatch(msg, /[Hh]ealth/);
+    assert.match(msg, /gpu\s+global · enabled/);
   });
 
   it("warns when the Node version is below the requirement", async () => {
@@ -2684,7 +2746,7 @@ describe("/basalt doctor", () => {
       const ctx = createMockCtx();
       await mock.commandHandler("doctor", ctx.ctx);
       assert.equal(ctx.notifications[0]?.level, "warning");
-      assert.match(ctx.notifications[0]?.msg ?? "", /Node v20\.10\.0: below the required >=22\.18/);
+      assert.match(ctx.notifications[0]?.msg ?? "", /Node\s+v20\.10\.0\s+✕ below the required >=22\.18/);
     } finally {
       Object.defineProperty(process.versions, "node", {
         value: originalNodeVersion,
@@ -3481,18 +3543,19 @@ describe("/basalt info", () => {
     assert.equal(directCtx.notifications.length, 1);
     assert.equal(directCtx.notifications[0]?.level, "info");
     const directMsg = directCtx.notifications[0]?.msg ?? "";
-    assert.match(directMsg, /Model: qwen3-8b/);
-    assert.match(directMsg, /Provider: local/);
-    assert.match(directMsg, /Server: local \(http:\/\/127\.0\.0\.1:8080\)/);
-    assert.match(directMsg, /Status:/);
+    // The title line is the sanitized model id alone, so the notification
+    // prefix never shifts the indented rows below.
+    assert.match(directMsg, /Basalt: qwen3-8b\n/);
+    assert.match(directMsg, /  Provider\s+local · http:\/\/127\.0\.0\.1:8080/);
+    assert.match(directMsg, /  Status\s+●/);
 
     // A bare id unique across servers resolves without the server prefix.
     const bareCtx = createMockCtx();
     await mock.commandHandler("info broken", bareCtx.ctx);
     assert.equal(bareCtx.notifications.length, 1);
     assert.equal(bareCtx.notifications[0]?.level, "info");
-    assert.match(bareCtx.notifications[0]?.msg ?? "", /Model: broken/);
-    assert.match(bareCtx.notifications[0]?.msg ?? "", /Provider: local/);
+    assert.match(bareCtx.notifications[0]?.msg ?? "", /Basalt: broken\n/);
+    assert.match(bareCtx.notifications[0]?.msg ?? "", /  Provider\s+local/);
   });
 
   it("shows usage without a target instead of opening a picker", async () => {
@@ -3540,7 +3603,7 @@ describe("/basalt info", () => {
     assert.equal(ctx.notifications.length, 1);
     assert.equal(ctx.notifications[0]?.level, "info");
     const msg = ctx.notifications[0]?.msg ?? "";
-    assert.match(msg, /Status: ✕ failed \(CUDA out of memory\)/);
+    assert.match(msg, /Status\s+✕ failed \(CUDA out of memory\)/);
   });
 
   it("reports an ambiguous bare id as an error instead of opening a picker", async () => {
@@ -3576,9 +3639,9 @@ describe("/basalt info", () => {
     assert.equal(ctx.notifications.length, 1);
     assert.equal(ctx.notifications[0]?.level, "info");
     const msg = ctx.notifications[0]?.msg ?? "";
-    assert.match(msg, /Model: adapter-alias/);
-    assert.match(msg, /Provider: local/);
-    assert.match(msg, /Parent: qwen3-8b/);
+    assert.match(msg, /Basalt: adapter-alias\n/);
+    assert.match(msg, /  Provider\s+local/);
+    assert.match(msg, /  Parent\s+qwen3-8b/);
   });
 
   it("errors for an unknown server/model without opening a picker", async () => {
@@ -3618,9 +3681,9 @@ describe("/basalt info", () => {
     assert.equal(directCtx.notifications.length, 1);
     assert.equal(directCtx.notifications[0]?.level, "info");
     const directMsg = directCtx.notifications[0]?.msg ?? "";
-    assert.match(directMsg, /Model: two/);
-    assert.match(directMsg, /Provider: demo/);
-    assert.match(directMsg, /Status: ✕ failed \(CUDA out of memory\)/);
+    assert.match(directMsg, /Basalt: two\n/);
+    assert.match(directMsg, /  Provider\s+demo/);
+    assert.match(directMsg, /  Status\s+✕ failed \(CUDA out of memory\)/);
 
     // A bare unique id resolves the failed row as well.
     const bareCtx = createMockCtx();
@@ -3628,9 +3691,9 @@ describe("/basalt info", () => {
     assert.equal(bareCtx.notifications.length, 1);
     assert.equal(bareCtx.notifications[0]?.level, "info");
     const bareMsg = bareCtx.notifications[0]?.msg ?? "";
-    assert.match(bareMsg, /Model: two/);
-    assert.match(bareMsg, /Provider: demo/);
-    assert.match(bareMsg, /Status: ✕ failed \(CUDA out of memory\)/);
+    assert.match(bareMsg, /Basalt: two\n/);
+    assert.match(bareMsg, /  Provider\s+demo/);
+    assert.match(bareMsg, /  Status\s+✕ failed \(CUDA out of memory\)/);
 
     // Unknown ids still report not found.
     const missingCtx = createMockCtx();

@@ -80,7 +80,7 @@ export function formatModalities(model: MappedBasaltModel): string {
   if (model.hasVideo) {
     tags.push("vid");
   }
-  const base = tags.join(",");
+  const base = tags.join(", ");
   if (model.hasVideo && !model.config.input.includes("video")) {
     return `${base} (video off in Pi)`;
   }
@@ -112,27 +112,33 @@ export function formatModelPickerRow(
   return `${icon} ${sanitizeText(model.config.id)}  [${meta.join(" · ")}]`;
 }
 
-function formatReasoningSummary(model: MappedBasaltModel): string {
-  if (model.config.reasoning && model.supportedEfforts.length > 0) {
-    // Effort tokens are server-supplied: sanitize each so control characters
-    // can never fake extra lines or ANSI sequences inside the summary.
-    return `efforts=[${model.supportedEfforts.map((effort) => sanitizeText(effort)).join(",")}]`;
-  }
-  return "no-reasoning";
+/** Sanitized effort tokens with empty/control-only entries removed. */
+function sanitizedEfforts(model: MappedBasaltModel): string[] {
+  return model.supportedEfforts
+    .map((effort) => sanitizeText(effort))
+    .filter((effort) => effort.length > 0);
+}
+
+function formatReasoningSummary(efforts: string[]): string {
+  // Effort tokens are server-supplied: sanitized and joined only when present.
+  return efforts.length > 0 ? efforts.join(" · ") : "no-reasoning";
+}
+
+/** Indented detail row: label padded to 10 columns plus two spaces. */
+function detailRow(label: string, value: string): string {
+  return `  ${label.padEnd(10)}  ${value}`;
 }
 
 export function formatModelDetails(
   server: BasaltServerConfig,
   model: MappedBasaltModel,
 ): string {
-  const reasoningBase = formatReasoningSummary(model);
+  const efforts = model.config.reasoning ? sanitizedEfforts(model) : [];
+  const reasoningBase = formatReasoningSummary(efforts);
   const defaultEffort = sanitizeText(model.defaultEffort);
-  const reasoningLine =
-    model.config.reasoning &&
-    model.supportedEfforts.length > 0 &&
-    defaultEffort
-      ? `${reasoningBase} (default: ${defaultEffort})`
-      : reasoningBase;
+  const reasoningLine = efforts.length > 0 && defaultEffort
+    ? `${reasoningBase} (default: ${defaultEffort})`
+    : reasoningBase;
 
   const statusError =
     typeof model.statusError === "string" && model.statusError.trim() !== ""
@@ -141,23 +147,30 @@ export function formatModelDetails(
   // The status label derives from the server-supplied model status: collapse
   // control characters so it can never fake extra lines.
   const statusLabel = sanitizeText(formatModelStatusLabel(model));
-  const statusLine = `Status: ${formatStatusIcon(model)} ${statusLabel}${
+  const statusValue = `${formatStatusIcon(model)} ${statusLabel}${
     statusError !== "" ? ` (${statusError})` : ""
   }`;
 
   const lines = [
-    `Model: ${sanitizeText(model.config.id)}`,
-    `Provider: ${sanitizeText(formatProviderId(server.name))}`,
-    `Server: ${sanitizeText(server.name)} (${sanitizeText(server.baseUrl)})`,
-    statusLine,
-    `Context: ${formatContextLabel(model.config.contextWindow)} (${model.config.contextWindow}) / Max output: ${formatContextLabel(model.config.maxTokens)} (${model.config.maxTokens})`,
-    `Modalities: ${formatModalities(model)}`,
-    `Reasoning: ${reasoningLine}`,
+    // Title line: the sanitized model id alone, so the notification prefix
+    // never shifts it while the indented label rows below keep their column.
+    sanitizeText(model.config.id) || "(unknown model)",
+    detailRow(
+      "Provider",
+      `${sanitizeText(formatProviderId(server.name))} · ${sanitizeText(server.baseUrl)}`,
+    ),
+    detailRow("Status", statusValue),
+    detailRow(
+      "Context",
+      `${formatContextLabel(model.config.contextWindow)} (${model.config.contextWindow}) · output ${formatContextLabel(model.config.maxTokens)} (${model.config.maxTokens})`,
+    ),
+    detailRow("Modalities", formatModalities(model)),
+    detailRow("Reasoning", reasoningLine),
   ];
 
   const parent = sanitizeText(model.parent);
   if (parent) {
-    lines.push(`Parent: ${parent}`);
+    lines.push(detailRow("Parent", parent));
   }
 
   if (
@@ -165,7 +178,10 @@ export function formatModelDetails(
     typeof model.raw.queued === "number"
   ) {
     lines.push(
-      `Queue: running=${model.raw.running ?? 0} queued=${model.raw.queued ?? 0}`,
+      detailRow(
+        "Queue",
+        `running=${model.raw.running ?? 0} · queued=${model.raw.queued ?? 0}`,
+      ),
     );
   }
 

@@ -131,7 +131,7 @@ describe("formatModalities", () => {
           },
         }),
       ),
-      "text,img",
+      "text, img",
     );
     assert.equal(
       formatModalities(
@@ -149,7 +149,7 @@ describe("formatModalities", () => {
           },
         }),
       ),
-      "text,img,vid (video off in Pi)",
+      "text, img, vid (video off in Pi)",
     );
     assert.equal(
       formatModalities(
@@ -167,7 +167,7 @@ describe("formatModalities", () => {
           },
         }),
       ),
-      "text,img,vid",
+      "text, img, vid",
     );
   });
 });
@@ -251,24 +251,37 @@ describe("formatModelDetails", () => {
     assert.equal(
       details,
       [
-        "Model: my-adapter",
-        "Provider: work",
-        "Server: work (http://127.0.0.1:8080)",
-        "Status: ● loaded",
-        "Context: 64K (65536) / Max output: 16K (16384)",
-        "Modalities: text,img,vid (video off in Pi)",
-        "Reasoning: efforts=[low,medium,high] (default: medium)",
-        "Parent: base-model",
-        "Queue: running=2 queued=5",
+        "my-adapter",
+        "  Provider    work · http://127.0.0.1:8080",
+        "  Status      ● loaded",
+        "  Context     64K (65536) · output 16K (16384)",
+        "  Modalities  text, img, vid (video off in Pi)",
+        "  Reasoning   low · medium · high (default: medium)",
+        "  Parent      base-model",
+        "  Queue       running=2 · queued=5",
       ].join("\n"),
+    );
+    // Alignment pin: the title line carries no label, every indented row puts
+    // its value at the same column (2 indent + 10 label + 2 separator).
+    const detailLines = details.split("\n");
+    assert.equal(detailLines[0], "my-adapter");
+    for (const line of detailLines.slice(1)) {
+      assert.equal(line.slice(0, 2), "  ");
+      assert.equal(line.slice(12, 14), "  ");
+      assert.ok(line.slice(14).length > 0, `empty value in: ${line}`);
+    }
+    // Provider and Modalities values start at the same column.
+    assert.equal(
+      detailLines[1].indexOf("work"),
+      detailLines[4].indexOf("text, img"),
     );
   });
 
   it("omits parent and queue when absent and shows no-reasoning", () => {
     const details = formatModelDetails(makeServer(), makeModel());
-    assert.equal(details.includes("Parent:"), false);
-    assert.equal(details.includes("Queue:"), false);
-    assert.equal(details.includes("Reasoning: no-reasoning"), true);
+    assert.equal(details.includes("Parent"), false);
+    assert.equal(details.includes("Queue"), false);
+    assert.match(details, /Reasoning\s+no-reasoning/);
   });
 
   it("appends a sanitized statusError to the Status line when present", () => {
@@ -276,36 +289,36 @@ describe("formatModelDetails", () => {
       makeServer(),
       makeModel({ status: "failed", statusError: "OOM" }),
     );
-    assert.equal(failed.split("\n")[3], "Status: ✕ failed (OOM)");
+    assert.equal(failed.split("\n")[2], "  Status      ✕ failed (OOM)");
 
     // Control characters and newlines never fake extra lines or ANSI.
     const messy = formatModelDetails(
       makeServer(),
       makeModel({ status: "failed", statusError: "boom\u001b[31m\nnext" }),
     );
-    const statusLine = messy.split("\n").find((line) => line.startsWith("Status:"));
+    const statusLine = messy.split("\n").find((line) => line.startsWith("  Status"));
     assert.ok(statusLine);
     assert.equal(statusLine.includes("\u001b"), false);
-    assert.equal(messy.split("\n").length, 7);
-    assert.equal(statusLine, "Status: ✕ failed (boom [31m next)");
+    assert.equal(messy.split("\n").length, 6);
+    assert.equal(statusLine, "  Status      ✕ failed (boom [31m next)");
 
     // A very long error is capped with an ellipsis.
     const long = formatModelDetails(
       makeServer(),
       makeModel({ status: "failed", statusError: "x".repeat(300) }),
     );
-    const longStatus = long.split("\n")[3];
-    assert.match(longStatus, /^Status: ✕ failed \(x+…\)$/);
+    const longStatus = long.split("\n")[2];
+    assert.match(longStatus, /^  Status\s+✕ failed \(x+…\)$/);
 
     // Whitespace-only errors and absent errors leave the line unchanged.
     const blank = formatModelDetails(
       makeServer(),
       makeModel({ status: "failed", statusError: "   " }),
     );
-    assert.equal(blank.split("\n")[3], "Status: ✕ failed");
+    assert.equal(blank.split("\n")[2], "  Status      ✕ failed");
     assert.equal(
-      formatModelDetails(makeServer(), makeModel()).split("\n")[3],
-      "Status: ● loaded",
+      formatModelDetails(makeServer(), makeModel()).split("\n")[2],
+      "  Status      ● loaded",
     );
   });
 
@@ -333,14 +346,65 @@ describe("formatModelDetails", () => {
     // No control character survives anywhere in the output (newlines are
     // the legitimate line separators).
     assert.equal(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/.test(messy), false);
-    // ...and no extra lines appear: the default 7 lines plus Parent.
+    // ...and no extra lines appear: the default 6 lines plus Parent.
     const lines = messy.split("\n");
-    assert.equal(lines.length, 8);
-    // Normal fields are still shown, collapsed to single lines.
-    assert.match(messy, /Model: qwen-7b/);
-    assert.match(messy, /Status: \? load \[31m ed/);
-    assert.match(messy, /Reasoning: efforts=\[low,me dium\] \(default: med ium x\)/);
-    assert.match(messy, /Parent: base parent/);
+    assert.equal(lines.length, 7);
+    // The title line is the sanitized id alone; normal fields are still shown,
+    // collapsed to single lines.
+    assert.equal(lines[0], "qwen-7b");
+    assert.match(messy, /  Status\s+\? load \[31m ed/);
+    assert.match(messy, /  Reasoning\s+low · me dium \(default: med ium x\)/);
+    assert.match(messy, /  Parent\s+base parent/);
+  });
+
+  it("uses a placeholder title when the model id sanitizes to empty", () => {
+    const details = formatModelDetails(
+      makeServer(),
+      makeModel({ raw: { id: "\u009b\u001b" } }),
+    );
+    assert.equal(details.split("\n")[0], "(unknown model)");
+    assert.equal(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/.test(details), false);
+  });
+
+  it("filters control-only efforts and omits the default suffix when none remain", () => {
+    const noEfforts = formatModelDetails(
+      makeServer(),
+      makeModel({
+        config: {
+          id: "qwen-7b", name: "Basalt · 32K", type: "chat", api: "openai-completions",
+          reasoning: true, input: ["text"],
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          contextWindow: 32768, maxTokens: 16384,
+        },
+        supportedEfforts: ["\u0000\u0001", "\u009b"],
+        defaultEffort: "medium",
+      }),
+    );
+    assert.match(noEfforts, /  Reasoning\s+no-reasoning$/m);
+    assert.equal(noEfforts.includes("(default:"), false);
+    assert.equal(noEfforts.includes("·"), true, "row separator still comes from Provider");
+    assert.equal(
+      noEfforts.split("\n").find((l) => l.startsWith("  Reasoning")),
+      "  Reasoning   no-reasoning",
+    );
+
+    const mixed = formatModelDetails(
+      makeServer(),
+      makeModel({
+        config: {
+          id: "qwen-7b", name: "Basalt · 32K", type: "chat", api: "openai-completions",
+          reasoning: true, input: ["text"],
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          contextWindow: 32768, maxTokens: 16384,
+        },
+        supportedEfforts: ["\u0000", "low"],
+        defaultEffort: "low",
+      }),
+    );
+    assert.equal(
+      mixed.split("\n").find((l) => l.startsWith("  Reasoning")),
+      "  Reasoning   low (default: low)",
+    );
   });
 
   it("drops the Parent line when the parent sanitizes to nothing", () => {
@@ -348,12 +412,12 @@ describe("formatModelDetails", () => {
       makeServer(),
       makeModel({ parent: "\u0000\u009b\n" }),
     );
-    assert.equal(details.includes("Parent:"), false);
+    assert.equal(details.includes("Parent"), false);
     assert.equal(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/.test(details), false);
     // Normal parents are unchanged.
     assert.match(
       formatModelDetails(makeServer(), makeModel({ parent: "base-model" })),
-      /Parent: base-model/,
+      /Parent\s+base-model/,
     );
   });
 });

@@ -496,6 +496,40 @@ function describeConfigFile(
   }
 }
 
+/** Label widths for the grouped doctor layout rows. */
+const DOCTOR_CONFIG_LABEL_WIDTH = 15;
+const DOCTOR_SERVER_LABEL_WIDTH = 12;
+
+/** Config row: 4-space indent, label padded to 15 columns plus one space. */
+function doctorConfigRow(label: string, value: string): string {
+  return `    ${label.padEnd(DOCTOR_CONFIG_LABEL_WIDTH)} ${value}`;
+}
+
+/** Server detail row: 6-space indent, label padded to 12 columns plus one space. */
+function doctorServerRow(label: string, value: string): string {
+  return `      ${label.padEnd(DOCTOR_SERVER_LABEL_WIDTH)} ${value}`;
+}
+
+/** State symbol for config file reports: found/not found/invalid. */
+function configStateSymbol(report: { state: string; invalid?: boolean }): string {
+  if (report.invalid) return "✕";
+  if (report.state === "found") return "✓";
+  if (report.state === "not found") return "·";
+  return "✕";
+}
+
+/**
+ * Config file value: aligned state column first, then the path. Invalid
+ * reports carry a longer message, so they skip the alignment padding.
+ */
+function doctorConfigFileValue(
+  report: { state: string; invalid?: boolean },
+  filePath: string,
+): string {
+  if (report.invalid) return `✕ ${report.state}  ${filePath}`;
+  return `${`${configStateSymbol(report)} ${report.state}`.padEnd(12)}  ${filePath}`;
+}
+
 async function handleDoctor(
   state: BasaltRuntimeState,
   ctx: PiCommandContext,
@@ -504,25 +538,19 @@ async function handleDoctor(
   const env = options.env ?? process.env;
   const globalPath = options.globalPath ?? DEFAULT_GLOBAL_CONFIG_PATH;
   const projectPath = options.projectPath ?? getProjectConfigPath();
-  const lines: string[] = [];
   let failed = false;
 
+  const configLines: string[] = ["  Config"];
   const globalReport = describeConfigFile(globalPath);
-  lines.push(`Global config ${globalPath}: ${globalReport.state}`);
+  configLines.push(
+    doctorConfigRow("Global config", doctorConfigFileValue(globalReport, globalPath)),
+  );
   if (globalReport.invalid) failed = true;
   const projectReport = describeConfigFile(projectPath);
-  lines.push(`Project config ${projectPath}: ${projectReport.state}`);
+  configLines.push(
+    doctorConfigRow("Project config", doctorConfigFileValue(projectReport, projectPath)),
+  );
   if (projectReport.invalid) failed = true;
-
-  let servers: BasaltServerConfig[] | undefined;
-  let serverListError = "";
-  try {
-    servers = loadConfig({ globalPath, projectPath, env }).servers;
-  } catch (err) {
-    // Parse/merge failures leave the server list unusable. These messages
-    // contain paths and field names, never credential values.
-    serverListError = errorMessage(err);
-  }
 
   const rawEnvUrl = (env.BASALT_URL ?? "").trim();
   if (rawEnvUrl) {
@@ -536,19 +564,32 @@ async function handleDoctor(
       // Keep the generic label; the raw value must never be echoed.
     }
     if (host) {
-      lines.push(`BASALT_URL fallback: present (${host})`);
+      configLines.push(doctorConfigRow("BASALT_URL", `✓ present (${host})`));
     } else {
       failed = true;
-      lines.push("BASALT_URL fallback: present (invalid URL)");
+      configLines.push(doctorConfigRow("BASALT_URL", "✕ present (invalid URL)"));
     }
   } else {
-    lines.push("BASALT_URL fallback: absent");
+    configLines.push(doctorConfigRow("BASALT_URL", "· absent"));
   }
 
+  let servers: BasaltServerConfig[] | undefined;
+  let serverListError = "";
+  try {
+    servers = loadConfig({ globalPath, projectPath, env }).servers;
+  } catch (err) {
+    // Parse/merge failures leave the server list unusable. These messages
+    // contain paths and field names, never credential values.
+    serverListError = errorMessage(err);
+  }
+
+  const serverLines: string[] = ["  Servers"];
   if (servers === undefined) {
     // Without a usable server list the per-server section cannot run.
     failed = true;
-    lines.push(`Server list: invalid (${serverListError})`);
+    serverLines.push(`    ✕ server list invalid (${serverListError})`);
+  } else if (servers.length === 0) {
+    serverLines.push("    · none configured");
   } else {
     const abortedBefore = options.signal?.aborted === true;
     // Disabled servers are never probed; the pool skips them entirely.
@@ -578,6 +619,8 @@ async function handleDoctor(
           ? "global"
           : "BASALT_URL";
       const enabledText = server.enabled === false ? "disabled" : "enabled";
+      serverLines.push(`    ${name}  ${origin} · ${enabledText}`);
+
       const credentialParts: string[] = [];
       if (server.apiKey?.trim()) {
         const status = describeSecretStatus(server.apiKey, env);
@@ -592,29 +635,23 @@ async function handleDoctor(
           `header "${sanitizeText(headerName, ECHO_MAX_LENGTH)}" ${status.text}`,
         );
       }
-      lines.push(
-        `${name} (${origin}, ${enabledText}): ${credentialParts.length > 0 ? credentialParts.join("; ") : "no credentials"}`,
-      );
+      serverLines.push(doctorServerRow(
+        "Credentials",
+        credentialParts.length > 0 ? credentialParts.join("; ") : "none",
+      ));
 
       // Only real credentials make plain HTTP a warning-worthy exposure: an
       // empty header object must not trigger a false positive.
       const hasCredential = Boolean(server.apiKey?.trim()) ||
         Object.values(server.headers ?? {}).some((value) => Boolean(value?.trim()));
-      if (hasCredential && isInsecureRemoteBaseUrl(server.baseUrl)) {
-        failed = true;
-        lines.push(
-          `Warning: "${name}" sends credentials over plain HTTP (${baseUrlHost(server.baseUrl)}). Use HTTPS.`,
-        );
-      }
 
-      const detailParts: string[] = [];
       const probe = probes[index];
       if (server.enabled === false) {
-        detailParts.push("health skipped (disabled)");
+        serverLines.push(doctorServerRow("Health", "skipped (disabled)"));
       } else if (!aborted && probe !== undefined) {
         if ("error" in probe) {
           failed = true;
-          detailParts.push(`health ${formatProbeErrorText(probe.error)}`);
+          serverLines.push(doctorServerRow("Health", `✕ ${formatProbeErrorText(probe.error)}`));
         } else {
           const status = sanitizeText(
             typeof probe.health === "object" && probe.health !== null
@@ -622,28 +659,39 @@ async function handleDoctor(
               : undefined,
             ECHO_MAX_LENGTH,
           );
-          detailParts.push(`health ${status.length > 0 ? status : "ok"} · ${probe.latencyMs}ms`);
           // ok/loading/starting are healthy states; anything else fails.
-          if (status.length > 0 && !["ok", "loading", "starting"].includes(status)) {
-            failed = true;
-          }
+          const healthy = status.length === 0 || ["ok", "loading", "starting"].includes(status);
+          if (!healthy) failed = true;
+          const symbol = healthy
+            ? (status === "loading" || status === "starting" ? "◐" : "✓")
+            : "✕";
+          serverLines.push(doctorServerRow(
+            "Health",
+            `${symbol} ${status.length > 0 ? status : "ok"} · ${probe.latencyMs}ms`,
+          ));
         }
       }
-      // An aborted signal omits health detail entirely: cancelled work is
-      // neutral, mirroring ping (no failure, no health line).
+      // An aborted signal omits the health row entirely: cancelled work is
+      // neutral, mirroring ping (no failure, no health detail).
 
       const result = state.results.get(server.name);
       if (result) {
         const count = result.models.length;
         const providerId = formatProviderId(server.name);
-        detailParts.push(
-          `${count} ${count === 1 ? "model" : "models"} discovered; provider ${state.registeredProviders.has(providerId) ? "registered" : "not registered"}`,
-        );
+        serverLines.push(doctorServerRow(
+          "Models",
+          `${count} ${count === 1 ? "model" : "models"} discovered · provider ${state.registeredProviders.has(providerId) ? "registered" : "not registered"}`,
+        ));
       } else {
-        detailParts.push("not synced yet; run /basalt refresh");
+        serverLines.push(doctorServerRow("Models", "not synced yet · run /basalt refresh"));
       }
-      if (detailParts.length > 0) {
-        lines.push(`${name}: ${detailParts.join("; ")}`);
+
+      if (hasCredential && isInsecureRemoteBaseUrl(server.baseUrl)) {
+        failed = true;
+        serverLines.push(doctorServerRow(
+          "Warning",
+          `${name} sends credentials over plain HTTP (${baseUrlHost(server.baseUrl)}). Use HTTPS.`,
+        ));
       }
     }
   }
@@ -654,14 +702,23 @@ async function handleDoctor(
   const minor = Number(minorText ?? "0");
   const nodeOk = Number.isFinite(major) && Number.isFinite(minor)
     && (major > 22 || (major === 22 && minor >= 18));
+  // Single-row section: intentionally compact rather than padded to the
+  // config/server label columns.
+  const runtimeLines: string[] = ["  Runtime"];
   if (nodeOk) {
-    lines.push(`Node v${nodeVersion}: ok (requires >=22.18)`);
+    runtimeLines.push(`    Node  v${nodeVersion}  ✓ ok (requires >=22.18)`);
   } else {
     failed = true;
-    lines.push(`Node v${nodeVersion}: below the required >=22.18`);
+    runtimeLines.push(`    Node  v${nodeVersion}  ✕ below the required >=22.18`);
   }
 
-  notify(ctx, lines.join("\n"), failed ? "warning" : "info");
+  // Indentation carries the hierarchy: blank lines between sections are
+  // dropped by the notification renderer, so no meaning depends on them.
+  notify(
+    ctx,
+    ["Diagnostics", ...configLines, "", ...serverLines, "", ...runtimeLines].join("\n"),
+    failed ? "warning" : "info",
+  );
 }
 
 // --- status metrics -------------------------------------------------------
