@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { randomBytes, scryptSync } from "node:crypto";
 import { BasaltClientError, fetchModels } from "./client.ts";
 import { loadConfig, removeServer } from "./config.ts";
 import { buildProviderConfig, formatProviderId, mapBasaltModels } from "./mapper.ts";
@@ -11,6 +11,9 @@ import type {
 
 /** Maximum number of servers discovered in parallel by syncAllServers. */
 const DISCOVERY_CONCURRENCY = 4;
+
+/** Per-process salt for in-memory provider configuration digests. */
+const PROVIDER_SIGNATURE_SALT = randomBytes(16);
 
 export function createRuntimeState(): BasaltRuntimeState {
   return {
@@ -101,9 +104,12 @@ export async function syncServer(
     const providerConfig = buildProviderConfig(server, mapped);
     // Store only a digest: the config contains API keys and header values, and
     // the runtime state must not keep an extra copy of credentials in memory.
-    const signature = createHash("sha256")
-      .update(JSON.stringify(providerConfig))
-      .digest("hex");
+    const signature = scryptSync(
+      JSON.stringify(providerConfig),
+      PROVIDER_SIGNATURE_SALT,
+      32,
+      { N: 1024, r: 8, p: 1 },
+    ).toString("hex");
     const signatures = state.providerSignatures ??= new Map<string, string>();
     if (!state.registeredProviders.has(providerId) || signatures.get(providerId) !== signature) {
       pi.registerProvider(providerId, providerConfig);

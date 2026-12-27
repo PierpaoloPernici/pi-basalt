@@ -1540,7 +1540,7 @@ describe("registerBasaltCommand", () => {
       env: {},
       fetchImpl: async (input) => {
         const url = typeof input === "string" ? input : input.toString();
-        if (url.startsWith("http://slow.example")) {
+        if (new URL(url).hostname === "slow.example") {
           if (!slowBegun) {
             slowBegun = true;
             modelsBegun();
