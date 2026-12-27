@@ -12,6 +12,7 @@
 
 ### Changed
 
+- Shorten the README and move detailed configuration, command examples and troubleshooting into dedicated guides.
 - Load command handlers on first use and allow an optional initial discovery wait limit with `PI_BASALT_STARTUP_MS`.
 - `/basalt edit` and `/basalt remove` completions and no-argument pickers now offer only servers those commands can change: removal lists global-config servers, editing excludes project-only servers, and unreadable config files suggest nothing instead of stale runtime entries.
 - Centralize text sanitization and credential redaction in `src/sanitize.ts` (control collapsing C0/DEL/C1, surrogate-safe caps, longest-first secret replacement) across client, mapper, lifecycle, commands and UI; all textual fields in model details and picker rows are sanitized, and `mapBasaltModels` normalizes/redacts each row once.
@@ -23,6 +24,7 @@
 
 - Unloading a model now cancels any in-flight or passive load monitor first, preventing stale Ready/Failed/deadline notifications; load jobs clean up their footer status without clearing a newer job's status. The post-unload refresh re-checks the current configuration so a server disabled, removed or reconfigured during the unload is never re-registered, and preserves runtime state and pending syncs already belonging to the new configuration.
 - Targeted `/basalt status <server>` reports disabled servers directly instead of suggesting a refresh that would be refused.
+- `/basalt doctor` now flags failed discovery in the `Models` row (`✕ authentication failed · provider not registered`, warning level) instead of showing a successful empty model count, and reports `Models  skipped (disabled)` for disabled servers instead of suggesting a refresh.
 - Stop querying `/v1/models` twice in the same explicit-load monitoring iteration (one GET per poll iteration).
 - Removing a server that does not exist now reports `Server "<name>" was not found.` before asking for confirmation.
 - `/basalt refresh <server>` now cleans stale runtime state and unregisters the provider while invalidating pending syncs when the target is disabled or removed from configuration.

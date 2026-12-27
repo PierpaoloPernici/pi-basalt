@@ -21,6 +21,20 @@ npm run pack:check
 
 Unit tests use `node --test` with Node native TypeScript and require no install step on their own.
 
+The package check inspects the npm tarball for required files and excludes tests and local planning files. CI runs type checking, tests with coverage and the package check on Node 22, 24 and 26.
+
+## Local development
+
+Pi supplies the optional peer dependencies `@earendil-works/pi-coding-agent` and `@earendil-works/pi-ai`. Both accept `*`. The extension has been tested with Pi 1.12.
+
+```bash
+pi install /path/to/pi-basalt
+# or run without installing:
+pi -e /path/to/pi-basalt/index.ts
+```
+
+Run `/reload` in Pi after local edits. To update a local clone, run `git pull` in the clone and then `/reload` in Pi.
+
 ## Project Conventions
 
 - **Zero external runtime dependencies**: use only Node.js built-ins. Keep `@earendil-works/pi-coding-agent` and `@earendil-works/pi-ai` in `peerDependencies`.

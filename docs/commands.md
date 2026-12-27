@@ -1,0 +1,128 @@
+# Models and commands
+
+[Back to the README](../README.md) · [Configuration](configuration.md) · [Troubleshooting](troubleshooting.md)
+
+## Selecting and loading models
+
+In the Pi TUI, select an unloaded or sleeping model with `/model` or `/basalt use`. The default prompt offers **Load now** and **Load on first message**. Press Esc to keep the selection and defer loading. Cycling through models with Ctrl+P and restoring a session skip the prompt and do not initiate a load.
+
+Set `loadOnSelect` per server in `basalt.json`:
+
+| Value | On explicit selection |
+| --- | --- |
+| `ask` (default) | Ask in the TUI. Defer loading in noninteractive sessions. |
+| `always` | Start loading in the background. |
+| `lazy` | Wait for the first message. |
+
+Pi prefixes notifications with `⬢ Basalt:` or `* Basalt:` on basic terminals. When a load begins, Pi shows a notification and updates the footer with progress from `/health`, for example `Loading "server/id"… 45%`. Only increasing percentages appear. Without a status line, Pi sends occasional progress notifications.
+
+Pi reports elapsed time when the model is ready and includes the cause of failures when available. Deferred loads are monitored after your first message. Polling backs off from 0.5 to 2 seconds. Passive monitoring stops after a few idle polls. If readiness is unclear, run `/basalt refresh` before retrying.
+
+Use `/basalt load` to preload a model without switching to it. Pi reports completion and refreshes the model list automatically. Adapters sharing a base model share one pending load. The default `loadTimeoutMs` is 300000 (five minutes). Set a positive integer in milliseconds to change it independently of the discovery timeout. A client timeout can leave the server loading the model.
+
+## `/basalt` command reference
+
+Press Tab for subcommands, server names and model targets. The model picker prioritizes loaded models for `use` and `unload`, and unloaded or sleeping models for `load`. Use `server/model` when more than one server has the same model ID.
+
+| Symbol | Meaning |
+| --- | --- |
+| ▸ | Active model |
+| ● | Loaded |
+| ○ | Unloaded |
+| ◐ | Loading or starting |
+| ☾ | Asleep |
+| ✕ | Failed |
+
+### Overview and discovery
+
+#### `/basalt`
+
+Open the interactive menu to see the last known ready count, browse models, load or unload a model, refresh discovery, check server status, ping servers, manage server settings or run diagnostics. Outside the TUI this prints the compact catalog.
+
+#### `/basalt list`
+
+Read the last discovery results without making network requests. Each server has a heading such as `[HOLODECK] · 7 models`. The rows show the status icon, model ID, context/output limits and modalities (`text`, `img`, `vid`). Long IDs are shortened to fit. For failed models, use `status` or `info`.
+
+#### `/basalt refresh [server]`
+
+Discover models again and update Pi providers for all servers or just one, for example `/basalt refresh HOLODECK`. If discovery fails, Pi removes that server’s models until the next successful sync. Refreshing a disabled or removed server clears its stale provider.
+
+#### `/basalt info <model>`
+
+Inspect a model by unique ID or `server/model` without opening a picker. If the ID is ambiguous, specify the server. Failed models include the failure cause when available. See the [examples](#diagnostic-output-examples) below.
+
+### Server status and diagnostics
+
+#### `/basalt status [server]`
+
+Show the server URL, latency and protocol. Use `/basalt status HOLODECK` to fetch metrics for that server alone. Disabled servers are identified without a refresh prompt.
+
+- **GPU** — The `/metrics` response supplies a color-coded 10-cell VRAM bar, used/total GiB, reserve, temperature and utilization. A failed request shows `VRAM unavailable` with the reason.
+- **Models** — Rows include status, modalities, reasoning levels such as `efforts=[xh·h·l·off]`, adapter parent, running and queued requests, and parked state. Failed models appear separately.
+- **Narrow terminals** — Pi shortens IDs and moves reasoning and extra fields to an indented second line, omitting `no-reasoning`. Width calculations allow for the notification prefix, a small margin and double-width CJK characters and emoji.
+
+#### `/basalt ping`
+
+Probe `/health` on all enabled servers in parallel. Each result includes latency and the reported state or model name. Errors appear as short labels such as `timeout`, `HTTP 401`, `network error` or `aborted`.
+
+#### `/basalt doctor`
+
+Run read-only checks. Look for ✓ (OK), · (absent), ◐ (starting or loading) and ✕ (failure).
+
+- **Config** covers global and project files and the `BASALT_URL` fallback.
+- **Servers** shows each server's origin, credential type, health, discovery results and provider registration. Literal keys stay hidden, environment references show whether they resolve, and `!command` references are never executed. Remote HTTP with credentials triggers a warning.
+- **Runtime** checks Node.js against the minimum version of 22.18.
+
+A successful health probe can coexist with a discovery failure. Check the **Models** row for a brief reason or `unknown error`. Failed discovery raises a warning. Disabled servers show `skipped (disabled)` for both health and models.
+
+### Model actions
+
+| Command | Description |
+|---|---|
+| `/basalt use [server/model]` | Switches the active session model via `pi.setModel` (or suggests `/model` if unavailable) and honors `loadOnSelect`. |
+| `/basalt load [server/model]` | Starts a background load and reports the elapsed time when ready. |
+| `/basalt unload [server/model]` | Sends `POST /v1/unload` to the target server and refreshes its state only if the server is still enabled and configured with the same base URL. A server disabled, removed or reconfigured during the request has its stale state cleaned up instead of re-registered, while state and pending syncs already belonging to the new configuration are preserved. |
+
+### Server configuration
+
+Tab completion and the interactive pickers offer only eligible servers for editing and removal.
+
+| Command | Description |
+|---|---|
+| `/basalt add` | Interactive wizard (TUI only): prompts for name and URL, checks `/health` to detect `api_key: true/false`, prompts for API key (`$ENV_VAR`, `!command`, or literal), selects the API protocol, validates `/v1/models`, saves to `~/.pi/agent/basalt.json`, and registers the provider immediately. Server names use letters, digits, `.`, `_` or `-`. An existing name is refused instead of overwritten. |
+| `/basalt edit [name]` | Interactive editor (TUI only) for an existing global server's URL, API key, API protocol, `maxTokensCap`, `includeUnloaded`, and `includeVideoModality`. Project-only servers are refused: edit `.pi/basalt.json` or move the entry to `~/.pi/agent/basalt.json`. Pressing Enter keeps the current value (literal keys are never echoed). Enter `-` to clear the API key. |
+| `/basalt remove [name]` | Removes the server from the global config and calls `pi.unregisterProvider(...)` after confirmation. Unknown names are reported as not found without prompting. Project-only servers and the `BASALT_URL` fallback are refused. Without a name, only global-config servers are offered. |
+
+## Diagnostic output examples
+
+`/basalt info <model>`:
+
+```text
+Qwen4-pi
+  Provider    HOLODECK · http://127.0.0.1:8080
+  Status      ● loaded
+  Context     1M (1048576) · output 32K (32768)
+  Modalities  text, img, vid (video off in Pi)
+  Reasoning   xhigh · high · low · none (default: high)
+  Parent      Qwen4
+  Queue       running=1 · queued=0
+```
+
+`/basalt doctor`:
+
+```text
+Diagnostics
+  Config
+    Global config   ✓ found       /home/user/.pi/agent/basalt.json
+    Project config  · not found   /home/user/Projects/example/.pi/basalt.json
+    BASALT_URL      · absent
+
+  Servers
+    HOLODECK  global · enabled
+      Credentials  apiKey literal (hidden)
+      Health       ✓ ok · 1ms
+      Models       7 models discovered · provider registered
+
+  Runtime
+    Node  v22.18.0  ✓ ok (requires >=22.18)
+```
