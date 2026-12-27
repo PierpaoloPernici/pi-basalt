@@ -210,6 +210,16 @@ describe("formatModelPickerRow", () => {
     const unknownRow = formatModelPickerRow("gpu", makeModel({ status: "" }));
     assert.equal(unknownRow, "? qwen-7b  [gpu · 32K · unknown]");
   });
+
+  it("sanitizes server, id and status controls in picker rows", () => {
+    const row = formatModelPickerRow(
+      "gp\u009bu",
+      makeModel({ raw: { id: "m\u009bn" }, status: "we\u001bird" }),
+    );
+    assert.equal(/[\u0000-\u001f\u007f-\u009f]/.test(row), false);
+    assert.match(row, /m n/);
+    assert.match(row, /we ird/);
+  });
 });
 
 describe("formatModelDetails", () => {
@@ -259,6 +269,92 @@ describe("formatModelDetails", () => {
     assert.equal(details.includes("Parent:"), false);
     assert.equal(details.includes("Queue:"), false);
     assert.equal(details.includes("Reasoning: no-reasoning"), true);
+  });
+
+  it("appends a sanitized statusError to the Status line when present", () => {
+    const failed = formatModelDetails(
+      makeServer(),
+      makeModel({ status: "failed", statusError: "OOM" }),
+    );
+    assert.equal(failed.split("\n")[3], "Status: ✕ failed (OOM)");
+
+    // Control characters and newlines never fake extra lines or ANSI.
+    const messy = formatModelDetails(
+      makeServer(),
+      makeModel({ status: "failed", statusError: "boom\u001b[31m\nnext" }),
+    );
+    const statusLine = messy.split("\n").find((line) => line.startsWith("Status:"));
+    assert.ok(statusLine);
+    assert.equal(statusLine.includes("\u001b"), false);
+    assert.equal(messy.split("\n").length, 7);
+    assert.equal(statusLine, "Status: ✕ failed (boom [31m next)");
+
+    // A very long error is capped with an ellipsis.
+    const long = formatModelDetails(
+      makeServer(),
+      makeModel({ status: "failed", statusError: "x".repeat(300) }),
+    );
+    const longStatus = long.split("\n")[3];
+    assert.match(longStatus, /^Status: ✕ failed \(x+…\)$/);
+
+    // Whitespace-only errors and absent errors leave the line unchanged.
+    const blank = formatModelDetails(
+      makeServer(),
+      makeModel({ status: "failed", statusError: "   " }),
+    );
+    assert.equal(blank.split("\n")[3], "Status: ✕ failed");
+    assert.equal(
+      formatModelDetails(makeServer(), makeModel()).split("\n")[3],
+      "Status: ● loaded",
+    );
+  });
+
+  it("sanitizes status label, efforts, default effort and parent against controls", () => {
+    const messy = formatModelDetails(
+      makeServer(),
+      makeModel({
+        config: {
+          id: "qwen-7b",
+          name: "Basalt · 32K",
+          type: "chat",
+          api: "openai-completions",
+          reasoning: true,
+          input: ["text"],
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          contextWindow: 32768,
+          maxTokens: 16384,
+        },
+        status: "load\u001b[31m\ned",
+        supportedEfforts: ["low\u0000", "me\u009fdium"],
+        defaultEffort: "med\u0000ium\nx",
+        parent: "base\u0000\nparent",
+      }),
+    );
+    // No control character survives anywhere in the output (newlines are
+    // the legitimate line separators).
+    assert.equal(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/.test(messy), false);
+    // ...and no extra lines appear: the default 7 lines plus Parent.
+    const lines = messy.split("\n");
+    assert.equal(lines.length, 8);
+    // Normal fields are still shown, collapsed to single lines.
+    assert.match(messy, /Model: qwen-7b/);
+    assert.match(messy, /Status: \? load \[31m ed/);
+    assert.match(messy, /Reasoning: efforts=\[low,me dium\] \(default: med ium x\)/);
+    assert.match(messy, /Parent: base parent/);
+  });
+
+  it("drops the Parent line when the parent sanitizes to nothing", () => {
+    const details = formatModelDetails(
+      makeServer(),
+      makeModel({ parent: "\u0000\u009b\n" }),
+    );
+    assert.equal(details.includes("Parent:"), false);
+    assert.equal(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/.test(details), false);
+    // Normal parents are unchanged.
+    assert.match(
+      formatModelDetails(makeServer(), makeModel({ parent: "base-model" })),
+      /Parent: base-model/,
+    );
   });
 });
 
@@ -1225,6 +1321,21 @@ describe("width and sanitization robustness", () => {
     }
   });
 
+  it("collapses C1 controls in rendered ids, status errors and skipped reasons", () => {
+    const state = stateWith(
+      [makeModel({ raw: { id: "bad\u009bid" }, statusError: "x\u009by" })],
+      { skippedFailed: [{ id: "f\u009b", status: { value: "failed", error: "oops\u009b" } }] },
+    );
+    const output = formatServerList(state);
+    assert.equal(/[\u0080-\u009f]/.test(output), false);
+    const details = formatModelDetails(
+      makeServer(),
+      makeModel({ raw: { id: "bad\u009bid" }, status: "failed", statusError: "x\u009by" }),
+    );
+    assert.equal(/[\u0080-\u009f]/.test(details), false);
+    assert.match(details, /failed \(x y\)/);
+  });
+
   it("ignores non-finite or non-positive widths and floors fractional ones", () => {
     const state = stateWith([makeModel({ raw: { id: "model-with-a-fairly-long-name" } })]);
     const plain = formatServerList(state);
@@ -1382,6 +1493,198 @@ describe("width and sanitization robustness", () => {
     const invalid = formatServerList(failing("invalid_response", "raw text"));
     assert.match(invalid, /error: invalid response/);
     assert.equal(invalid.includes("raw text"), false);
+  });
+});
+
+describe("active model marker", () => {
+  function markerState(): BasaltRuntimeState {
+    return makeState([
+      {
+        server: makeServer({ name: "gpu" }),
+        ok: true,
+        latencyMs: 3,
+        models: [
+          makeModel({ status: "loaded", raw: { id: "hot" } }),
+          makeModel({ status: "unloaded", raw: { id: "cold" } }),
+        ],
+        skippedFailed: [],
+        hasStarting: false,
+        registeredCount: 2,
+        syncedAt: Date.now(),
+      },
+      {
+        server: makeServer({ name: "other", baseUrl: "http://other.local:8080" }),
+        ok: true,
+        latencyMs: 4,
+        models: [makeModel({ status: "loaded", raw: { id: "hot" } })],
+        skippedFailed: [],
+        hasStarting: false,
+        registeredCount: 1,
+        syncedAt: Date.now(),
+      },
+    ]);
+  }
+
+  const current = { provider: "gpu", id: "hot" };
+
+  it("marks only the matching provider+id row in formatServerList", () => {
+    const plain = formatServerList(markerState());
+    assert.equal(plain.includes("▸"), false);
+    const marked = formatServerList(markerState(), undefined, { current });
+    const markedLines = marked.split("\n");
+    // Exactly one row carries the marker: gpu/hot, not other/hot.
+    const active = markedLines.filter((line) => line.startsWith("▸ "));
+    assert.equal(active.length, 1);
+    assert.match(active[0], /▸ ● hot/);
+    // Other servers keep the two-space prefix even for the same model id.
+    const otherSection = marked.split("\n\n")[1];
+    assert.ok(otherSection.includes("\n  ● hot"));
+    assert.equal(otherSection.includes("▸"), false);
+    // The marker replaces two spaces: total prefix width stays 2 columns.
+    assert.equal(displayWidth("▸"), 1);
+    assert.equal(active[0].indexOf("●"), 2);
+  });
+
+  it("leaves formatServerList output identical when current is absent or unmatched", () => {
+    const plain = formatServerList(markerState());
+    assert.equal(formatServerList(markerState(), undefined, { colors: false }), plain);
+    assert.equal(
+      formatServerList(markerState(), undefined, { current: { provider: "cpu", id: "x" } }),
+      plain,
+    );
+    assert.equal(
+      formatServerList(markerState(), undefined, { current: { provider: "gpu", id: "nope" } }),
+      plain,
+    );
+  });
+
+  it("keeps colored server-list marker output equal to plain after stripping ANSI", () => {
+    const plain = formatServerList(markerState(), undefined, { current });
+    const colored = formatServerList(markerState(), undefined, { colors: true, current });
+    assert.equal(colored.replace(/\x1b\[[0-9;]*m/g, ""), plain);
+  });
+
+  it("marks the first line of two-line rows and keeps continuations at four spaces", () => {
+    // A long parent extra forces the two-line layout at narrow widths.
+    const state = makeState([
+      {
+        server: makeServer({ name: "gpu" }),
+        ok: true,
+        latencyMs: 3,
+        models: [
+          makeModel({
+            status: "loaded",
+            raw: { id: "a-very-long-active-model-id", running: 1 },
+            parent: "base-parent-with-long-name",
+          }),
+        ],
+        skippedFailed: [],
+        hasStarting: false,
+        registeredCount: 1,
+        syncedAt: Date.now(),
+      },
+    ]);
+    const output = formatServerList(
+      state,
+      undefined,
+      { width: 40, current: { provider: "gpu", id: "a-very-long-active-model-id" } },
+    );
+    const lines = output.split("\n");
+    assert.equal(lines[1].startsWith("▸ ●"), true);
+    // The continuation line keeps the plain four-space indent.
+    const continuation = lines.find((line) => line.startsWith("    "));
+    assert.ok(continuation);
+    assert.equal(continuation.startsWith("▸"), false);
+    for (const line of lines) {
+      assert.ok(displayWidth(line) <= 40);
+    }
+  });
+
+  it("stays within narrow width budgets with the marker", () => {
+    for (const width of [12, 20, 30, 40]) {
+      const output = formatServerList(markerState(), undefined, { width, current });
+      for (const line of output.split("\n")) {
+        assert.ok(
+          displayWidth(line) <= width,
+          `line exceeds ${width}: ${displayWidth(line)} cols: ${line}`,
+        );
+      }
+    }
+  });
+
+  it("marks the active catalog row only for the matching provider+id", () => {
+    const state = makeState([
+      {
+        server: makeServer({ name: "gpu", baseUrl: "http://gpu.local:8080" }),
+        ok: true,
+        latencyMs: 3,
+        models: [
+          makeModel({ status: "loaded", raw: { id: "Qwen4" } }),
+          makeModel({ status: "unloaded", raw: { id: "cold" } }),
+        ],
+        skippedFailed: [],
+        hasStarting: false,
+        registeredCount: 2,
+        syncedAt: Date.now(),
+      },
+      {
+        server: makeServer({ name: "other", baseUrl: "http://other.local:8080" }),
+        ok: true,
+        latencyMs: 4,
+        models: [makeModel({ status: "loaded", raw: { id: "cold" } })],
+        skippedFailed: [],
+        hasStarting: false,
+        registeredCount: 1,
+        syncedAt: Date.now(),
+      },
+    ]);
+
+    const plain = formatModelCatalog(state);
+    assert.equal(plain.includes("▸"), false);
+
+    const marked = formatModelCatalog(state, { current: { provider: "gpu", id: "cold" } });
+    const markedLines = marked.split("\n");
+    const active = markedLines.filter((line) => line.startsWith("▸ "));
+    assert.equal(active.length, 1);
+    assert.match(active[0], /▸ ○ cold/);
+    // other/cold keeps the plain prefix.
+    const otherSection = marked.split("\n\n")[1];
+    assert.ok(otherSection.includes("\n  ● cold"));
+    assert.equal(otherSection.includes("▸"), false);
+
+    // Absent or unmatched current leaves the output byte-identical.
+    assert.equal(formatModelCatalog(state, {}), plain);
+    assert.equal(
+      formatModelCatalog(state, { current: { provider: "cpu", id: "cold" } }),
+      plain,
+    );
+    assert.equal(
+      formatModelCatalog(state, { current: { provider: "gpu", id: "nope" } }),
+      plain,
+    );
+
+    // Colored stripping matches plain with the marker present.
+    const colored = formatModelCatalog(state, {
+      colors: true,
+      current: { provider: "gpu", id: "Qwen4" },
+    });
+    assert.equal(colored.replace(/\x1b\[[0-9;]*m/g, ""), formatModelCatalog(state, {
+      current: { provider: "gpu", id: "Qwen4" },
+    }));
+
+    // Narrow widths stay within budget with the marker.
+    for (const width of [20, 30, 40]) {
+      const narrow = formatModelCatalog(state, {
+        width,
+        current: { provider: "gpu", id: "cold" },
+      });
+      for (const line of narrow.split("\n")) {
+        assert.ok(
+          displayWidth(line) <= width,
+          `line exceeds ${width}: ${displayWidth(line)} cols: ${line}`,
+        );
+      }
+    }
   });
 });
 

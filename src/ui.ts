@@ -3,6 +3,7 @@ import {
   formatContextLabel,
   formatProviderId,
 } from "./mapper.ts";
+import { sanitizeText } from "./sanitize.ts";
 import type {
   BasaltMetricsResponse,
   BasaltRuntimeState,
@@ -15,6 +16,26 @@ import type {
 export interface ModelEntry {
   server: BasaltServerConfig;
   model: MappedBasaltModel;
+}
+
+/** Reference to the currently selected model, used to mark its list row. */
+export interface CurrentModelRef {
+  provider: string;
+  id: string;
+}
+
+/** Active-row marker: replaces the two leading spaces, same display width. */
+const ACTIVE_MARKER = "▸ ";
+
+/** True when the row is the model the current selection points at. */
+function isActiveModel(
+  serverName: string,
+  model: MappedBasaltModel,
+  current: CurrentModelRef | undefined,
+): boolean {
+  if (current === undefined) return false;
+  return formatProviderId(serverName) === current.provider &&
+    model.config.id === current.id;
 }
 
 export interface ServerStatusExtras {
@@ -71,7 +92,7 @@ export function formatModelPickerRow(
   model: MappedBasaltModel,
 ): string {
   const icon = formatStatusIcon(model);
-  const providerId = formatProviderId(serverName);
+  const providerId = sanitizeText(formatProviderId(serverName));
   const ctxLabel = formatContextLabel(model.config.contextWindow);
   const meta = [providerId, ctxLabel];
   if (model.hasImage) {
@@ -86,14 +107,16 @@ export function formatModelPickerRow(
   if (model.asleep) {
     meta.push("asleep");
   } else if (model.status !== "loaded") {
-    meta.push(model.status || "unknown");
+    meta.push(sanitizeText(model.status) || "unknown");
   }
-  return `${icon} ${model.config.id}  [${meta.join(" · ")}]`;
+  return `${icon} ${sanitizeText(model.config.id)}  [${meta.join(" · ")}]`;
 }
 
 function formatReasoningSummary(model: MappedBasaltModel): string {
   if (model.config.reasoning && model.supportedEfforts.length > 0) {
-    return `efforts=[${model.supportedEfforts.join(",")}]`;
+    // Effort tokens are server-supplied: sanitize each so control characters
+    // can never fake extra lines or ANSI sequences inside the summary.
+    return `efforts=[${model.supportedEfforts.map((effort) => sanitizeText(effort)).join(",")}]`;
   }
   return "no-reasoning";
 }
@@ -103,25 +126,38 @@ export function formatModelDetails(
   model: MappedBasaltModel,
 ): string {
   const reasoningBase = formatReasoningSummary(model);
+  const defaultEffort = sanitizeText(model.defaultEffort);
   const reasoningLine =
     model.config.reasoning &&
     model.supportedEfforts.length > 0 &&
-    model.defaultEffort
-      ? `${reasoningBase} (default: ${model.defaultEffort})`
+    defaultEffort
+      ? `${reasoningBase} (default: ${defaultEffort})`
       : reasoningBase;
 
+  const statusError =
+    typeof model.statusError === "string" && model.statusError.trim() !== ""
+      ? truncateToWidth(sanitizeText(model.statusError), STATUS_ERROR_MAX_COLUMNS)
+      : "";
+  // The status label derives from the server-supplied model status: collapse
+  // control characters so it can never fake extra lines.
+  const statusLabel = sanitizeText(formatModelStatusLabel(model));
+  const statusLine = `Status: ${formatStatusIcon(model)} ${statusLabel}${
+    statusError !== "" ? ` (${statusError})` : ""
+  }`;
+
   const lines = [
-    `Model: ${model.config.id}`,
-    `Provider: ${formatProviderId(server.name)}`,
-    `Server: ${server.name} (${server.baseUrl})`,
-    `Status: ${formatStatusIcon(model)} ${formatModelStatusLabel(model)}`,
+    `Model: ${sanitizeText(model.config.id)}`,
+    `Provider: ${sanitizeText(formatProviderId(server.name))}`,
+    `Server: ${sanitizeText(server.name)} (${sanitizeText(server.baseUrl)})`,
+    statusLine,
     `Context: ${formatContextLabel(model.config.contextWindow)} (${model.config.contextWindow}) / Max output: ${formatContextLabel(model.config.maxTokens)} (${model.config.maxTokens})`,
     `Modalities: ${formatModalities(model)}`,
     `Reasoning: ${reasoningLine}`,
   ];
 
-  if (model.parent) {
-    lines.push(`Parent: ${model.parent}`);
+  const parent = sanitizeText(model.parent);
+  if (parent) {
+    lines.push(`Parent: ${parent}`);
   }
 
   if (
@@ -194,7 +230,7 @@ function syncProblem(result: ServerSyncResult): string {
     case "auth": return "authentication failed";
     // HTTP failures keep only the client's canned, secret-free message shape.
     case "http": {
-      const message = sanitizeInline(result.error ?? "");
+      const message = sanitizeText(result.error ?? "");
       return /^Basalt server returned HTTP \d+$/.test(message) ? message : "server error";
     }
     case "invalid_response": return "invalid response";
@@ -267,16 +303,8 @@ function codePointColumns(cp: number): number {
   return 1;
 }
 
-/**
- * Collapses server-controlled control characters to a single space and trims,
- * so an id, parent or error string can never start ANSI sequences or fake
- * extra lines.
- */
-function sanitizeInline(text: unknown): string {
-  return typeof text === "string"
-    ? text.replace(/[\u0000-\u001f\u007f]+/g, " ").trim()
-    : "";
-}
+/** Column budget for the inline status error in model details. */
+const STATUS_ERROR_MAX_COLUMNS = 120;
 
 /** True when a grapheme cluster renders two columns even though its base is narrow. */
 function isWideCluster(grapheme: string): boolean {
@@ -420,7 +448,7 @@ function formatVramLine(
 ): string | undefined {
   const error = extras.metricsError;
   if (typeof error === "string" && error.trim() !== "") {
-    return clampPlain(`  VRAM unavailable (${sanitizeInline(error)})`, width);
+    return clampPlain(`  VRAM unavailable (${sanitizeText(error)})`, width);
   }
   if (extras.metrics === undefined) return undefined;
 
@@ -479,6 +507,8 @@ export interface FormatServerListOptions {
    * shortened (id truncation, two-line rows, ellipsis) so nothing wraps.
    */
   width?: number;
+  /** Currently selected model; its row gets the `▸ ` marker. */
+  current?: CurrentModelRef;
 }
 
 /** Visible columns of the notification prefix `⬢ Basalt: `. */
@@ -619,14 +649,14 @@ interface ColumnWidths {
   reasoning: number;
 }
 
-function renderCells(cells: ListCell[], colors: boolean): string {
+function renderCells(cells: ListCell[], colors: boolean, prefix = "  "): string {
   const rendered = cells.map((cell) => {
     const padding = cell.padTo !== undefined
       ? " ".repeat(Math.max(0, cell.padTo - displayWidth(cell.text)))
       : "";
     return `${paint(cell.text, cell.color, colors)}${padding}`;
   });
-  return ("  " + rendered.join("  ")).replace(/\s+$/, "");
+  return (prefix + rendered.join("  ")).replace(/\s+$/, "");
 }
 
 function modelExtras(model: MappedBasaltModel): string[] {
@@ -652,12 +682,12 @@ function toListRow(model: MappedBasaltModel): ListRow {
   return {
     model,
     icon: formatStatusIcon(model),
-    id: sanitizeInline(model.config.id),
+    id: sanitizeText(model.config.id),
     size: `${formatContextLabel(model.config.contextWindow)}/${formatContextLabel(model.config.maxTokens)}`,
-    status: sanitizeInline(formatModelStatusLabel(model)),
+    status: sanitizeText(formatModelStatusLabel(model)),
     modalities: formatListModalities(model),
-    reasoning: sanitizeInline(formatEffortsCompact(model)),
-    extras: modelExtras(model).map(sanitizeInline),
+    reasoning: sanitizeText(formatEffortsCompact(model)),
+    extras: modelExtras(model).map((extra) => sanitizeText(extra)),
   };
 }
 
@@ -732,9 +762,11 @@ function renderTwoLineRow(
   plan: TwoLinePlan,
   widths: ColumnWidths,
   colors: boolean,
+  active = false,
   width?: number,
 ): string[] {
   const stateColor = modelStateColor(row.model);
+  const prefix = active ? ACTIVE_MARKER : "  ";
   const idText = truncateToWidth(row.id, plan.idWidth);
   const cells: ListCell[] = [
     {
@@ -752,11 +784,11 @@ function renderTwoLineRow(
       cells.push({ text: row.modalities, padTo: widths.modalities });
     }
   }
-  const plainLine1 = renderCells(cells, false);
+  const plainLine1 = renderCells(cells, false, prefix);
   const out = [
     displayWidth(plainLine1) > (width ?? Infinity)
       ? truncateToWidth(plainLine1, width ?? 0)
-      : renderCells(cells, colors),
+      : renderCells(cells, colors, prefix),
   ];
 
   const leftover = (["size", "status", "modalities"] as InlineColumn[])
@@ -800,6 +832,7 @@ export function formatServerList(
 ): string {
   const colors = options?.colors === true;
   const width = normalizeWidth(options?.width);
+  const current = options?.current;
   if (state.results.size === 0) {
     return clampPlain(
       "No Basalt servers configured. Run /basalt add or set BASALT_URL to get started.",
@@ -810,8 +843,8 @@ export function formatServerList(
   const sections: string[] = [];
 
   for (const result of state.results.values()) {
-    const serverName = sanitizeInline(result.server.name);
-    const providerId = sanitizeInline(formatProviderId(serverName));
+    const serverName = sanitizeText(result.server.name);
+    const providerId = sanitizeText(formatProviderId(serverName));
     const idLabel =
       serverName !== providerId
         ? `[${providerId}] (${serverName})`
@@ -820,7 +853,7 @@ export function formatServerList(
       ? "ok"
       : `error: ${syncProblem(result)}`;
     const api = result.server.api ?? DEFAULT_API_PROTOCOL;
-    const sanitizedUrl = sanitizeInline(result.server.baseUrl);
+    const sanitizedUrl = sanitizeText(result.server.baseUrl);
     // Defensive: a malformed runtime server entry may lack a base URL.
     const baseUrl = sanitizedUrl.length > 0 ? sanitizedUrl : "(missing URL)";
 
@@ -869,25 +902,27 @@ export function formatServerList(
     }
 
     for (const row of rows) {
+      const active = isActiveModel(result.server.name, row.model, current);
       if (blockPlan !== undefined) {
-        lines.push(...renderTwoLineRow(row, blockPlan, widths, colors, width));
+        lines.push(...renderTwoLineRow(row, blockPlan, widths, colors, active, width));
         continue;
       }
       const cells = buildModelCells(row, singleWidths);
-      const plain = renderCells(cells, false);
+      const prefix = active ? ACTIVE_MARKER : "  ";
+      const plain = renderCells(cells, false, prefix);
       if (width !== undefined && displayWidth(plain) > width) {
         const plan = planTwoLine(width, widths);
-        lines.push(...renderTwoLineRow(row, plan, widths, colors, width));
+        lines.push(...renderTwoLineRow(row, plan, widths, colors, active, width));
       } else {
-        lines.push(renderCells(cells, colors));
+        lines.push(renderCells(cells, colors, prefix));
       }
     }
 
     if (result.skippedFailed.length > 0) {
       lines.push(clampPlain("  skipped (failed):", width));
       for (const row of result.skippedFailed) {
-        const skippedId = sanitizeInline(row.id);
-        const error = row.status?.error ? ` (${sanitizeInline(row.status.error)})` : "";
+        const skippedId = sanitizeText(row.id);
+        const error = row.status?.error ? ` (${sanitizeText(row.status.error)})` : "";
         const plainLine = `  ✕ ${skippedId}${error}`;
         if (width !== undefined && displayWidth(plainLine) > width) {
           lines.push(truncateToWidth(plainLine, width));
@@ -917,6 +952,8 @@ export interface FormatCatalogOptions {
   colors?: boolean;
   /** Available columns; long ids are truncated so rows never wrap. */
   width?: number;
+  /** Currently selected model; its row gets the `▸ ` marker. */
+  current?: CurrentModelRef;
 }
 
 /** Modality tags for the compact catalog: text, img, vid without off notes. */
@@ -938,6 +975,7 @@ export function formatModelCatalog(
 ): string {
   const colors = options?.colors === true;
   const width = normalizeWidth(options?.width);
+  const current = options?.current;
   if (state.results.size === 0) {
     return clampPlain(
       "No Basalt servers configured. Run /basalt add or set BASALT_URL to get started.",
@@ -948,8 +986,8 @@ export function formatModelCatalog(
   const sections: string[] = [];
 
   for (const result of state.results.values()) {
-    const serverName = sanitizeInline(result.server.name);
-    const providerId = sanitizeInline(formatProviderId(serverName));
+    const serverName = sanitizeText(result.server.name);
+    const providerId = sanitizeText(formatProviderId(serverName));
     const idLabel =
       serverName !== providerId
         ? `[${providerId}] (${serverName})`
@@ -968,7 +1006,7 @@ export function formatModelCatalog(
     const rows = result.models.map((model) => ({
       model,
       icon: formatStatusIcon(model),
-      id: sanitizeInline(model.config.id),
+      id: sanitizeText(model.config.id),
       size: `${formatContextLabel(model.config.contextWindow)}/${formatContextLabel(model.config.maxTokens)}`,
       modalities: formatCatalogModalities(model),
     }));
@@ -984,14 +1022,16 @@ export function formatModelCatalog(
     }
 
     for (const row of rows) {
+      const active = isActiveModel(result.server.name, row.model, current);
+      const prefix = active ? ACTIVE_MARKER : "  ";
       const id = padEndColumns(truncateToWidth(row.id, idWidth), idWidth);
       const size = padStartColumns(row.size, sizeWidth);
-      const plainLine = `  ${row.icon} ${id}  ${size}  ${row.modalities}`.replace(/\s+$/, "");
+      const plainLine = `${prefix}${row.icon} ${id}  ${size}  ${row.modalities}`.replace(/\s+$/, "");
       if (width !== undefined && displayWidth(plainLine) > width) {
         lines.push(truncateToWidth(plainLine, width));
       } else {
         const icon = paint(row.icon, modelStateColor(row.model), colors);
-        lines.push(`  ${icon} ${id}  ${size}  ${row.modalities}`.replace(/\s+$/, ""));
+        lines.push(`${prefix}${icon} ${id}  ${size}  ${row.modalities}`.replace(/\s+$/, ""));
       }
     }
 
