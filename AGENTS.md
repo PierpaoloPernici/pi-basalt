@@ -34,8 +34,8 @@ Project conventions and release rules for `pi-basalt`.
 
 ## Release Workflow
 
-1. Start with a clean working tree and run `npm test` and `npm pack --dry-run`. Run `npm version X.Y.Z --no-git-tag-version` and move the unreleased notes under `## [X.Y.Z] - YYYY-MM-DD` using the release date. Leave an empty `## [Unreleased]` above them.
-2. Run `npm test` and `npm pack --dry-run`. Commit only the version bump and changelog together. Verify the tree is clean and tag that commit with `git tag -a vX.Y.Z -m "vX.Y.Z"`.
+1. Start with a clean working tree and run `npm test` and `npm pack --dry-run`. Run `npm version X.Y.Z --no-git-tag-version`, move the unreleased notes under `## [X.Y.Z] - YYYY-MM-DD` using the release date (leaving an empty `## [Unreleased]` above them), and align version references across the repository — including updating the supported versions table in `SECURITY.md` (and verifying `SECURITY.md` still reflects the current security model and reporting settings) and checking any other versioned docs or lockfiles.
+2. Run `npm test` and `npm pack --dry-run`. Commit only the release files (version bump, `CHANGELOG.md`, and any updated version/security docs such as `SECURITY.md`) together. Verify the tree is clean and tag that commit with `git tag -a vX.Y.Z -m "vX.Y.Z"`.
 3. Push the commit and tag with `git push origin main vX.Y.Z`. Publish from the clean tagged commit with `npm publish --access public`.
 4. Verify `npm view pi-basalt@X.Y.Z gitHead` matches the tagged commit. Create the GitHub release for `vX.Y.Z` using the same changelog section as its release notes.
 5. Keep the GitHub Releases list uniform: give every release the plain tag title `vX.Y.Z` (no `pi-basalt` prefix, no long descriptive title — those wrap and look inconsistent in the Releases sidebar). Put an optional descriptive subtitle as the first italic line of the release notes instead (e.g. `_Server Diagnostics, GPU Monitoring & Model Management_`). Fix any inconsistent existing title with `gh release edit vX.Y.Z --title "vX.Y.Z"`; release titles are GitHub metadata and need no commit or tag change. Verify with `gh release list`.
