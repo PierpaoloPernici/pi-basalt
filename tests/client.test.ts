@@ -1129,7 +1129,11 @@ describe("HTTP error detail extraction", () => {
     );
   });
 
-  it("throws promptly on an endless error body without a detail", async () => {
+  it("throws promptly on an endless error body without a detail", async (t) => {
+    // A real socket keeps Node 22 alive while AbortSignal.timeout is pending.
+    // Give the mock stream the same lifetime, bounded by the request timeout.
+    const keepAlive = setTimeout(() => {}, 5000);
+    t.after(() => clearTimeout(keepAlive));
     // The error body never completes and never yields a full JSON object:
     // only the extraction's own short deadline can end it, long before the
     // 5000ms request timeout.
