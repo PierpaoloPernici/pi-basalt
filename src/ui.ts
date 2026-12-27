@@ -239,7 +239,8 @@ export function sortModelsForAction(
   });
 }
 
-function syncProblem(result: ServerSyncResult): string {
+/** Short, secret-free sync failure label shared by lists and diagnostics. */
+export function formatSyncProblem(result: ServerSyncResult): string {
   switch (result.errorCode) {
     case "network": return "unreachable";
     case "timeout": return `request timed out after ${result.server.timeoutMs ?? 5000} ms`;
@@ -264,7 +265,7 @@ export function formatSyncFailure(result: ServerSyncResult): string {
   const hint = result.errorCode === "auth"
     ? "Check the API key and permissions, then run /basalt refresh."
     : "Run /basalt refresh to retry.";
-  return `${name}${host}: ${syncProblem(result)}. ${hint}`;
+  return `${name}${host}: ${formatSyncProblem(result)}. ${hint}`;
 }
 
 function finiteNumber(value: unknown): number | undefined {
@@ -867,7 +868,7 @@ export function formatServerList(
         : `[${providerId}]`;
     const statusText = result.ok
       ? "ok"
-      : `error: ${syncProblem(result)}`;
+      : `error: ${formatSyncProblem(result)}`;
     const api = result.server.api ?? DEFAULT_API_PROTOCOL;
     const sanitizedUrl = sanitizeText(result.server.baseUrl);
     // Defensive: a malformed runtime server entry may lack a base URL.
@@ -1011,7 +1012,7 @@ export function formatModelCatalog(
     const count = result.models.length;
     const summary = result.ok
       ? `${count} ${count === 1 ? "model" : "models"}`
-      : `error: ${syncProblem(result)}`;
+      : `error: ${formatSyncProblem(result)}`;
     const headerPlain = `${idLabel} · ${summary}`;
     const lines = [
       width !== undefined && displayWidth(headerPlain) > width
@@ -1081,7 +1082,7 @@ export function menuTitle(ctx: PiCommandContext, state: BasaltRuntimeState): str
     ? servers[0].server.name
     : `${online.length}/${servers.length} servers online`;
   if (!online.length) {
-    return servers.length === 1 ? `${title} · ${scope} · ${syncProblem(servers[0])}` : `${title} · ${scope}`;
+    return servers.length === 1 ? `${title} · ${scope} · ${formatSyncProblem(servers[0])}` : `${title} · ${scope}`;
   }
   const models = online.flatMap((result) => result.models);
   const ready = models.filter((model) => model.status === "loaded" && !model.asleep);

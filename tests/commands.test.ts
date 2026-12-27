@@ -2426,8 +2426,46 @@ describe("/basalt doctor", () => {
     const msg = ctx.notifications[0]?.msg ?? "";
     assert.match(msg, /off\s+global · disabled/);
     assert.match(msg, /Health\s+skipped \(disabled\)/);
+    assert.match(msg, /Models\s+skipped \(disabled\)/);
     // A disabled server alone must not fail doctor.
     assert.equal(ctx.notifications[0]?.level, "info");
+  });
+
+  it("flags a discovery authentication failure as a warning in the Models row", async () => {
+    const paths = createTempPaths();
+    fs.writeFileSync(paths.globalPath, JSON.stringify({
+      servers: [{ name: "gpu", baseUrl: "https://gpu.example.com" }],
+    }));
+    const state = createRuntimeState();
+    state.results.set("gpu", {
+      server: { name: "gpu", baseUrl: "https://gpu.example.com" },
+      ok: false,
+      error: "Authentication failed (HTTP 401)",
+      errorCode: "auth",
+      latencyMs: 2,
+      models: [],
+      skippedFailed: [],
+      hasStarting: false,
+      registeredCount: 0,
+      syncedAt: Date.now(),
+    });
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, state, {
+      ...paths,
+      env: {},
+      fetchImpl: healthyFetch(),
+    });
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx();
+    await mock.commandHandler("doctor", ctx.ctx);
+
+    assert.equal(ctx.notifications.length, 1);
+    assert.equal(ctx.notifications[0]?.level, "warning");
+    const msg = ctx.notifications[0]?.msg ?? "";
+    assert.match(msg, /Health\s+✓ ok · \d+ms/);
+    assert.match(msg, /Models\s+✕ authentication failed · provider not registered/);
+    assert.doesNotMatch(msg, /0 models discovered/);
   });
 
   it("reports servers that were never synced", async () => {

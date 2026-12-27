@@ -41,6 +41,7 @@ import {
   formatModelPickerRow,
   formatServerList,
   formatSyncFailure,
+  formatSyncProblem,
   sortModelsForAction,
 } from "./ui.ts";
 
@@ -675,13 +676,26 @@ async function handleDoctor(
       // neutral, mirroring ping (no failure, no health detail).
 
       const result = state.results.get(server.name);
-      if (result) {
-        const count = result.models.length;
+      if (server.enabled === false) {
+        serverLines.push(doctorServerRow("Models", "skipped (disabled)"));
+      } else if (result) {
         const providerId = formatProviderId(server.name);
-        serverLines.push(doctorServerRow(
-          "Models",
-          `${count} ${count === 1 ? "model" : "models"} discovered · provider ${state.registeredProviders.has(providerId) ? "registered" : "not registered"}`,
-        ));
+        const providerState = state.registeredProviders.has(providerId)
+          ? "registered"
+          : "not registered";
+        if (result.ok) {
+          const count = result.models.length;
+          serverLines.push(doctorServerRow(
+            "Models",
+            `${count} ${count === 1 ? "model" : "models"} discovered · provider ${providerState}`,
+          ));
+        } else {
+          failed = true;
+          serverLines.push(doctorServerRow(
+            "Models",
+            `✕ ${formatSyncProblem(result)} · provider ${providerState}`,
+          ));
+        }
       } else {
         serverLines.push(doctorServerRow("Models", "not synced yet · run /basalt refresh"));
       }
