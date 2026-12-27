@@ -152,6 +152,11 @@ export interface PiProviderConfigInput {
 
 export interface PiUiContext {
   notify(msg: string, level?: "info" | "warning" | "error"): void;
+  /**
+   * Updates an in-progress status line in place; passing `undefined` text
+   * clears it. Optional: callers without it keep notification-based output.
+   */
+  setStatus?: (key: string, text: string | undefined) => void;
   input(prompt: string, defaultValue?: string): Promise<string | undefined>;
   confirm(prompt: string): Promise<boolean>;
   select(prompt: string, options: string[]): Promise<string | undefined>;

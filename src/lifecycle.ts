@@ -1,6 +1,7 @@
 import { notify } from "./ui.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { BasaltClientError, fetchHealth, fetchModels, loadModel } from "./client.ts";
+import { sanitizeText } from "./sanitize.ts";
 import { syncServer } from "./sync.ts";
 import type {
   BasaltModelRow,
@@ -37,14 +38,50 @@ interface Job {
   controller: AbortController;
   explicit: boolean;
   done: Promise<void>;
+  /** Context the job reports progress through (used to clear its status). */
+  ctx: PiCommandContext;
+  /** Stable key of the job's in-progress status indicator. */
+  statusKey: string;
 }
 
-function statusOf(rows: BasaltModelRow[], base: string, id: string): "loading" | "ready" | "failed" | "unknown" {
+/** Maximum length of a server-supplied reason echoed into a notification. */
+const MAX_CAUSE_LENGTH = 200;
+
+type LoadPhase = "loading" | "ready" | "failed" | "unknown";
+
+/**
+ * Sanitizes a server-supplied reason so it can never fake extra lines or
+ * flood a notification: control characters collapse, the result is trimmed
+ * and capped surrogate-safely (see sanitizeText). Empty results become
+ * undefined so callers can omit the reason entirely.
+ */
+function sanitizeCause(text: unknown): string | undefined {
+  const sanitized = sanitizeText(text, MAX_CAUSE_LENGTH);
+  return sanitized.length > 0 ? sanitized : undefined;
+}
+
+/**
+ * Clears a job's in-progress status line. A throwing host setStatus must
+ * never prevent aborting or deleting a load job.
+ */
+function clearStatus(ctx: PiCommandContext, key: string): void {
+  try {
+    ctx.ui.setStatus?.(key, undefined);
+  } catch {
+    // A throwing status update cannot break the job lifecycle.
+  }
+}
+
+function statusOf(
+  rows: BasaltModelRow[],
+  base: string,
+  id: string,
+): { phase: LoadPhase; error?: string } {
   const row = rows.find((m) => m.id === base) ?? rows.find((m) => m.id === id);
-  if (!row) return "unknown";
-  if (row.status?.value === "failed") return "failed";
-  if (!row.asleep && (row.status?.value ?? "loaded") === "loaded") return "ready";
-  return "loading";
+  if (!row) return { phase: "unknown" };
+  if (row.status?.value === "failed") return { phase: "failed", error: row.status.error };
+  if (!row.asleep && (row.status?.value ?? "loaded") === "loaded") return { phase: "ready" };
+  return { phase: "loading" };
 }
 
 export function createLifecycle(
@@ -54,22 +91,39 @@ export function createLifecycle(
 ) {
   const jobs = new Map<string, Job>();
 
+  /** Resolves the base model id a job key is built from (adapter -> parent). */
+  function resolveBase(server: BasaltServerConfig, id: string): string {
+    const initial = state.results.get(server.name);
+    return initial?.models.find((m) => m.config.id === id)?.parent ?? id;
+  }
+
   function start(server: BasaltServerConfig, id: string, ctx: PiCommandContext, explicit: boolean) {
     const { name } = server;
     const initial = state.results.get(name);
     const base = initial?.models.find((m) => m.config.id === id)?.parent ?? id;
     const key = JSON.stringify([name, server.baseUrl, base]);
+    // The status key carries the same JSON tuple identity as the job key
+    // (name, server URL, base model): if the server URL changes mid-load,
+    // the stale job owns a distinct indicator and can never clear the new
+    // job's status, even with crafted names/URLs containing separators.
+    const statusKey = `basalt:load:${key}`;
     const current = jobs.get(key);
     if (current && (current.explicit || !explicit)) {
       return current.done;
     }
 
-    // An explicit load supersedes passive observation, which never sends a POST.
-    current?.controller.abort();
+    // An explicit load supersedes passive observation, which never sends a
+    // POST: abort it and clean up its progress status.
+    if (current) {
+      clearStatus(current.ctx, current.statusKey);
+      current.controller.abort();
+    }
     const job: Job = {
       controller: new AbortController(),
       explicit,
       done: Promise.resolve(),
+      ctx,
+      statusKey,
     };
     jobs.set(key, job);
     const { signal } = job.controller;
@@ -96,6 +150,11 @@ export function createLifecycle(
         probeController.abort();
         probeController = null;
       }
+      // Clear the in-progress status only while this job still owns the key,
+      // so a settling cancelled job cannot wipe a newer load's status.
+      if (jobs.get(key) === job) {
+        clearStatus(ctx, statusKey);
+      }
     }
     function reportProgress(percent: number | null | undefined) {
       if (settled || !active()) return;
@@ -106,6 +165,19 @@ export function createLifecycle(
       if (rounded === 0) return;
       // Unchanged or decreasing percentages are never worth announcing.
       if (lastProgressPercent !== null && rounded <= lastProgressPercent) return;
+      if (typeof ctx.ui.setStatus === "function") {
+        // In-place status line: update the stable key directly instead of
+        // emitting percentage notification lines. A throwing host setStatus
+        // must never fail the load itself.
+        lastProgressPercent = rounded;
+        try {
+          ctx.ui.setStatus(statusKey, `Loading ${target}… ${rounded}%`);
+        } catch {
+          // Ignore: progress is best-effort and never load-critical.
+        }
+        return;
+      }
+      // Fallback for callers without setStatus: throttled notifications.
       const now = elapsed();
       if (now - lastProgressAt < progressThrottleMs) return;
       lastProgressPercent = rounded;
@@ -145,7 +217,8 @@ export function createLifecycle(
           // server state: stay quiet instead of warning about readiness.
           if (result.superseded) return;
           if (expired() || !result.ok) break;
-          const phase = statusOf([...result.models.map((m) => m.raw), ...result.skippedFailed], base, id);
+          const { phase, error: rowError } = statusOf(
+            [...result.models.map((m) => m.raw), ...result.skippedFailed], base, id);
           if (phase === "unknown") {
             stopProgress();
             break;
@@ -155,17 +228,29 @@ export function createLifecycle(
             // state so a queued probe result can never notify after it.
             stopProgress();
             const seconds = (elapsed() / 1000).toFixed(1);
-            if (phase === "ready") notify(ctx, `Loaded ${target}. Ready in ${seconds}s.`, "info");
-            else notify(ctx, `Failed to load ${target} after ${seconds}s.`, "error");
+            if (phase === "ready") {
+              notify(ctx, `Loaded ${target}. Ready in ${seconds}s.`, "info");
+            } else {
+              const cause = sanitizeCause(rowError);
+              notify(ctx,
+                `Failed to load ${target} after ${seconds}s${cause ? `: ${cause}` : ""}.`,
+                "error");
+            }
             return;
           }
+          // Still loading: the next pass polls /v1/models directly instead of
+          // repeating the full refresh; a transition re-arms the refresh.
+          // Continue immediately so one iteration never issues both the
+          // refresh GET and a poll GET back-to-back.
+          refresh = false;
+          continue;
         }
         // Keep the readiness wait referenced: an awaited load must not let a
         // headless process exit while its poll timer is still pending.
         await delay(Math.min(pollDelay, timeoutMs - elapsed()), undefined, { signal: requestSignal });
         if (!active() || expired()) break;
         const { models } = await fetchModels(server, request);
-        const phase = statusOf(models, base, id);
+        const phase = statusOf(models, base, id).phase;
         if (phase !== "loading") {
           // Transition seen: refresh the server state on the next pass.
           idlePolls = 0;
@@ -219,8 +304,14 @@ export function createLifecycle(
         (err.code === "auth" || err.code === "http");
       const seconds = (elapsed() / 1000).toFixed(1);
       const reason = err instanceof BasaltClientError ? err.code : "request error";
+      // A structured JSON failure may carry a sanitized server reason; keep
+      // the plain `(code)` shape whenever nothing safe is available.
+      const detail = failed && err instanceof BasaltClientError
+        ? sanitizeCause(err.detail)
+        : undefined;
       const message = failed ? "Failed to load" : "Could not confirm readiness of";
-      notify(ctx, `${message} ${target} after ${seconds}s (${reason}). Run /basalt refresh.`,
+      notify(ctx,
+        `${message} ${target} after ${seconds}s (${detail ? `${reason}: ${detail}` : reason}). Run /basalt refresh.`,
         failed ? "error" : "warning");
     }).finally(() => {
       stopProgress();
@@ -239,8 +330,22 @@ export function createLifecycle(
     watch(server: BasaltServerConfig, id: string, ctx: PiCommandContext) {
       void start(server, id, ctx, false);
     },
+    cancel(server: BasaltServerConfig, id: string): void {
+      const base = resolveBase(server, id);
+      const key = JSON.stringify([server.name, server.baseUrl, base]);
+      const job = jobs.get(key);
+      if (!job) return;
+      // Drop the job immediately so a new load can start while the aborted
+      // run settles quietly in the background; its notifications stay silent.
+      jobs.delete(key);
+      clearStatus(job.ctx, job.statusKey);
+      job.controller.abort();
+    },
     stop() {
-      for (const job of jobs.values()) job.controller.abort();
+      for (const job of jobs.values()) {
+        clearStatus(job.ctx, job.statusKey);
+        job.controller.abort();
+      }
       jobs.clear();
     },
   };

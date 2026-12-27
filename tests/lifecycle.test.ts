@@ -3,7 +3,11 @@ import { describe, it } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { createLifecycle } from "../src/lifecycle.ts";
 import { createRuntimeState, syncServer } from "../src/sync.ts";
-import type { BasaltServerConfig, PiCommandContext, PiExtensionAPI } from "../src/types.ts";
+import type {
+  BasaltServerConfig,
+  PiCommandContext,
+  PiExtensionAPI,
+} from "../src/types.ts";
 
 async function setup(
   fetchImpl: typeof fetch,
@@ -11,6 +15,8 @@ async function setup(
     pollIntervalMs?: number;
     progressThrottleMs?: number;
     server?: Partial<BasaltServerConfig>;
+    /** Provide a recording ui.setStatus so in-place progress can be asserted. */
+    withStatus?: boolean;
   } = {},
 ) {
   const state = createRuntimeState();
@@ -21,20 +27,34 @@ async function setup(
     ...options.server,
   };
   const notices: string[] = [];
+  const statusUpdates: Array<{ key: string; text: string | undefined }> = [];
   const pi = {
     registerProvider() {},
     unregisterProvider() {},
     registerCommand() {},
     on() {},
   } satisfies PiExtensionAPI;
-  const ctx = { ui: { notify(msg: string) { notices.push(msg); } } } as PiCommandContext;
+  const ui: {
+    notify(msg: string): void;
+    setStatus?: (key: string, text: string | undefined) => void;
+  } = {
+    notify(msg: string) {
+      notices.push(msg);
+    },
+  };
+  if (options.withStatus) {
+    ui.setStatus = (key, text) => {
+      statusUpdates.push({ key, text });
+    };
+  }
+  const ctx = { ui } as PiCommandContext;
   await syncServer(pi, server, state, { fetchImpl: async () => models("unloaded") });
   const lifecycle = createLifecycle(pi, state, {
     fetchImpl,
     pollIntervalMs: options.pollIntervalMs,
     progressThrottleMs: options.progressThrottleMs,
   });
-  return { lifecycle, state, server, ctx, notices };
+  return { lifecycle, state, server, ctx, notices, statusUpdates };
 }
 
 function models(value: string) {
@@ -103,6 +123,193 @@ describe("model lifecycle", () => {
     assert.doesNotMatch(notices.join(" "), /sensitive/);
   });
 
+  it("reports the failed model's server-side error as the load cause", async () => {
+    const { lifecycle, server, ctx, notices, statusUpdates } = await setup(
+      async (_, init) => {
+        if (init?.method === "POST") return Response.json({ status: "loading" });
+        return Response.json({ data: [
+          { id: "base", status: { value: "failed", error: "OOM" } },
+          { id: "adapter", parent: "base", status: { value: "failed", error: "OOM" } },
+          { id: "other", status: { value: "starting" } },
+        ] });
+      },
+      { withStatus: true },
+    );
+    await lifecycle.load(server, "base", ctx);
+    assert.equal(notices.length, 2);
+    assert.match(notices[1], /Failed to load "local\/base" after \d+\.\ds: OOM\./);
+    // The progress status key is cleared when the job fails.
+    assert.equal(statusUpdates[statusUpdates.length - 1]?.text, undefined);
+  });
+
+  it("includes the sanitized server reason of a structured load failure", async () => {
+    const { lifecycle, server, ctx, notices } = await setup(async () =>
+      Response.json({ error: { message: "model busy: GPU full" } }, { status: 409 }));
+    await lifecycle.load(server, "base", ctx);
+    assert.equal(notices.length, 2);
+    assert.match(notices[1], /Failed to load .* after \d+\.\ds \(http: model busy: GPU full\)/);
+  });
+
+  it("updates progress in place via setStatus without percent notices", async () => {
+    const percents = [10, 40, 70];
+    let healthCalls = 0;
+    let polls = 0;
+    const { lifecycle, server, ctx, notices, statusUpdates } = await setup(
+      async (url, init) => {
+        if (init?.method === "POST") return Response.json({ status: "loading" });
+        if (String(url).includes("/health")) {
+          const percent = percents[Math.min(healthCalls, percents.length - 1)];
+          healthCalls += 1;
+          return Response.json({ status: "loading", loading: true, percent });
+        }
+        polls += 1;
+        return models(polls >= 6 ? "loaded" : "unloaded");
+      },
+      { pollIntervalMs: 10, withStatus: true },
+    );
+    await lifecycle.load(server, "base", ctx);
+    // Progress never becomes a notification line when setStatus exists.
+    assert.equal(notices.some((n) => n.includes("%")), false);
+    assert.match(notices[0], /Loading/);
+    assert.match(notices[notices.length - 1], /Ready in/);
+    // In-place updates carry a strictly increasing percentage on a stable key.
+    assert.ok(statusUpdates.every((u) => u.key === 'basalt:load:["local","http://localhost","base"]'));
+    const shown = statusUpdates
+      .map((u) => u.text)
+      .filter((t): t is string => typeof t === "string")
+      .map((t) => Number(t.match(/Loading "local\/base"… (\d+)%$/)?.[1]));
+    assert.deepEqual(shown, [10, 40, 70]);
+    // The status key is cleared once the job is ready.
+    assert.equal(statusUpdates[statusUpdates.length - 1]?.text, undefined);
+  });
+
+  it("keeps load status keys distinct when the server URL changes mid-load", async () => {
+    const oldKey = 'basalt:load:["local","http://localhost","base"]';
+    const newKey = 'basalt:load:["local","http://new-host","base"]';
+    let oldFetchInFlight = false;
+    let newProgressSeen = false;
+    let newPolls = 0;
+    const { lifecycle, state, server, ctx, notices, statusUpdates } = await setup(
+      async (url, init) => {
+        const host = String(url);
+        if (host.includes("new-host")) {
+          if (init?.method === "POST") return Response.json({ status: "loading" });
+          if (host.includes("/health")) {
+            newProgressSeen = true;
+            return Response.json({ status: "loading", loading: true, percent: 40 });
+          }
+          newPolls += 1;
+          return models(newPolls >= 6 ? "loaded" : "unloaded");
+        }
+        // The old host answers slowly so the stale job is still in flight
+        // when the URL change and the new load begin.
+        if (init?.method === "POST") return Response.json({ status: "loading" });
+        if (host.includes("/health")) return Response.json({ percent: 10 });
+        oldFetchInFlight = true;
+        await delay(60);
+        oldFetchInFlight = false;
+        return models("unloaded");
+      },
+      { pollIntervalMs: 10, withStatus: true },
+    );
+    const newServer: BasaltServerConfig = { ...server, baseUrl: "http://new-host" };
+
+    const oldPending = lifecycle.load(server, "base", ctx);
+    // Wait until the stale job is mid-fetch against the old URL.
+    for (let i = 0; i < 400 && !oldFetchInFlight; i++) await delay(5);
+    assert.ok(oldFetchInFlight, "expected the old job to be fetching");
+
+    // The server URL changes while the old job is still in flight.
+    state.results.get(server.name)!.server = { ...server, baseUrl: "http://new-host" };
+    const newPending = lifecycle.load(newServer, "base", ctx);
+
+    // Wait until the new job reports progress under its own key.
+    for (let i = 0; i < 400 && !newProgressSeen; i++) await delay(5);
+    assert.ok(newProgressSeen, "expected the new job to report progress");
+
+    // The stale job settles silently; the new job reaches Ready.
+    await oldPending;
+    await newPending;
+
+    // The stale job never cleared the new job's indicator. A normally
+    // completing job clears its own key twice (once on Ready, once when the
+    // job settles); the stale job must not add a third clear to the new key.
+    const newKeyClears = statusUpdates.filter(
+      (u) => u.key === newKey && u.text === undefined,
+    );
+    assert.equal(newKeyClears.length, 2);
+    assert.equal(statusUpdates[statusUpdates.length - 1]?.key, newKey);
+    assert.equal(statusUpdates[statusUpdates.length - 1]?.text, undefined);
+    // The new job showed in-place progress under its own key.
+    assert.ok(statusUpdates.some(
+      (u) => u.key === newKey && typeof u.text === "string",
+    ));
+    // The stale job cleared its own distinct key instead.
+    assert.ok(statusUpdates.some(
+      (u) => u.key === oldKey && u.text === undefined,
+    ));
+    assert.ok(notices.some((n) => /Ready in/.test(n)));
+  });
+
+  it("cancels a running load silently and clears its progress status", async () => {
+    let signal: AbortSignal | undefined;
+    const { lifecycle, server, ctx, notices, statusUpdates } = await setup(
+      async (url, init) => {
+        signal = init?.signal ?? undefined;
+        if (init?.method === "POST") return Response.json({ status: "loading" });
+        if (String(url).includes("/health")) return Response.json({ percent: 25 });
+        return models("unloaded");
+      },
+      { pollIntervalMs: 10, withStatus: true },
+    );
+    const pending = lifecycle.load(server, "base", ctx);
+    // Wait until the job reported some in-place progress.
+    for (let i = 0; i < 200 && statusUpdates.length === 0; i++) await delay(5);
+    assert.ok(statusUpdates.length > 0, "expected in-place progress updates");
+    assert.equal(statusUpdates[0]?.text, 'Loading "local/base"… 25%');
+    lifecycle.cancel(server, "base");
+    // Cancelling again, or a job that does not exist, stays safe.
+    lifecycle.cancel(server, "base");
+    lifecycle.cancel(server, "missing-model");
+    await pending;
+    // Only the initial Loading notice: no Ready, failure or deadline warning.
+    assert.equal(notices.length, 1);
+    assert.match(notices[0], /Loading/);
+    assert.equal(lifecycle.isRunning(server, "base"), false);
+    assert.ok(signal?.aborted);
+    // The progress status key was cleared for the cancelled job.
+    assert.equal(statusUpdates[statusUpdates.length - 1]?.text, undefined);
+  });
+
+  it("starts a new load after cancel while the old job is still settling", async () => {
+    let postCount = 0;
+    const { lifecycle, server, ctx, notices } = await setup(async (_, init) => {
+      if (init?.method === "POST") {
+        postCount += 1;
+        if (postCount === 1) {
+          // The first load hangs until the cancel aborts it.
+          await delay(5000, undefined, { signal: init.signal ?? undefined });
+        }
+        return Response.json({ status: "loaded" });
+      }
+      return models("loaded");
+    });
+    const first = lifecycle.load(server, "base", ctx);
+    // Let the first POST get in flight before cancelling.
+    for (let i = 0; i < 100 && postCount === 0; i++) await delay(5);
+    assert.equal(postCount, 1);
+    lifecycle.cancel(server, "base");
+    const second = lifecycle.load(server, "base", ctx);
+    await Promise.all([first, second]);
+    // The cancelled load stays silent; the new load reaches Ready.
+    assert.equal(postCount, 2);
+    assert.equal(notices.length, 3);
+    assert.match(notices[0], /Loading/);
+    assert.match(notices[1], /Loading/);
+    assert.match(notices[2], /Ready in/);
+    assert.equal(lifecycle.isRunning(server, "base"), false);
+  });
+
   it("treats a readiness deadline as uncertain and honors the dedicated timeout", async () => {
     const { lifecycle, server, ctx, notices } = await setup(
       async (_, init) => {
@@ -130,10 +337,9 @@ describe("model lifecycle", () => {
       { pollIntervalMs: 20, server: { loadTimeoutMs: 600 } },
     );
     await lifecycle.load(server, "base", ctx);
-    // An explicit iteration performs a refresh GET plus a poll GET, so the
-    // intervals alternate (poll delay, ~0ms, next poll delay, ...).
-    const delays = pollTimes.slice(1).filter((_, i) => i % 2 === 0)
-      .map((t, i) => t - pollTimes.filter((_, j) => j % 2 === 0)[i]);
+    // One readiness GET per iteration while the model stays loading, so the
+    // consecutive poll intervals are exactly the adaptive backoff delays.
+    const delays = pollTimes.slice(1).map((t, i) => t - pollTimes[i]);
     assert.ok(delays.length >= 3, `expected several poll delays, got ${delays.length}`);
     // The backoff must grow (20 -> 40 -> 80 ...) until the deadline clamps it.
     for (let i = 1; i < delays.length - 1; i++) {
@@ -156,7 +362,7 @@ describe("model lifecycle", () => {
           return Response.json({ status: "loading", loading: true, loaded: false, percent });
         }
         polls += 1;
-        return models(polls >= 9 ? "loaded" : "unloaded");
+        return models(polls >= 6 ? "loaded" : "unloaded");
       },
       { pollIntervalMs: 20, progressThrottleMs: 5 },
     );
@@ -211,7 +417,7 @@ describe("model lifecycle", () => {
           return Response.json({ status: "loading", loading: true, loaded: false, percent });
         }
         polls += 1;
-        return models(polls >= 10 ? "loaded" : "unloaded");
+        return models(polls >= 6 ? "loaded" : "unloaded");
       },
       { pollIntervalMs: 20, progressThrottleMs: 5 },
     );
@@ -389,6 +595,116 @@ describe("model lifecycle", () => {
     assert.equal(gets, 0);
     assert.equal(notices.length, 2);
     assert.match(notices[1], /Could not confirm readiness .* \(timeout\)/);
+  });
+
+  it("never issues two /v1/models GETs in one poll iteration", async () => {
+    const getModelStarts: number[] = [];
+    const { lifecycle, server, ctx, notices } = await setup(
+      async (url, init) => {
+        if (init?.method === "POST") return Response.json({ status: "loaded" });
+        if (String(url).includes("/health")) return Response.json({});
+        if (String(url).includes("/v1/models")) getModelStarts.push(performance.now());
+        return models("unloaded");
+      },
+      { pollIntervalMs: 20, server: { loadTimeoutMs: 400 } },
+    );
+    await lifecycle.load(server, "base", ctx);
+    // The loading refresh sync and every readiness poll hit /v1/models. No
+    // iteration may issue both back-to-back: every consecutive GET start gap
+    // must be at least the poll interval (minus scheduler tolerance), not
+    // just the adaptive backoff delays between polls.
+    assert.ok(
+      getModelStarts.length >= 3,
+      `expected several /v1/models GETs, got ${getModelStarts.length}`,
+    );
+    for (let i = 1; i < getModelStarts.length; i++) {
+      const gap = getModelStarts[i] - getModelStarts[i - 1];
+      assert.ok(
+        gap >= 15,
+        `back-to-back /v1/models GETs detected: gap ${gap.toFixed(1)}ms < pollIntervalMs (20ms)`,
+      );
+    }
+    assert.match(notices[1], /Could not confirm readiness/);
+  });
+
+  it("keeps cancel and stop working when the host setStatus throws", async () => {
+    const signals: Array<AbortSignal | undefined> = [];
+    const { lifecycle, server, ctx } = await setup(
+      async (_, init) => {
+        signals.push(init?.signal ?? undefined);
+        if (init?.method === "POST") {
+          await delay(5000, undefined, { signal: init.signal ?? undefined });
+        }
+        return models("unloaded");
+      },
+      { pollIntervalMs: 10 },
+    );
+    // A broken host status line must never break the job lifecycle.
+    ctx.ui.setStatus = () => {
+      throw new Error("setStatus is broken");
+    };
+
+    // cancel() still drops the job and aborts it.
+    const first = lifecycle.load(server, "base", ctx);
+    for (let i = 0; i < 100 && signals.length === 0; i++) await delay(5);
+    assert.equal(signals.length, 1);
+    lifecycle.cancel(server, "base");
+    await first;
+    assert.equal(lifecycle.isRunning(server, "base"), false);
+    assert.ok(signals[0]?.aborted, "cancel still aborts the job");
+
+    // stop() still drops and aborts every remaining job.
+    const second = lifecycle.load(server, "base", ctx);
+    for (let i = 0; i < 100 && signals.length < 2; i++) await delay(5);
+    assert.equal(signals.length, 2);
+    lifecycle.stop();
+    await second;
+    assert.equal(lifecycle.isRunning(server, "base"), false);
+    assert.ok(signals[1]?.aborted, "stop still aborts the job");
+  });
+
+  it("never lets a settling cancelled job clear a newer job's status", async () => {
+    let ready = false;
+    const { lifecycle, server, ctx, notices, statusUpdates } = await setup(
+      async (url, init) => {
+        if (init?.method === "POST") return Response.json({ status: "loading" });
+        if (String(url).includes("/health")) return Response.json({ percent: 25 });
+        return models(ready ? "loaded" : "unloaded");
+      },
+      { pollIntervalMs: 10, withStatus: true },
+    );
+    // The first job reaches in-place progress while it keeps polling.
+    const first = lifecycle.load(server, "base", ctx);
+    for (let i = 0; i < 200 && !statusUpdates.some((u) => typeof u.text === "string"); i++) {
+      await delay(5);
+    }
+    assert.ok(
+      statusUpdates.some((u) => u.text === 'Loading "local/base"… 25%'),
+      "expected in-place progress for the first job",
+    );
+    lifecycle.cancel(server, "base");
+    // A new load starts immediately; only then may the server report ready.
+    ready = true;
+    const second = lifecycle.load(server, "base", ctx);
+    await Promise.all([first, second]);
+
+    assert.equal(lifecycle.isRunning(server, "base"), false);
+    // The cancelled job stays silent; the new job loads and reaches Ready.
+    assert.equal(notices.length, 3);
+    assert.match(notices[0], /Loading/);
+    assert.match(notices[1], /Loading/);
+    assert.match(notices[2], /Ready in \d+\.\ds/);
+    // Status clears break down as: one from cancel() and two from the new
+    // job settling (its Ready transition and its final finally block — both
+    // legitimately owned by the new job). A settling cancelled job must
+    // never add a fourth clear, which would wipe the newer job's status.
+    const clears = statusUpdates.filter((u) => u.text === undefined);
+    assert.equal(
+      clears.length,
+      3,
+      `unexpected status clears: ${JSON.stringify(statusUpdates)}`,
+    );
+    assert.equal(statusUpdates[statusUpdates.length - 1]?.text, undefined);
   });
 });
 

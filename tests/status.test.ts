@@ -35,6 +35,7 @@ function setup(loadOnSelect?: BasaltServerConfig["loadOnSelect"], status = "unlo
     isRunning(server, base) { return base === "base" && running.has(server.baseUrl); },
     async load(_, id) { calls.push("load " + id); },
     watch(_, id) { calls.push("watch " + id); },
+    cancel() {},
     stop() { calls.push("stop"); },
   });
   monitor.install();
