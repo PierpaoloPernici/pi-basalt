@@ -7,7 +7,7 @@
   "license": "LicenseRef-MITNC-1.0",
   "repository": {
     "type": "git",
-    "url": "https://github.com/PierpaoloPernici/pi-basalt.git"
+    "url": "git+https://github.com/PierpaoloPernici/pi-basalt.git"
   },
   "bugs": {
     "url": "https://github.com/PierpaoloPernici/pi-basalt/issues"
