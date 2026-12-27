@@ -10,8 +10,10 @@ import {
   readConfigFile,
   upsertServer,
 } from "./config.ts";
-import { formatProviderId } from "./mapper.ts";
+import { formatProviderId, mapBasaltModelForDetails } from "./mapper.ts";
+import { redactSecrets, sanitizeText } from "./sanitize.ts";
 import {
+  forgetServerState,
   recordSyncFailure,
   removeAndUnregisterServer,
   syncAllServers,
@@ -23,6 +25,7 @@ import type {
   BasaltHealthResponse,
   BasaltRuntimeState,
   BasaltServerConfig,
+  MappedBasaltModel,
   PiCommandContext,
   PiExtensionAPI,
   ServerSyncResult,
@@ -89,11 +92,12 @@ async function selectAction(ctx: PiCommandContext, state: BasaltRuntimeState) {
 const USAGE_TEXT = [
   "Usage: /basalt [subcommand]",
   "  list                 Show configured servers and discovered models (fast)",
-  "  status               Show servers, models and GPU metrics",
+  "  status [server]      Show servers, models and GPU metrics",
   "  ping                 Probe server health and latency",
   "  doctor               Run read-only configuration diagnostics",
   "  use [server/model]   Switch the active session model",
-  "  refresh              Re-sync all servers and update Pi providers",
+  "  info <model>         Show full details of a model",
+  "  refresh [server]     Re-sync servers and update Pi providers",
   "  add                  Interactive wizard to add a Basalt server",
   "  edit [name]          Edit an existing Basalt server",
   "  remove [name]        Remove a server and unregister its provider",
@@ -135,7 +139,7 @@ function scrubSecret(message: string, secret: string | undefined): string {
   if (!trimmed || isSecretReference(trimmed)) {
     return message;
   }
-  return message.split(trimmed).join("[REDACTED]");
+  return redactSecrets(message, [trimmed]);
 }
 
 function errorMessage(err: unknown): string {
@@ -209,8 +213,58 @@ async function handleRefresh(
   pi: PiExtensionAPI,
   state: BasaltRuntimeState,
   ctx: PiCommandContext,
+  rest: string,
   options?: BasaltCommandOptions,
 ): Promise<void> {
+  const target = rest.trim();
+  if (target) {
+    // Targeted refresh: resolve the server from a fresh config view so a
+    // recently edited or removed entry is honored before any request goes out.
+    const config = loadConfig({
+      globalPath: options?.globalPath,
+      projectPath: options?.projectPath,
+      env: options?.env,
+    });
+    const server = config.servers.find((s) => s.name === target);
+    if (!server) {
+      // Gone from the fresh config (removed or never configured): drop any
+      // stale runtime state so a removed server cannot keep a provider,
+      // result or pending sync token alive. No network calls.
+      const cleaned = forgetServerState(pi, state, target);
+      notify(ctx,
+        cleaned
+          ? `Server "${target}" was not found. Its stale provider and runtime state were cleaned.`
+          : `Server "${target}" was not found.`,
+        "error",
+      );
+      if (cleaned) options?.onRefresh?.();
+      return;
+    }
+    if (server.enabled === false) {
+      // Disabled servers are never refreshed; clean their stale state too
+      // so an unregister/disable does not leave a live provider behind.
+      const cleaned = forgetServerState(pi, state, target);
+      notify(ctx,
+        cleaned
+          ? `Server "${target}" is disabled. Its stale provider and runtime state were cleaned.`
+          : `Server "${target}" is disabled.`,
+        "warning",
+      );
+      if (cleaned) options?.onRefresh?.();
+      return;
+    }
+    const previous = new Map(state.results);
+    const result = await syncServer(pi, server, state, {
+      env: options?.env,
+      fetchImpl: options?.fetchImpl,
+      signal: options?.signal,
+    });
+    options?.onRefresh?.();
+    const summary = summarizeRefresh([result], previous);
+    notify(ctx, summary.message, summary.level);
+    return;
+  }
+
   const previous = new Map(state.results);
   const results = await syncAllServers(pi, state, {
     globalPath: options?.globalPath,
@@ -305,26 +359,21 @@ function formatProbeErrorText(err: unknown): string {
 }
 
 /**
- * Sanitizes a value echoed from a server response or config into one line:
- * non-strings become empty, runs of control characters (including newlines
- * and tabs) collapse to a single space, and the result is capped at 80
- * characters. Never throws.
+ * Echo cap for server-supplied or config-derived text in diagnostics: long
+ * values are capped so one field can never flood a notification line.
  */
-function sanitizeEchoText(value: unknown): string {
-  if (typeof value !== "string") return "";
-  return value.replace(/[\x00-\x1f\x7f]+/g, " ").trim().slice(0, 80);
-}
+const ECHO_MAX_LENGTH = 80;
 
 function formatPingLine(server: BasaltServerConfig, probe: HealthProbeResult): string {
   // Malformed /health bodies must never throw: anything non-object is empty.
   const health: BasaltHealthResponse =
     typeof probe.health === "object" && probe.health !== null ? probe.health : {};
   const parts: string[] = [];
-  const status = sanitizeEchoText(health.status);
+  const status = sanitizeText(health.status, ECHO_MAX_LENGTH);
   // A successful probe is "ok" unless the server reports a different status.
   parts.push(status.length > 0 ? status : "ok");
   parts.push(`${probe.latencyMs}ms`);
-  const model = sanitizeEchoText(health.model);
+  const model = sanitizeText(health.model, ECHO_MAX_LENGTH);
   if (model.length > 0) {
     parts.push(`model ${model}`);
   }
@@ -522,7 +571,7 @@ async function handleDoctor(
 
     for (let index = 0; index < servers.length; index++) {
       const server = servers[index];
-      const name = sanitizeEchoText(server.name);
+      const name = sanitizeText(server.name, ECHO_MAX_LENGTH);
       const origin = projectNames.has(server.name)
         ? "project"
         : globalNames.has(server.name)
@@ -540,7 +589,7 @@ async function handleDoctor(
         const status = describeSecretStatus(headerValue, env);
         if (status.unresolved) failed = true;
         credentialParts.push(
-          `header "${sanitizeEchoText(headerName)}" ${status.text}`,
+          `header "${sanitizeText(headerName, ECHO_MAX_LENGTH)}" ${status.text}`,
         );
       }
       lines.push(
@@ -567,10 +616,11 @@ async function handleDoctor(
           failed = true;
           detailParts.push(`health ${formatProbeErrorText(probe.error)}`);
         } else {
-          const status = sanitizeEchoText(
+          const status = sanitizeText(
             typeof probe.health === "object" && probe.health !== null
               ? probe.health.status
               : undefined,
+            ECHO_MAX_LENGTH,
           );
           detailParts.push(`health ${status.length > 0 ? status : "ok"} · ${probe.latencyMs}ms`);
           // ok/loading/starting are healthy states; anything else fails.
@@ -674,10 +724,68 @@ async function collectServerStatusExtras(
 async function handleStatus(
   state: BasaltRuntimeState,
   ctx: PiCommandContext,
+  rest: string,
   options: CommandRuntime,
 ): Promise<void> {
+  const current = ctx.model;
+  const target = rest.trim();
+  if (target) {
+    // Resolve the target against a fresh config view first: a server
+    // disabled in config must never render stale state or suggest a refresh
+    // that would refuse to run. An unreadable config cannot confirm
+    // anything and simply leaves the target unresolved.
+    let configured: BasaltServerConfig | undefined;
+    try {
+      const config = loadConfig({
+        globalPath: options.globalPath,
+        projectPath: options.projectPath,
+        env: options.env,
+      });
+      configured = config.servers.find((s) => s.name === target);
+    } catch {
+      // An unreadable config cannot confirm the name; report it as unknown.
+    }
+
+    const result = state.results.get(target);
+    if (configured?.enabled === false || result?.server.enabled === false) {
+      // Disabled servers are never synced: no metrics, no refresh hint.
+      notify(ctx, `Server "${target}" is disabled.`, "warning");
+      return;
+    }
+    if (result) {
+      // Targeted status: a shallow state view with only this server, so
+      // metrics are fetched for the target alone.
+      const scoped: BasaltRuntimeState = {
+        ...state,
+        results: new Map([[target, result]]),
+      };
+      const extras = await collectServerStatusExtras(scoped, options);
+      notify(ctx, formatServerList(scoped, extras, {
+        colors: formatColorsEnabled(ctx),
+        width: terminalColumns(),
+        current,
+      }), "info");
+      return;
+    }
+    // Not synced yet: distinguish a configured server from an unknown name
+    // without issuing any metrics request.
+    if (configured) {
+      notify(ctx,
+        `Server "${target}" has not been synced yet. Run /basalt refresh ${target}.`,
+        "warning",
+      );
+    } else {
+      notify(ctx, `Server "${target}" was not found.`, "error");
+    }
+    return;
+  }
+
   const extras = await collectServerStatusExtras(state, options);
-  notify(ctx, formatServerList(state, extras, { colors: formatColorsEnabled(ctx), width: terminalColumns() }), "info");
+  notify(ctx, formatServerList(state, extras, {
+    colors: formatColorsEnabled(ctx),
+    width: terminalColumns(),
+    current,
+  }), "info");
 }
 
 async function handleAdd(
@@ -856,12 +964,28 @@ async function handleEdit(
 
   let name = rawName.trim();
   if (!name) {
+    // Same rules as the completions and the named form: a project-only server
+    // cannot be edited here (the global write would not override it), so the
+    // picker never offers one. State-only/env-fallback servers stay editable.
+    const globalFile = readConfigFile(
+      options?.globalPath ?? DEFAULT_GLOBAL_CONFIG_PATH,
+    );
+    const projectFile = readConfigFile(
+      options?.projectPath ?? getProjectConfigPath(),
+    );
+    const globalNames = new Set(
+      (globalFile?.servers ?? []).map((s) => s.name),
+    );
+    const projectNames = new Set(
+      (projectFile?.servers ?? []).map((s) => s.name),
+    );
     const names = Array.from(
       new Set([
         ...config.servers.map((s) => s.name),
         ...state.results.keys(),
       ]),
-    );
+    ).filter((candidate) =>
+      !(projectNames.has(candidate) && !globalNames.has(candidate)));
     if (names.length === 0) {
       notify(ctx, "No Basalt servers configured to edit.", "info");
       return;
@@ -1095,22 +1219,27 @@ async function handleRemove(
       notify(ctx, "Usage: /basalt remove <name>", "error");
       return;
     }
-    const config = loadConfig({
-      globalPath: options?.globalPath,
-      projectPath: options?.projectPath,
-      env: options?.env,
-    });
-    const names = Array.from(
-      new Set([
-        ...config.servers.map((s) => s.name),
-        ...state.results.keys(),
-      ]),
-    );
-    if (names.length === 0) {
-      notify(ctx, "No Basalt servers configured to remove.", "info");
+    // Removal only touches the global config, so the picker offers exactly
+    // its servers: project-only, env-fallback and state-only names would all
+    // be refused after selection and must never reach the picker.
+    let globalNames: string[] = [];
+    try {
+      globalNames = (
+        readConfigFile(options?.globalPath ?? DEFAULT_GLOBAL_CONFIG_PATH)
+          ?.servers ?? []
+      ).map((s) => s.name);
+    } catch {
+      // An unreadable global config offers nothing removable.
+      globalNames = [];
+    }
+    if (globalNames.length === 0) {
+      notify(ctx,
+        `No removable Basalt servers. /basalt remove only manages servers defined in the global config (${options?.globalPath ?? DEFAULT_GLOBAL_CONFIG_PATH}).`,
+        "info",
+      );
       return;
     }
-    const picked = await ctx.ui.select("Remove Basalt server", names);
+    const picked = await ctx.ui.select("Remove Basalt server", globalNames);
     if (!picked) {
       notify(ctx, "Remove server canceled.", "info");
       return;
@@ -1142,6 +1271,10 @@ async function handleRemove(
       );
       return;
     }
+    // Not defined in any config: there is nothing to remove, and an unknown
+    // name must never reach the confirmation prompt.
+    notify(ctx, `Server "${name}" was not found.`, "error");
+    return;
   }
 
   const confirmed = await ctx.ui.confirm(`Remove Basalt server "${name}"?`);
@@ -1316,6 +1449,93 @@ async function handleUse(
   await activateModel(pi, ctx, target);
 }
 
+/**
+ * Finds a failed model (a `skippedFailed` row) by id and maps it for
+ * display. The stored row is already normalized and redacted by the sync
+ * pipeline: it is only mapped here, never mutated or redacted again.
+ */
+function findFailedModelDetails(
+  result: ServerSyncResult,
+  modelId: string,
+): MappedBasaltModel | undefined {
+  const row = result.skippedFailed.find((r) => r.id === modelId);
+  if (!row) return undefined;
+  return mapBasaltModelForDetails(row, result.server) ?? undefined;
+}
+
+async function handleInfo(
+  state: BasaltRuntimeState,
+  ctx: PiCommandContext,
+  rawTarget: string,
+): Promise<void> {
+  const target = rawTarget.trim();
+  if (!target) {
+    // Non-interactive by design: never fall back to the picker here.
+    notify(ctx, "Usage: /basalt info <server/model>", "error");
+    return;
+  }
+
+  // info resolves on its own: unlike the lifecycle actions it never opens a
+  // picker, even in TUI mode. A server/model pair matches by config.id or
+  // raw.id; a bare id must be unique across all servers. Failed models live
+  // in skippedFailed rather than models and match by their row id as well.
+  const slashIdx = target.indexOf("/");
+  if (slashIdx > 0) {
+    const serverName = target.slice(0, slashIdx);
+    const modelId = target.slice(slashIdx + 1);
+    const result = state.results.get(serverName);
+    if (result) {
+      const model = result.models.find(
+        (m) => m.config.id === modelId || m.raw.id === modelId,
+      );
+      if (model) {
+        notify(ctx, formatModelDetails(result.server, model), "info");
+        return;
+      }
+      const failedModel = findFailedModelDetails(result, modelId);
+      if (failedModel) {
+        notify(ctx, formatModelDetails(result.server, failedModel), "info");
+        return;
+      }
+      notify(ctx,
+        `Model "${serverName}/${modelId}" not found. Run /basalt list or /basalt refresh.`,
+        "error",
+      );
+      return;
+    }
+    // An unknown server prefix falls through to the bare-id search below.
+  }
+
+  const matches: Array<{ server: BasaltServerConfig; model: MappedBasaltModel }> = [];
+  for (const result of state.results.values()) {
+    for (const model of result.models) {
+      if (model.config.id === target || model.raw.id === target) {
+        matches.push({ server: result.server, model });
+      }
+    }
+    const failedModel = findFailedModelDetails(result, target);
+    if (failedModel) {
+      matches.push({ server: result.server, model: failedModel });
+    }
+  }
+  if (matches.length === 1) {
+    const only = matches[0];
+    notify(ctx, formatModelDetails(only.server, only.model), "info");
+    return;
+  }
+  if (matches.length > 1) {
+    notify(ctx,
+      `Model "${target}" exists on multiple servers. Specify server/model.`,
+      "error",
+    );
+    return;
+  }
+  notify(ctx,
+    `Model "${target}" not found. Run /basalt list or /basalt refresh.`,
+    "error",
+  );
+}
+
 async function handleBrowse(
   pi: PiExtensionAPI,
   state: BasaltRuntimeState,
@@ -1325,7 +1545,11 @@ async function handleBrowse(
   if (ctx.mode && ctx.mode !== "tui") {
     notify(
       ctx,
-      formatModelCatalog(state, { colors: formatColorsEnabled(ctx), width: terminalColumns() }),
+      formatModelCatalog(state, {
+        colors: formatColorsEnabled(ctx),
+        width: terminalColumns(),
+        current: ctx.model,
+      }),
       "info",
     );
     return;
@@ -1394,6 +1618,45 @@ async function handleBrowse(
   }
 }
 
+/**
+ * Compares two base URLs by their normalized form. Unparseable URLs never
+ * compare equal, so a reconfigured or malformed entry is treated as changed.
+ */
+function sameNormalizedBaseUrl(a: string, b: string): boolean {
+  try {
+    return normalizeBaseUrl(a) === normalizeBaseUrl(b);
+  } catch {
+    return false;
+  }
+}
+
+/** True when the last sync result for `name` already belongs to `freshServer`'s configuration. */
+function resultBelongsToBaseUrl(
+  state: BasaltRuntimeState,
+  name: string,
+  freshBaseUrl: string,
+): boolean {
+  const result = state.results.get(name);
+  return result !== undefined
+    && sameNormalizedBaseUrl(result.server.baseUrl, freshBaseUrl);
+}
+
+/**
+ * True when a pending sync token exists for `name` and its recorded base URL
+ * matches `freshBaseUrl`. A token without a recorded URL is treated as
+ * stale/unowned, never as belonging to the fresh configuration.
+ */
+function pendingSyncBelongsToBaseUrl(
+  state: BasaltRuntimeState,
+  name: string,
+  freshBaseUrl: string,
+): boolean {
+  if (state.syncTokens?.get(name) === undefined) return false;
+  const baseUrl = state.syncTokenBaseUrls?.get(name);
+  return baseUrl !== undefined
+    && sameNormalizedBaseUrl(baseUrl, freshBaseUrl);
+}
+
 async function handleModelLifecycle(
   pi: PiExtensionAPI,
   state: BasaltRuntimeState,
@@ -1410,6 +1673,10 @@ async function handleModelLifecycle(
     return;
   }
 
+  // Cancel any stale load monitor (explicit or passive) before unloading so
+  // it can never announce Ready/Failed/deadline for a model being removed.
+  options.lifecycle.cancel(target.server, target.modelId);
+
   try {
     await unloadModel(target.server, target.modelId, {
       env: options.env,
@@ -1425,14 +1692,83 @@ async function handleModelLifecycle(
     return;
   }
 
-  const refreshed = await syncServer(pi, target.server, state, {
+  const unloadedTarget = `"${target.server.name}/${target.modelId}"`;
+
+  // The config may have changed while the unload POST was in flight (the
+  // server disabled, removed or re-pointed). Validate the original target
+  // against a fresh config view before any sync, so the post-unload refresh
+  // can never re-register a stale or disabled provider.
+  let freshServer: BasaltServerConfig | undefined;
+  try {
+    const config = loadConfig({
+      globalPath: options.globalPath,
+      projectPath: options.projectPath,
+      env: options.env,
+    });
+    freshServer = config.servers.find((s) => s.name === target.server.name);
+  } catch {
+    // Unreadable/invalid config: never sync stale state. loadConfig errors
+    // contain paths and field names, never credential values.
+    notify(ctx,
+      `Unloaded ${unloadedTarget}, but the refresh was skipped: the configuration could not be loaded.`,
+      "warning",
+    );
+    return;
+  }
+
+  if (!freshServer || freshServer.enabled === false) {
+    // Removed or disabled mid-unload: drop the stale state instead of
+    // syncing it back into the runtime and Pi providers.
+    const cleaned = forgetServerState(pi, state, target.server.name);
+    if (cleaned) options.onRefresh?.();
+    notify(ctx,
+      freshServer
+        ? `Unloaded ${unloadedTarget}. Server "${target.server.name}" is disabled; the refresh was skipped.`
+        : `Unloaded ${unloadedTarget}. Server "${target.server.name}" is no longer configured; the refresh was skipped.`,
+      "info",
+    );
+    return;
+  }
+
+  if (!sameNormalizedBaseUrl(freshServer.baseUrl, target.server.baseUrl)) {
+    // Reconfigured mid-unload: the stale target must not be synced. A refresh
+    // may already have registered the fresh configuration while the unload
+    // was in flight; then everything (provider, signature, result and pending
+    // sync token) belongs to the new config and must be preserved. Otherwise
+    // clean the stale state, keeping a pending sync token that already
+    // belongs to the fresh configuration.
+    const freshBaseUrl = freshServer.baseUrl;
+    if (resultBelongsToBaseUrl(state, target.server.name, freshBaseUrl)) {
+      notify(ctx,
+        `Unloaded ${unloadedTarget}. The configuration of "${target.server.name}" changed; run /basalt refresh ${target.server.name} to see the updated state.`,
+        "info",
+      );
+      return;
+    }
+    const preserveSyncToken = pendingSyncBelongsToBaseUrl(
+      state,
+      target.server.name,
+      freshBaseUrl,
+    );
+    const cleaned = forgetServerState(pi, state, target.server.name, {
+      preserveSyncToken,
+    });
+    if (cleaned) options.onRefresh?.();
+    notify(ctx,
+      `Unloaded ${unloadedTarget}. The configuration of "${target.server.name}" changed; run /basalt refresh ${target.server.name} to see the updated state.`,
+      "info",
+    );
+    return;
+  }
+
+  // Still valid: refresh with the fresh config server, never the stale one.
+  const refreshed = await syncServer(pi, freshServer, state, {
     env: options?.env,
     fetchImpl: options?.fetchImpl,
     signal: options?.signal,
   });
   options.onRefresh?.();
 
-  const unloadedTarget = `"${target.server.name}/${target.modelId}"`;
   if (refreshed.superseded || refreshed.aborted) {
     notify(ctx,
       refreshed.aborted
@@ -1495,12 +1831,16 @@ export async function dispatchBasaltCommand(
       // `list` is the compact catalog and stays fast: no network requests.
       notify(
         ctx,
-        formatModelCatalog(state, { colors: formatColorsEnabled(ctx), width: terminalColumns() }),
+        formatModelCatalog(state, {
+          colors: formatColorsEnabled(ctx),
+          width: terminalColumns(),
+          current: ctx.model,
+        }),
         "info",
       );
       return;
     case "status":
-      await handleStatus(state, ctx, options);
+      await handleStatus(state, ctx, rest, options);
       return;
     case "ping":
       await handlePing(state, ctx, options);
@@ -1511,8 +1851,11 @@ export async function dispatchBasaltCommand(
     case "use":
       await handleUse(pi, state, ctx, rest);
       return;
+    case "info":
+      await handleInfo(state, ctx, rest);
+      return;
     case "refresh":
-      await handleRefresh(pi, state, ctx, options);
+      await handleRefresh(pi, state, ctx, rest, options);
       return;
     case "add":
       await handleAdd(pi, state, ctx, options);

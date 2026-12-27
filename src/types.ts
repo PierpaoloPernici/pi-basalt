@@ -231,6 +231,8 @@ export interface ServerSyncResult {
 
 export interface BasaltRuntimeState {
   syncTokens?: Map<string, symbol>;
+  /** Base URL each pending sync token belongs to; an entry missing here means stale/unowned. */
+  syncTokenBaseUrls?: Map<string, string>;
   /** Last registered configuration digest (SHA-256) per provider ID, to skip unchanged re-registration. */
   providerSignatures?: Map<string, string>;
   results: Map<string, ServerSyncResult>;

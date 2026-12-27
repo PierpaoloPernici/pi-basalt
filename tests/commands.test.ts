@@ -7,6 +7,7 @@ import { formatServerList, registerBasaltCommand } from "../src/commands.ts";
 import { createRuntimeState, syncServer } from "../src/sync.ts";
 import type {
   BasaltRuntimeState,
+  BasaltServerConfig,
   MappedBasaltModel,
   PiArgumentCompletion,
   PiCommandContext,
@@ -81,6 +82,7 @@ interface MockCtxOptions {
   selects?: (string | undefined)[];
   confirms?: boolean[];
   modelRegistry?: PiModelRegistry;
+  model?: { provider: string; id: string };
 }
 
 function createMockCtx(options: MockCtxOptions = {}) {
@@ -95,6 +97,7 @@ function createMockCtx(options: MockCtxOptions = {}) {
 
   const ctx: PiCommandContext = {
     mode: options.mode ?? "tui",
+    ...(options.model ? { model: options.model } : {}),
     ...(options.modelRegistry ? { modelRegistry: options.modelRegistry } : {}),
     ui: {
       notify(msg, level) {
@@ -127,6 +130,20 @@ function createMockCtx(options: MockCtxOptions = {}) {
     selectPrompts,
     confirmPrompts,
   };
+}
+
+function hasLoneSurrogate(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = text.charCodeAt(i + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
+      i += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -290,7 +307,7 @@ describe("formatServerList", () => {
 });
 
 describe("registerBasaltCommand", () => {
-  it("wires getArgumentCompletions for subcommands, sorted load models, and remove servers", () => {
+  it("wires getArgumentCompletions for subcommands, sorted load/info models, and remove servers", () => {
     const { globalPath, projectPath } = createTempPaths();
     fs.writeFileSync(
       globalPath,
@@ -332,6 +349,7 @@ describe("registerBasaltCommand", () => {
     assert.ok(subCompletions.some((c) => c.value === "edit"));
     assert.ok(subCompletions.some((c) => c.value === "load"));
     assert.ok(subCompletions.some((c) => c.value === "unload"));
+    assert.ok(subCompletions.some((c) => c.value === "info"));
 
     const loadCompletions = mockPi.getArgumentCompletions("load ");
     assert.deepEqual(
@@ -339,10 +357,18 @@ describe("registerBasaltCommand", () => {
       ["load local/cold-model", "load local/already-loaded"],
     );
 
+    const infoCompletions = mockPi.getArgumentCompletions("info ");
+    assert.deepEqual(
+      infoCompletions.map((c) => c.value),
+      ["info local/already-loaded", "info local/cold-model"],
+    );
+
+    // remove mirrors handleRemove: only servers defined in the global config
+    // are removable, so the state-only "local" entry is not suggested.
     const removeCompletions = mockPi.getArgumentCompletions("remove ");
     assert.deepEqual(
       removeCompletions.map((c) => c.value).sort(),
-      ["remove local", "remove remote"],
+      ["remove remote"],
     );
   });
 
@@ -1095,6 +1121,11 @@ describe("registerBasaltCommand", () => {
 
   it("handles /basalt load server/model and /basalt unload model", async () => {
     const { globalPath, projectPath } = createTempPaths();
+    // The unload flow validates the target against the fresh config before
+    // refreshing, so the server must be configured for the valid path.
+    fs.writeFileSync(globalPath, JSON.stringify({
+      servers: [{ name: "local", baseUrl: "http://127.0.0.1:8080" }],
+    }));
     const requests: { method: string; path: string; body: string }[] = [];
     let modelStatus = "unloaded";
 
@@ -1664,6 +1695,9 @@ describe("registerBasaltCommand", () => {
     // --- unload: a superseded refresh is reported neutrally, not as a failure ---
     {
       const { globalPath, projectPath } = createTempPaths();
+      fs.writeFileSync(globalPath, JSON.stringify({
+        servers: [{ name: "local", baseUrl: "http://127.0.0.1:8080" }],
+      }));
       const server = {
         name: "local",
         baseUrl: "http://127.0.0.1:8080",
@@ -2113,6 +2147,25 @@ describe("/basalt ping", () => {
     assert.equal(msg.includes("x".repeat(100)), false, "status capped to 80 chars");
     assert.doesNotMatch(msg, /model|loaded/);
     assert.match(msg, /junk: ok · \d+ms/);
+  });
+
+  it("collapses C1 controls and keeps echoed health text surrogate-safe", async () => {
+    const paths = createTempPaths();
+    fs.writeFileSync(paths.globalPath, JSON.stringify({
+      servers: [{ name: "weird", baseUrl: "http://weird.example:8080" }],
+    }));
+    const longModel = "x" + "🤖".repeat(45);
+    const fetchImpl: typeof fetch = async () =>
+      jsonResponse({ status: "ok\u009b", model: longModel });
+
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, createRuntimeState(), { ...paths, env: {}, fetchImpl });
+    assert.ok(mock.commandHandler);
+    const ctx = createMockCtx();
+    await mock.commandHandler("ping", ctx.ctx);
+    const msg = ctx.notifications[0]?.msg ?? "";
+    assert.equal(/[\u0080-\u009f]/.test(msg), false);
+    assert.equal(hasLoneSurrogate(msg), false);
   });
 
   it("bounds probe concurrency to 4", async () => {
@@ -2917,5 +2970,1276 @@ describe("/basalt status metrics", () => {
     assert.equal(ctx.notifications.length, 1);
     assert.equal(ctx.notifications[0]?.level, "info");
     assert.match(ctx.notifications[0]?.msg ?? "", /\[fast\]/);
+  });
+
+  it("marks the active model in both list and status", async () => {
+    const state = createRuntimeState();
+    state.results.set("local", {
+      server: { name: "local", baseUrl: "http://127.0.0.1:8080" },
+      ok: true,
+      latencyMs: 5,
+      models: [
+        makeModel({ id: "qwen3-8b", status: "loaded" }),
+        makeModel({ id: "other-model", status: "unloaded" }),
+      ],
+      skippedFailed: [],
+      hasStarting: false,
+      registeredCount: 2,
+      syncedAt: Date.now(),
+    });
+
+    const fetchImpl: typeof fetch = async () =>
+      jsonResponse({ machine: { gpu: { used_mib: 100, total_mib: 200 } } });
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, state, { env: {}, fetchImpl });
+    assert.ok(mock.commandHandler);
+
+    const model = { provider: "local", id: "qwen3-8b" };
+
+    const listCtx = createMockCtx({ model });
+    await mock.commandHandler("list", listCtx.ctx);
+    const listLines = (listCtx.notifications[0]?.msg ?? "").split("\n");
+    const activeListLine = listLines.find((l) => l.includes("qwen3-8b"));
+    const otherListLine = listLines.find((l) => l.includes("other-model"));
+    assert.ok(activeListLine?.startsWith("▸ "), "active list row is marked");
+    assert.ok(otherListLine !== undefined && !otherListLine.includes("▸"),
+      "inactive list rows are not marked");
+
+    const statusCtx = createMockCtx({ model });
+    await mock.commandHandler("status", statusCtx.ctx);
+    const statusLines = (statusCtx.notifications[0]?.msg ?? "").split("\n");
+    const activeStatusLine = statusLines.find((l) => l.includes("qwen3-8b"));
+    const otherStatusLine = statusLines.find((l) => l.includes("other-model"));
+    assert.ok(activeStatusLine?.startsWith("▸ "), "active status row is marked");
+    assert.ok(otherStatusLine !== undefined && !otherStatusLine.includes("▸"),
+      "inactive status rows are not marked");
+  });
+
+  it("status with a server argument renders only that server and fetches only its metrics", async () => {
+    const state = createRuntimeState();
+    for (const name of ["gpu", "cpu"]) {
+      state.results.set(name, {
+        server: { name, baseUrl: `http://${name}.example:8080` },
+        ok: true,
+        latencyMs: 5,
+        models: [makeModel({ id: `${name}-m`, status: "loaded" })],
+        skippedFailed: [],
+        hasStarting: false,
+        registeredCount: 1,
+        syncedAt: Date.now(),
+      });
+    }
+
+    const metricsHosts: string[] = [];
+    const fetchImpl: typeof fetch = async (input) => {
+      const parsed = new URL(String(input));
+      if (parsed.pathname === "/metrics") metricsHosts.push(parsed.hostname);
+      return jsonResponse({ machine: { gpu: { used_mib: 100, total_mib: 200 } } });
+    };
+
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, state, { env: {}, fetchImpl });
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx();
+    await mock.commandHandler("status gpu", ctx.ctx);
+
+    assert.equal(ctx.notifications.length, 1);
+    assert.equal(ctx.notifications[0]?.level, "info");
+    assert.deepEqual(metricsHosts, ["gpu.example"], "only the target server is queried");
+    const msg = ctx.notifications[0]?.msg ?? "";
+    assert.match(msg, /\[gpu\]/);
+    assert.match(msg, /gpu-m/);
+    assert.doesNotMatch(msg, /\[cpu\]/);
+    assert.doesNotMatch(msg, /cpu-m/);
+  });
+
+  it("status explains unknown and not-yet-synced servers without metrics requests", async () => {
+    const { globalPath, projectPath } = createTempPaths();
+    fs.writeFileSync(globalPath, JSON.stringify({
+      servers: [{ name: "gpu", baseUrl: "http://gpu.example:8080" }],
+    }));
+
+    let metricsCalls = 0;
+    const fetchImpl: typeof fetch = async (input) => {
+      if (new URL(String(input)).pathname === "/metrics") metricsCalls += 1;
+      return jsonResponse({});
+    };
+
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, createRuntimeState(), {
+      globalPath,
+      projectPath,
+      env: {},
+      fetchImpl,
+    });
+    assert.ok(mock.commandHandler);
+
+    // Configured but never synced: point at refresh instead of erroring.
+    const unsyncedCtx = createMockCtx();
+    await mock.commandHandler("status gpu", unsyncedCtx.ctx);
+    assert.equal(unsyncedCtx.notifications.length, 1);
+    assert.equal(unsyncedCtx.notifications[0]?.level, "warning");
+    assert.match(
+      unsyncedCtx.notifications[0]?.msg ?? "",
+      /Server "gpu" has not been synced yet\. Run \/basalt refresh gpu\./,
+    );
+
+    // Unknown name: a plain not-found error.
+    const unknownCtx = createMockCtx();
+    await mock.commandHandler("status ghost", unknownCtx.ctx);
+    assert.equal(unknownCtx.notifications.length, 1);
+    assert.equal(unknownCtx.notifications[0]?.level, "error");
+    assert.match(unknownCtx.notifications[0]?.msg ?? "", /Server "ghost" was not found\./);
+
+    assert.equal(metricsCalls, 0, "missing servers never trigger metrics requests");
+  });
+
+  it("reports disabled servers without metrics or a refresh suggestion", async () => {
+    const { globalPath, projectPath } = createTempPaths();
+    fs.writeFileSync(globalPath, JSON.stringify({
+      servers: [{ name: "off", baseUrl: "http://off.example:8080", enabled: false }],
+    }));
+
+    let metricsCalls = 0;
+    const fetchImpl: typeof fetch = async (input) => {
+      if (new URL(String(input)).pathname === "/metrics") metricsCalls += 1;
+      return jsonResponse({});
+    };
+
+    const mock = createMockPi();
+    const state = createRuntimeState();
+    registerBasaltCommand(mock.api, state, {
+      globalPath,
+      projectPath,
+      env: {},
+      fetchImpl,
+    });
+    assert.ok(mock.commandHandler);
+
+    // Configured but disabled and never synced: a plain disabled notice,
+    // without the refresh hint a syncable server would get.
+    const disabledCtx = createMockCtx();
+    await mock.commandHandler("status off", disabledCtx.ctx);
+    assert.equal(disabledCtx.notifications.length, 1);
+    assert.equal(disabledCtx.notifications[0]?.level, "warning");
+    assert.match(disabledCtx.notifications[0]?.msg ?? "", /Server "off" is disabled\./);
+    assert.doesNotMatch(disabledCtx.notifications[0]?.msg ?? "", /refresh/);
+
+    // Disabled with a stale runtime result: still disabled, no metrics.
+    state.results.set("off", {
+      server: { name: "off", baseUrl: "http://off.example:8080", enabled: false },
+      ok: true,
+      latencyMs: 5,
+      models: [makeModel({ id: "stale-m", status: "loaded" })],
+      skippedFailed: [],
+      hasStarting: false,
+      registeredCount: 1,
+      syncedAt: Date.now(),
+    });
+    const staleCtx = createMockCtx();
+    await mock.commandHandler("status off", staleCtx.ctx);
+    assert.equal(staleCtx.notifications.length, 1);
+    assert.equal(staleCtx.notifications[0]?.level, "warning");
+    assert.match(staleCtx.notifications[0]?.msg ?? "", /Server "off" is disabled\./);
+    assert.doesNotMatch(staleCtx.notifications[0]?.msg ?? "", /stale-m/);
+
+    // Enabled in config but disabled in the runtime result: disabled too.
+    fs.writeFileSync(globalPath, JSON.stringify({
+      servers: [{ name: "off", baseUrl: "http://off.example:8080" }],
+    }));
+    const enabledCtx = createMockCtx();
+    await mock.commandHandler("status off", enabledCtx.ctx);
+    assert.equal(enabledCtx.notifications.length, 1);
+    assert.equal(enabledCtx.notifications[0]?.level, "warning");
+    assert.match(enabledCtx.notifications[0]?.msg ?? "", /Server "off" is disabled\./);
+
+    assert.equal(metricsCalls, 0, "disabled servers never trigger metrics requests");
+  });
+});
+
+describe("/basalt refresh with a server argument", () => {
+  function twoServerConfig(): { globalPath: string; projectPath: string } {
+    const paths = createTempPaths();
+    fs.writeFileSync(paths.globalPath, JSON.stringify({
+      servers: [
+        { name: "local", baseUrl: "http://127.0.0.1:8080" },
+        { name: "remote", baseUrl: "http://remote.example:8080" },
+      ],
+    }));
+    return paths;
+  }
+
+  it("refreshes only the target server and updates its state", async () => {
+    const paths = twoServerConfig();
+    const fetchedHosts: string[] = [];
+    const fetchImpl: typeof fetch = async (input) => {
+      fetchedHosts.push(new URL(String(input)).host);
+      return jsonResponse({
+        object: "list",
+        data: [{ id: "qwen3-8b", status: { value: "loaded" }, context_length: 32768 }],
+      });
+    };
+
+    const mock = createMockPi();
+    const state = createRuntimeState();
+    let refreshed = false;
+    registerBasaltCommand(mock.api, state, {
+      ...paths,
+      env: {},
+      fetchImpl,
+      onRefresh: () => { refreshed = true; },
+    });
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx();
+    await mock.commandHandler("refresh local", ctx.ctx);
+
+    assert.deepEqual(fetchedHosts, ["127.0.0.1:8080"], "only the target server is fetched");
+    assert.equal(refreshed, true);
+    assert.equal(ctx.notifications.length, 1);
+    assert.equal(ctx.notifications[0]?.level, "info");
+    assert.match(ctx.notifications[0]?.msg ?? "", /local: 1 model available/);
+    assert.equal(state.results.has("local"), true);
+    assert.equal(state.results.has("remote"), false, "the other server is untouched");
+    assert.ok(mock.providers.has("local"));
+    assert.equal(mock.providers.has("remote"), false);
+  });
+
+  it("reports a single refresh failure as a warning via formatSyncFailure", async () => {
+    const paths = twoServerConfig();
+    const fetchImpl: typeof fetch = async () => {
+      throw new TypeError("fetch failed");
+    };
+
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, createRuntimeState(), {
+      ...paths,
+      env: {},
+      fetchImpl,
+    });
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx();
+    await mock.commandHandler("refresh local", ctx.ctx);
+
+    assert.equal(ctx.notifications.length, 1);
+    assert.equal(ctx.notifications[0]?.level, "warning");
+    assert.match(ctx.notifications[0]?.msg ?? "", /local is unreachable/);
+  });
+
+  it("errors for an unknown server without any network call", async () => {
+    const paths = twoServerConfig();
+    let fetchCalls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      fetchCalls += 1;
+      return jsonResponse({ object: "list", data: [] });
+    };
+
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, createRuntimeState(), {
+      ...paths,
+      env: {},
+      fetchImpl,
+    });
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx();
+    await mock.commandHandler("refresh ghost", ctx.ctx);
+
+    assert.equal(fetchCalls, 0);
+    assert.equal(ctx.notifications.length, 1);
+    assert.equal(ctx.notifications[0]?.level, "error");
+    assert.match(ctx.notifications[0]?.msg ?? "", /Server "ghost" was not found\./);
+  });
+
+  it("skips a disabled server without any network call", async () => {
+    const paths = createTempPaths();
+    fs.writeFileSync(paths.globalPath, JSON.stringify({
+      servers: [{ name: "off", baseUrl: "http://off.example:8080", enabled: false }],
+    }));
+    let fetchCalls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      fetchCalls += 1;
+      return jsonResponse({ object: "list", data: [] });
+    };
+
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, createRuntimeState(), {
+      ...paths,
+      env: {},
+      fetchImpl,
+    });
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx();
+    await mock.commandHandler("refresh off", ctx.ctx);
+
+    assert.equal(fetchCalls, 0);
+    assert.equal(ctx.notifications.length, 1);
+    assert.match(ctx.notifications[0]?.msg ?? "", /Server "off" is disabled\./);
+    assert.ok(["warning", "error"].includes(ctx.notifications[0]?.level ?? ""));
+  });
+
+  it("cleans stale state for a targeted refresh of a disabled server", async () => {
+    const paths = createTempPaths();
+    fs.writeFileSync(paths.globalPath, JSON.stringify({
+      servers: [{ name: "off", baseUrl: "http://off.example:8080", enabled: false }],
+    }));
+    let fetchCalls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      fetchCalls += 1;
+      return jsonResponse({ object: "list", data: [] });
+    };
+
+    const mock = createMockPi();
+    const state = createRuntimeState();
+    // Stale runtime state left behind before the server was disabled.
+    const stale: ServerSyncResult = {
+      server: { name: "off", baseUrl: "http://off.example:8080" },
+      ok: true,
+      latencyMs: 5,
+      models: [],
+      skippedFailed: [],
+      hasStarting: false,
+      registeredCount: 0,
+      syncedAt: Date.now(),
+    };
+    state.results.set("off", stale);
+    state.registeredProviders.add("off");
+    mock.providers.set("off", { baseUrl: "http://off.example:8080" });
+    state.syncTokens = new Map([["off", Symbol("pending")]]);
+
+    let refreshed = false;
+    registerBasaltCommand(mock.api, state, {
+      ...paths,
+      env: {},
+      fetchImpl,
+      onRefresh: () => { refreshed = true; },
+    });
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx();
+    await mock.commandHandler("refresh off", ctx.ctx);
+
+    assert.equal(fetchCalls, 0, "a disabled server is never refreshed over the network");
+    assert.equal(mock.providers.has("off"), false, "provider unregistered");
+    assert.deepEqual(mock.unregistered, ["off"]);
+    assert.equal(state.results.has("off"), false, "stale result deleted");
+    assert.equal(state.syncTokens?.has("off"), false, "pending sync token removed");
+    assert.equal(refreshed, true, "onRefresh fires after real cleanup");
+    assert.equal(ctx.notifications.length, 1);
+    assert.equal(ctx.notifications[0]?.level, "warning");
+    assert.match(ctx.notifications[0]?.msg ?? "", /Server "off" is disabled\./);
+  });
+
+  it("cleans stale state for a targeted refresh of a server removed from config", async () => {
+    const paths = createTempPaths();
+    fs.writeFileSync(paths.globalPath, JSON.stringify({
+      servers: [{ name: "local", baseUrl: "http://127.0.0.1:8080" }],
+    }));
+    let fetchCalls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      fetchCalls += 1;
+      return jsonResponse({ object: "list", data: [] });
+    };
+
+    const mock = createMockPi();
+    const state = createRuntimeState();
+    // Stale runtime state for a server that no longer exists in any config.
+    const stale: ServerSyncResult = {
+      server: { name: "ghost", baseUrl: "http://ghost.example:8080" },
+      ok: true,
+      latencyMs: 5,
+      models: [],
+      skippedFailed: [],
+      hasStarting: false,
+      registeredCount: 0,
+      syncedAt: Date.now(),
+    };
+    state.results.set("ghost", stale);
+    state.registeredProviders.add("ghost");
+    mock.providers.set("ghost", { baseUrl: "http://ghost.example:8080" });
+    state.syncTokens = new Map([["ghost", Symbol("pending")]]);
+
+    let refreshed = false;
+    registerBasaltCommand(mock.api, state, {
+      ...paths,
+      env: {},
+      fetchImpl,
+      onRefresh: () => { refreshed = true; },
+    });
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx();
+    await mock.commandHandler("refresh ghost", ctx.ctx);
+
+    assert.equal(fetchCalls, 0, "an unknown server is never refreshed over the network");
+    assert.equal(mock.providers.has("ghost"), false, "provider unregistered");
+    assert.deepEqual(mock.unregistered, ["ghost"]);
+    assert.equal(state.results.has("ghost"), false, "stale result deleted");
+    assert.equal(state.syncTokens?.has("ghost"), false, "pending sync token removed");
+    assert.equal(refreshed, true, "onRefresh fires after real cleanup");
+    assert.equal(ctx.notifications.length, 1);
+    assert.equal(ctx.notifications[0]?.level, "error");
+    assert.match(ctx.notifications[0]?.msg ?? "", /Server "ghost" was not found\./);
+  });
+
+  it("keeps a plain unknown targeted refresh free of cleanup side effects", async () => {
+    const paths = createTempPaths();
+    fs.writeFileSync(paths.globalPath, JSON.stringify({ servers: [] }));
+    let fetchCalls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      fetchCalls += 1;
+      return jsonResponse({ object: "list", data: [] });
+    };
+
+    const mock = createMockPi();
+    const state = createRuntimeState();
+    let refreshed = false;
+    registerBasaltCommand(mock.api, state, {
+      ...paths,
+      env: {},
+      fetchImpl,
+      onRefresh: () => { refreshed = true; },
+    });
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx();
+    await mock.commandHandler("refresh ghost", ctx.ctx);
+
+    assert.equal(fetchCalls, 0);
+    assert.equal(refreshed, false, "no refresh callback when nothing was cleaned");
+    assert.deepEqual(mock.unregistered, []);
+    assert.equal(ctx.notifications.length, 1);
+    assert.equal(ctx.notifications[0]?.level, "error");
+    assert.match(ctx.notifications[0]?.msg ?? "", /Server "ghost" was not found\./);
+  });
+
+  it("reports an aborted single refresh neutrally", async () => {
+    const paths = twoServerConfig();
+    const controller = new AbortController();
+    controller.abort();
+
+    const mock = createMockPi();
+    const state = createRuntimeState();
+    registerBasaltCommand(mock.api, state, {
+      ...paths,
+      env: {},
+      signal: controller.signal,
+      fetchImpl: async () => jsonResponse({ object: "list", data: [{ id: "a" }] }),
+    });
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx();
+    await mock.commandHandler("refresh local", ctx.ctx);
+
+    assert.equal(ctx.notifications.length, 1);
+    assert.equal(ctx.notifications[0]?.level, "info");
+    assert.match(ctx.notifications[0]?.msg ?? "", /aborted/i);
+    assert.doesNotMatch(ctx.notifications[0]?.msg ?? "", /unreachable|failed|timed out/i);
+    assert.equal(state.results.has("local"), false);
+  });
+});
+
+describe("/basalt info", () => {
+  function infoState(): BasaltRuntimeState {
+    const state = createRuntimeState();
+    state.results.set("local", {
+      server: { name: "local", baseUrl: "http://127.0.0.1:8080" },
+      ok: true,
+      latencyMs: 5,
+      models: [
+        makeModel({ id: "qwen3-8b", status: "loaded" }),
+        makeModel({ id: "broken", status: "failed", statusError: "CUDA out of memory" }),
+      ],
+      skippedFailed: [],
+      hasStarting: false,
+      registeredCount: 2,
+      syncedAt: Date.now(),
+    });
+    state.results.set("remote", {
+      server: { name: "remote", baseUrl: "http://remote.example:8080" },
+      ok: true,
+      latencyMs: 7,
+      models: [makeModel({ id: "qwen3-8b", status: "unloaded" })],
+      skippedFailed: [],
+      hasStarting: false,
+      registeredCount: 1,
+      syncedAt: Date.now(),
+    });
+    return state;
+  }
+
+  it("shows details for server/model and for a bare unique id", async () => {
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, infoState());
+    assert.ok(mock.commandHandler);
+
+    const directCtx = createMockCtx();
+    await mock.commandHandler("info local/qwen3-8b", directCtx.ctx);
+    assert.equal(directCtx.notifications.length, 1);
+    assert.equal(directCtx.notifications[0]?.level, "info");
+    const directMsg = directCtx.notifications[0]?.msg ?? "";
+    assert.match(directMsg, /Model: qwen3-8b/);
+    assert.match(directMsg, /Provider: local/);
+    assert.match(directMsg, /Server: local \(http:\/\/127\.0\.0\.1:8080\)/);
+    assert.match(directMsg, /Status:/);
+
+    // A bare id unique across servers resolves without the server prefix.
+    const bareCtx = createMockCtx();
+    await mock.commandHandler("info broken", bareCtx.ctx);
+    assert.equal(bareCtx.notifications.length, 1);
+    assert.equal(bareCtx.notifications[0]?.level, "info");
+    assert.match(bareCtx.notifications[0]?.msg ?? "", /Model: broken/);
+    assert.match(bareCtx.notifications[0]?.msg ?? "", /Provider: local/);
+  });
+
+  it("shows usage without a target instead of opening a picker", async () => {
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, infoState());
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx({ mode: "tui" });
+    await mock.commandHandler("info", ctx.ctx);
+
+    assert.equal(ctx.selectPrompts.length, 0, "info never opens the interactive picker");
+    assert.equal(ctx.notifications.length, 1);
+    assert.equal(ctx.notifications[0]?.level, "error");
+    assert.match(ctx.notifications[0]?.msg ?? "", /Usage: \/basalt info <server\/model>/);
+  });
+
+  it("errors for unknown models", async () => {
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, infoState());
+    assert.ok(mock.commandHandler);
+
+    // Known server, unknown model id.
+    const ctx = createMockCtx();
+    await mock.commandHandler("info local/nonexistent", ctx.ctx);
+    assert.equal(ctx.notifications.length, 1);
+    assert.equal(ctx.notifications[0]?.level, "error");
+    assert.match(ctx.notifications[0]?.msg ?? "", /Model "local\/nonexistent" not found/);
+
+    // Unknown server prefix falls through to the shared resolver.
+    const unknownCtx = createMockCtx();
+    await mock.commandHandler("info ghost/model", unknownCtx.ctx);
+    assert.equal(unknownCtx.notifications.length, 1);
+    assert.equal(unknownCtx.notifications[0]?.level, "error");
+    assert.match(unknownCtx.notifications[0]?.msg ?? "", /not found/i);
+  });
+
+  it("includes the failure cause when the model statusError is set", async () => {
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, infoState());
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx();
+    await mock.commandHandler("info local/broken", ctx.ctx);
+
+    assert.equal(ctx.notifications.length, 1);
+    assert.equal(ctx.notifications[0]?.level, "info");
+    const msg = ctx.notifications[0]?.msg ?? "";
+    assert.match(msg, /Status: ✕ failed \(CUDA out of memory\)/);
+  });
+
+  it("reports an ambiguous bare id as an error instead of opening a picker", async () => {
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, infoState());
+    assert.ok(mock.commandHandler);
+
+    // qwen3-8b exists on both local and remote: even in TUI mode info must
+    // stay non-interactive and demand a server/model target.
+    const ctx = createMockCtx({ mode: "tui" });
+    await mock.commandHandler("info qwen3-8b", ctx.ctx);
+    assert.equal(ctx.selectPrompts.length, 0, "info never opens the interactive picker");
+    assert.equal(ctx.notifications.length, 1);
+    assert.equal(ctx.notifications[0]?.level, "error");
+    assert.match(
+      ctx.notifications[0]?.msg ?? "",
+      /Model "qwen3-8b" exists on multiple servers\. Specify server\/model\./,
+    );
+  });
+
+  it("resolves server/model targets by raw id as well as config id", async () => {
+    const state = infoState();
+    // An adapter entry whose raw id differs from its server-facing id.
+    state.results.get("local")?.models.push(
+      makeModel({ id: "adapter-alias", raw: { id: "adapter-real" }, parent: "qwen3-8b" }),
+    );
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, state);
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx();
+    await mock.commandHandler("info local/adapter-real", ctx.ctx);
+    assert.equal(ctx.notifications.length, 1);
+    assert.equal(ctx.notifications[0]?.level, "info");
+    const msg = ctx.notifications[0]?.msg ?? "";
+    assert.match(msg, /Model: adapter-alias/);
+    assert.match(msg, /Provider: local/);
+    assert.match(msg, /Parent: qwen3-8b/);
+  });
+
+  it("errors for an unknown server/model without opening a picker", async () => {
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, infoState());
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx({ mode: "tui" });
+    await mock.commandHandler("info ghost/nonexistent", ctx.ctx);
+    assert.equal(ctx.selectPrompts.length, 0);
+    assert.equal(ctx.notifications.length, 1);
+    assert.equal(ctx.notifications[0]?.level, "error");
+    assert.match(ctx.notifications[0]?.msg ?? "", /not found/i);
+  });
+
+  it("shows failed models from skippedFailed with their cause", async () => {
+    const state = createRuntimeState();
+    state.results.set("demo", {
+      server: { name: "demo", baseUrl: "http://demo.example:8080" },
+      ok: true,
+      latencyMs: 5,
+      models: [makeModel({ id: "one", status: "loaded" })],
+      skippedFailed: [
+        { id: "two", status: { value: "failed", error: "CUDA out of memory" } },
+      ],
+      hasStarting: false,
+      registeredCount: 1,
+      syncedAt: Date.now(),
+    });
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, state);
+    assert.ok(mock.commandHandler);
+
+    // A server/model target resolves the failed row and shows its cause.
+    const directCtx = createMockCtx();
+    await mock.commandHandler("info demo/two", directCtx.ctx);
+    assert.equal(directCtx.notifications.length, 1);
+    assert.equal(directCtx.notifications[0]?.level, "info");
+    const directMsg = directCtx.notifications[0]?.msg ?? "";
+    assert.match(directMsg, /Model: two/);
+    assert.match(directMsg, /Provider: demo/);
+    assert.match(directMsg, /Status: ✕ failed \(CUDA out of memory\)/);
+
+    // A bare unique id resolves the failed row as well.
+    const bareCtx = createMockCtx();
+    await mock.commandHandler("info two", bareCtx.ctx);
+    assert.equal(bareCtx.notifications.length, 1);
+    assert.equal(bareCtx.notifications[0]?.level, "info");
+    const bareMsg = bareCtx.notifications[0]?.msg ?? "";
+    assert.match(bareMsg, /Model: two/);
+    assert.match(bareMsg, /Provider: demo/);
+    assert.match(bareMsg, /Status: ✕ failed \(CUDA out of memory\)/);
+
+    // Unknown ids still report not found.
+    const missingCtx = createMockCtx();
+    await mock.commandHandler("info demo/three", missingCtx.ctx);
+    assert.equal(missingCtx.notifications.length, 1);
+    assert.equal(missingCtx.notifications[0]?.level, "error");
+    assert.match(missingCtx.notifications[0]?.msg ?? "", /not found/);
+  });
+
+  it("keeps failed models in the ambiguity check for bare ids", async () => {
+    const state = createRuntimeState();
+    state.results.set("local", {
+      server: { name: "local", baseUrl: "http://127.0.0.1:8080" },
+      ok: true,
+      latencyMs: 5,
+      models: [makeModel({ id: "qwen3-8b", status: "loaded" })],
+      skippedFailed: [],
+      hasStarting: false,
+      registeredCount: 1,
+      syncedAt: Date.now(),
+    });
+    state.results.set("remote", {
+      server: { name: "remote", baseUrl: "http://remote.example:8080" },
+      ok: true,
+      latencyMs: 5,
+      models: [],
+      skippedFailed: [
+        { id: "qwen3-8b", status: { value: "failed", error: "OOM" } },
+      ],
+      hasStarting: false,
+      registeredCount: 0,
+      syncedAt: Date.now(),
+    });
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, state);
+    assert.ok(mock.commandHandler);
+
+    // Loaded on local AND failed on remote: ambiguous even in TUI mode.
+    const ctx = createMockCtx({ mode: "tui" });
+    await mock.commandHandler("info qwen3-8b", ctx.ctx);
+    assert.equal(ctx.selectPrompts.length, 0, "info never opens the interactive picker");
+    assert.equal(ctx.notifications.length, 1);
+    assert.equal(ctx.notifications[0]?.level, "error");
+    assert.match(
+      ctx.notifications[0]?.msg ?? "",
+      /Model "qwen3-8b" exists on multiple servers\. Specify server\/model\./,
+    );
+  });
+});
+
+describe("/basalt edit and remove no-arg pickers", () => {
+  it("excludes project-only servers from the edit picker", async () => {
+    const { globalPath, projectPath } = createTempPaths();
+    fs.writeFileSync(globalPath, JSON.stringify({
+      servers: [{ name: "gpu", baseUrl: "https://gpu.example.com" }],
+    }));
+    fs.writeFileSync(projectPath, JSON.stringify({
+      servers: [{ name: "proj-only", baseUrl: "https://proj.example.com" }],
+    }));
+
+    const mock = createMockPi();
+    const state = createRuntimeState();
+    // A state-only server stays editable: saving it creates a global entry.
+    state.results.set("state-only", {
+      server: { name: "state-only", baseUrl: "https://state.example.com" },
+      ok: true,
+      latencyMs: 5,
+      models: [],
+      skippedFailed: [],
+      hasStarting: false,
+      registeredCount: 0,
+      syncedAt: Date.now(),
+    });
+
+    registerBasaltCommand(mock.api, state, { globalPath, projectPath, env: {} });
+    assert.ok(mock.commandHandler);
+
+    // Cancelling at the picker still verifies the offered names.
+    const ctx = createMockCtx({ mode: "tui", selects: [undefined] });
+    await mock.commandHandler("edit", ctx.ctx);
+    assert.equal(ctx.selectPrompts.length, 1);
+    assert.deepEqual(
+      ctx.selectPrompts[0].options,
+      ["gpu", "state-only"],
+      "the edit picker offers global and state-only servers only",
+    );
+    assert.equal(ctx.notifications.length, 1);
+    assert.match(ctx.notifications[0]?.msg ?? "", /Edit server canceled/);
+  });
+
+  it("offers only global-config servers in the remove picker", async () => {
+    const { globalPath, projectPath } = createTempPaths();
+    fs.writeFileSync(globalPath, JSON.stringify({
+      servers: [
+        { name: "alpha", baseUrl: "https://alpha.example.com" },
+        { name: "gpu", baseUrl: "https://gpu.example.com" },
+      ],
+    }));
+    fs.writeFileSync(projectPath, JSON.stringify({
+      servers: [{ name: "proj-only", baseUrl: "https://proj.example.com" }],
+    }));
+
+    const mock = createMockPi();
+    const state = createRuntimeState();
+    // Neither the project-only nor the state-only name may be offered:
+    // the remove command would refuse both after selection.
+    state.results.set("state-only", {
+      server: { name: "state-only", baseUrl: "https://state.example.com" },
+      ok: true,
+      latencyMs: 5,
+      models: [],
+      skippedFailed: [],
+      hasStarting: false,
+      registeredCount: 0,
+      syncedAt: Date.now(),
+    });
+
+    registerBasaltCommand(mock.api, state, { globalPath, projectPath, env: {} });
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx({ mode: "tui", selects: [undefined] });
+    await mock.commandHandler("remove", ctx.ctx);
+    assert.equal(ctx.selectPrompts.length, 1);
+    assert.deepEqual(
+      ctx.selectPrompts[0].options,
+      ["alpha", "gpu"],
+      "the remove picker offers global-config servers only",
+    );
+    assert.equal(ctx.notifications.length, 1);
+    assert.match(ctx.notifications[0]?.msg ?? "", /Remove server canceled/);
+  });
+
+  it("reports no removable servers without opening a picker when none are global", async () => {
+    const { globalPath, projectPath } = createTempPaths();
+    fs.writeFileSync(globalPath, JSON.stringify({ servers: [] }));
+    fs.writeFileSync(projectPath, JSON.stringify({
+      servers: [{ name: "proj-only", baseUrl: "https://proj.example.com" }],
+    }));
+
+    const mock = createMockPi();
+    const state = createRuntimeState();
+    state.results.set("proj-only", {
+      server: { name: "proj-only", baseUrl: "https://proj.example.com" },
+      ok: true,
+      latencyMs: 5,
+      models: [],
+      skippedFailed: [],
+      hasStarting: false,
+      registeredCount: 0,
+      syncedAt: Date.now(),
+    });
+
+    registerBasaltCommand(mock.api, state, { globalPath, projectPath, env: {} });
+    assert.ok(mock.commandHandler);
+
+    // Even queued selections/confirms must never be reached.
+    const ctx = createMockCtx({ mode: "tui", selects: ["proj-only"], confirms: [true] });
+    await mock.commandHandler("remove", ctx.ctx);
+    assert.equal(ctx.selectPrompts.length, 0, "no picker when nothing is removable");
+    assert.equal(ctx.confirmPrompts.length, 0, "no confirmation when nothing is removable");
+    assert.equal(ctx.notifications.length, 1);
+    assert.equal(ctx.notifications[0]?.level, "info");
+    assert.match(ctx.notifications[0]?.msg ?? "", /No removable Basalt servers/);
+    assert.match(ctx.notifications[0]?.msg ?? "", /global config/);
+    // Nothing was touched.
+    assert.deepEqual(mock.unregistered, []);
+    assert.equal(state.results.has("proj-only"), true);
+  });
+});
+
+describe("/basalt remove and unload guards", () => {
+  it("refuses to remove an unknown server before any confirmation", async () => {
+    const { globalPath, projectPath } = createTempPaths();
+    fs.writeFileSync(globalPath, JSON.stringify({
+      servers: [{ name: "gpu", baseUrl: "https://gpu.example.com" }],
+    }));
+
+    const mock = createMockPi();
+    const state = createRuntimeState();
+    state.results.set("gpu", {
+      server: { name: "gpu", baseUrl: "https://gpu.example.com" },
+      ok: true,
+      latencyMs: 10,
+      models: [],
+      skippedFailed: [],
+      hasStarting: false,
+      registeredCount: 0,
+      syncedAt: Date.now(),
+    });
+    state.registeredProviders.add("gpu");
+    mock.providers.set("gpu", { baseUrl: "https://gpu.example.com" });
+
+    registerBasaltCommand(mock.api, state, { globalPath, projectPath, env: {} });
+    assert.ok(mock.commandHandler);
+
+    // Even with a confirm queued, the unknown name must stop before prompting.
+    const ctx = createMockCtx({ confirms: [true] });
+    await mock.commandHandler("remove ghost", ctx.ctx);
+
+    assert.equal(ctx.confirmPrompts.length, 0, "no confirmation for an unknown server");
+    assert.equal(ctx.notifications.length, 1);
+    assert.equal(ctx.notifications[0]?.level, "error");
+    assert.match(ctx.notifications[0]?.msg ?? "", /Server "ghost" was not found/i);
+    assert.deepEqual(mock.unregistered, []);
+    assert.ok(mock.providers.has("gpu"), "existing providers are untouched");
+    assert.equal(state.results.has("gpu"), true);
+    const saved = JSON.parse(fs.readFileSync(globalPath, "utf8")) as {
+      servers: unknown[];
+    };
+    assert.equal(saved.servers.length, 1, "global config is untouched");
+  });
+
+  it("cancels stale load monitors before unloading", async () => {
+    const { globalPath, projectPath } = createTempPaths();
+    // The server must stay configured so the unload takes the valid path.
+    fs.writeFileSync(globalPath, JSON.stringify({
+      servers: [{ name: "local", baseUrl: "http://127.0.0.1:8080" }],
+    }));
+    const events: string[] = [];
+    const lifecycle = {
+      isRunning: () => false,
+      load: () => Promise.resolve(),
+      watch: () => {},
+      cancel: (server: BasaltServerConfig, id: string) => {
+        events.push(`cancel ${server.name}/${id}`);
+      },
+      stop: () => {},
+    };
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const parsed = new URL(url);
+      const method = init?.method ?? "GET";
+      events.push(`${method} ${parsed.pathname}`);
+      if (parsed.pathname === "/v1/unload") {
+        return jsonResponse({ status: "unloaded" });
+      }
+      return jsonResponse({
+        object: "list",
+        data: [{ id: "qwen3-8b", status: { value: "unloaded" }, context_length: 32768 }],
+      });
+    };
+
+    const mock = createMockPi();
+    const state = createRuntimeState();
+    const server = {
+      name: "local",
+      baseUrl: "http://127.0.0.1:8080",
+      api: "openai-completions" as const,
+    };
+    state.results.set("local", {
+      server,
+      ok: true,
+      latencyMs: 5,
+      models: [makeModel({ id: "qwen3-8b", status: "loaded" })],
+      skippedFailed: [],
+      hasStarting: false,
+      registeredCount: 1,
+      syncedAt: Date.now(),
+    });
+
+    registerBasaltCommand(mock.api, state, {
+      globalPath,
+      projectPath,
+      env: {},
+      fetchImpl,
+      lifecycle,
+    });
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx();
+    await mock.commandHandler("unload local/qwen3-8b", ctx.ctx);
+
+    assert.deepEqual(events, [
+      "cancel local/qwen3-8b",
+      "POST /v1/unload",
+      "GET /v1/models",
+    ], "cancel happens before the unload POST with the resolved target id");
+    // The canceled monitor must not break the unload flow itself.
+    assert.equal(ctx.notifications.length, 1);
+    assert.equal(ctx.notifications[0]?.level, "info");
+    assert.match(ctx.notifications[0]?.msg ?? "", /Unloaded "local\/qwen3-8b"/);
+    assert.equal(state.results.get("local")?.models[0]?.status, "unloaded");
+  });
+
+  function unloadRaceState(): BasaltRuntimeState {
+    const state = createRuntimeState();
+    state.results.set("demo", {
+      server: { name: "demo", baseUrl: "http://127.0.0.1:8080" },
+      ok: true,
+      latencyMs: 5,
+      models: [makeModel({ id: "one", status: "loaded" })],
+      skippedFailed: [],
+      hasStarting: false,
+      registeredCount: 1,
+      syncedAt: Date.now(),
+    });
+    state.registeredProviders.add("demo");
+    return state;
+  }
+
+  function runUnloadRace(
+    globalPath: string,
+    projectPath: string,
+    rewriteDuringUnload: () => void,
+  ) {
+    const requests: string[] = [];
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const parsed = new URL(String(input));
+      const method = init?.method ?? "GET";
+      requests.push(`${method} ${parsed.pathname}`);
+      if (parsed.pathname === "/v1/unload" && method === "POST") {
+        // The configuration changes while the unload POST is in flight.
+        rewriteDuringUnload();
+        return jsonResponse({ status: "unloaded" });
+      }
+      return jsonResponse({
+        object: "list",
+        data: [{ id: "one", status: { value: "unloaded" } }],
+      });
+    };
+
+    const mock = createMockPi();
+    const state = unloadRaceState();
+    mock.providers.set("demo", { baseUrl: "http://127.0.0.1:8080" });
+
+    let refreshed = 0;
+    registerBasaltCommand(mock.api, state, {
+      globalPath,
+      projectPath,
+      env: {},
+      fetchImpl,
+      onRefresh: () => { refreshed += 1; },
+    });
+    assert.ok(mock.commandHandler);
+    return { mock, state, requests, refreshed: () => refreshed };
+  }
+
+  it("does not reactivate a server disabled while an unload is in flight", async () => {
+    const { globalPath, projectPath } = createTempPaths();
+    fs.writeFileSync(globalPath, JSON.stringify({
+      servers: [{ name: "demo", baseUrl: "http://127.0.0.1:8080" }],
+    }));
+    const { mock, state, requests, refreshed } = runUnloadRace(
+      globalPath,
+      projectPath,
+      () => {
+        fs.writeFileSync(globalPath, JSON.stringify({
+          servers: [
+            { name: "demo", baseUrl: "http://127.0.0.1:8080", enabled: false },
+          ],
+        }));
+      },
+    );
+
+    const ctx = createMockCtx();
+    await mock.commandHandler!("unload demo/one", ctx.ctx);
+
+    assert.deepEqual(requests, ["POST /v1/unload"],
+      "a disabled server never triggers the post-unload /v1/models refresh");
+    assert.equal(mock.providers.has("demo"), false, "provider unregistered");
+    assert.ok(mock.unregistered.includes("demo"));
+    assert.equal(state.results.has("demo"), false, "runtime state cleaned");
+    assert.ok(refreshed() > 0, "onRefresh runs after the cleanup");
+    assert.equal(ctx.notifications.length, 1);
+    assert.equal(ctx.notifications[0]?.level, "info");
+    assert.match(ctx.notifications[0]?.msg ?? "", /Unloaded "demo\/one"/);
+    assert.match(ctx.notifications[0]?.msg ?? "", /disabled/);
+  });
+
+  it("does not reactivate a server removed while an unload is in flight", async () => {
+    const { globalPath, projectPath } = createTempPaths();
+    fs.writeFileSync(globalPath, JSON.stringify({
+      servers: [{ name: "demo", baseUrl: "http://127.0.0.1:8080" }],
+    }));
+    const { mock, state, requests, refreshed } = runUnloadRace(
+      globalPath,
+      projectPath,
+      () => {
+        fs.writeFileSync(globalPath, JSON.stringify({ servers: [] }));
+      },
+    );
+
+    const ctx = createMockCtx();
+    await mock.commandHandler!("unload demo/one", ctx.ctx);
+
+    assert.deepEqual(requests, ["POST /v1/unload"],
+      "a removed server never triggers the post-unload /v1/models refresh");
+    assert.equal(mock.providers.has("demo"), false, "provider unregistered");
+    assert.ok(mock.unregistered.includes("demo"));
+    assert.equal(state.results.has("demo"), false, "runtime state cleaned");
+    assert.ok(refreshed() > 0, "onRefresh runs after the cleanup");
+    assert.equal(ctx.notifications.length, 1);
+    assert.equal(ctx.notifications[0]?.level, "info");
+    assert.match(ctx.notifications[0]?.msg ?? "", /Unloaded "demo\/one"/);
+    assert.match(ctx.notifications[0]?.msg ?? "", /no longer configured/);
+  });
+
+  it("refuses to sync a stale target reconfigured while an unload is in flight", async () => {
+    const { globalPath, projectPath } = createTempPaths();
+    fs.writeFileSync(globalPath, JSON.stringify({
+      servers: [{ name: "demo", baseUrl: "http://127.0.0.1:8080" }],
+    }));
+    const { mock, state, requests, refreshed } = runUnloadRace(
+      globalPath,
+      projectPath,
+      () => {
+        fs.writeFileSync(globalPath, JSON.stringify({
+          servers: [{ name: "demo", baseUrl: "http://elsewhere.example:9999" }],
+        }));
+      },
+    );
+
+    const ctx = createMockCtx();
+    await mock.commandHandler!("unload demo/one", ctx.ctx);
+
+    assert.deepEqual(requests, ["POST /v1/unload"],
+      "a reconfigured server never syncs the stale target");
+    assert.equal(mock.providers.has("demo"), false, "stale provider cleaned");
+    assert.ok(mock.unregistered.includes("demo"));
+    assert.equal(state.results.has("demo"), false, "stale runtime state cleaned");
+    assert.ok(refreshed() > 0, "onRefresh runs after the cleanup");
+    assert.equal(ctx.notifications.length, 1);
+    assert.equal(ctx.notifications[0]?.level, "info");
+    assert.match(ctx.notifications[0]?.msg ?? "", /Unloaded "demo\/one"/);
+    assert.match(ctx.notifications[0]?.msg ?? "", /changed/);
+    assert.match(ctx.notifications[0]?.msg ?? "", /\/basalt refresh demo/);
+  });
+
+  it("preserves the refreshed new configuration when a URL changes mid-unload", async () => {
+    const { globalPath, projectPath } = createTempPaths();
+    const oldServer: BasaltServerConfig = { name: "demo", baseUrl: "http://127.0.0.1:9000" };
+    const newServer: BasaltServerConfig = { name: "demo", baseUrl: "http://127.0.0.1:9001" };
+    fs.writeFileSync(globalPath, JSON.stringify({ servers: [oldServer] }));
+
+    const mock = createMockPi();
+    const state = createRuntimeState();
+
+    // Initial sync of the old configuration registers provider/state/token.
+    const initial = await syncServer(mock.api, oldServer, state, {
+      env: {},
+      fetchImpl: async () =>
+        jsonResponse({ data: [{ id: "one", status: { value: "loaded" } }] }),
+    });
+    assert.ok(initial.ok);
+    const oldToken = state.syncTokens?.get("demo");
+    assert.ok(oldToken);
+
+    const requests: string[] = [];
+    let newToken: symbol | undefined;
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const parsed = new URL(String(input));
+      const method = init?.method ?? "GET";
+      requests.push(`${method} ${parsed.pathname}`);
+      if (parsed.pathname === "/v1/unload" && method === "POST") {
+        // The configuration changes while the unload POST is in flight and a
+        // refresh registers the new configuration before the unload finishes.
+        fs.writeFileSync(globalPath, JSON.stringify({ servers: [newServer] }));
+        const refreshed = await syncServer(mock.api, newServer, state, {
+          env: {},
+          fetchImpl: async () =>
+            jsonResponse({ data: [{ id: "one", status: { value: "unloaded" } }] }),
+        });
+        assert.ok(refreshed.ok);
+        newToken = state.syncTokens?.get("demo");
+        return jsonResponse({ status: "unloaded" });
+      }
+      return jsonResponse({ data: [{ id: "one", status: { value: "unloaded" } }] });
+    };
+
+    let refreshed = 0;
+    registerBasaltCommand(mock.api, state, {
+      globalPath,
+      projectPath,
+      env: {},
+      fetchImpl,
+      onRefresh: () => { refreshed += 1; },
+    });
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx();
+    await mock.commandHandler!("unload demo/one", ctx.ctx);
+
+    assert.deepEqual(requests, ["POST /v1/unload"],
+      "the fresh configuration is kept as-is; no extra refresh request");
+    assert.equal(state.results.get("demo")?.server.baseUrl, newServer.baseUrl,
+      "the refreshed runtime result survives the stale-config cleanup");
+    assert.ok(mock.providers.has("demo"), "the new provider is kept");
+    assert.deepEqual(mock.unregistered, [], "nothing was unregistered");
+    assert.ok(state.registeredProviders.has("demo"));
+    assert.ok(newToken, "the new sync token was assigned");
+    assert.equal(state.syncTokens?.get("demo"), newToken,
+      "the new sync token is preserved, not deleted");
+    assert.equal(state.syncTokenBaseUrls?.get("demo"), newServer.baseUrl);
+    assert.equal(refreshed, 0, "onRefresh does not run when nothing was cleaned");
+    assert.equal(ctx.notifications.length, 1);
+    assert.equal(ctx.notifications[0]?.level, "info");
+    assert.match(ctx.notifications[0]?.msg ?? "", /Unloaded "demo\/one"/);
+    assert.match(ctx.notifications[0]?.msg ?? "", /changed/);
+  });
+
+  it("preserves a pending new-configuration sync when a URL changes mid-unload", async () => {
+    const { globalPath, projectPath } = createTempPaths();
+    const oldServer: BasaltServerConfig = { name: "demo", baseUrl: "http://127.0.0.1:9000" };
+    const newServer: BasaltServerConfig = { name: "demo", baseUrl: "http://127.0.0.1:9001" };
+    fs.writeFileSync(globalPath, JSON.stringify({ servers: [oldServer] }));
+
+    const mock = createMockPi();
+    const state = createRuntimeState();
+
+    // Initial sync of the old configuration registers provider/state/token.
+    const initial = await syncServer(mock.api, oldServer, state, {
+      env: {},
+      fetchImpl: async () =>
+        jsonResponse({ data: [{ id: "one", status: { value: "loaded" } }] }),
+    });
+    assert.ok(initial.ok);
+
+    // The new sync's /v1/models response is gated so the old unload always
+    // finishes first, deterministically.
+    let releaseSync!: () => void;
+    const gate = new Promise<void>((resolve) => { releaseSync = resolve; });
+    let syncing: Promise<ServerSyncResult> | undefined;
+
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const parsed = new URL(String(input));
+      const method = init?.method ?? "GET";
+      if (parsed.pathname === "/v1/unload" && method === "POST") {
+        // The configuration changes while the unload POST is in flight and a
+        // new sync for the fresh configuration starts but is still pending.
+        fs.writeFileSync(globalPath, JSON.stringify({ servers: [newServer] }));
+        syncing = syncServer(mock.api, newServer, state, {
+          env: {},
+          fetchImpl: async () => {
+            await gate;
+            return jsonResponse({ data: [{ id: "one", status: { value: "unloaded" } }] });
+          },
+        });
+        return jsonResponse({ status: "unloaded" });
+      }
+      return jsonResponse({ data: [{ id: "one", status: { value: "unloaded" } }] });
+    };
+
+    let refreshed = 0;
+    registerBasaltCommand(mock.api, state, {
+      globalPath,
+      projectPath,
+      env: {},
+      fetchImpl,
+      onRefresh: () => { refreshed += 1; },
+    });
+    assert.ok(mock.commandHandler);
+
+    const pendingToken = state.syncTokens?.get("demo");
+    const ctx = createMockCtx();
+    await mock.commandHandler!("unload demo/one", ctx.ctx);
+
+    // The old unload finished while the new sync was still pending: the
+    // pending token belongs to the fresh configuration and must survive.
+    assert.ok(pendingToken);
+    assert.notEqual(state.syncTokens?.get("demo"), pendingToken,
+      "the pending sync replaced the old token before the unload finished");
+    const freshToken = state.syncTokens?.get("demo");
+    assert.ok(freshToken, "the pending new-config token was not deleted");
+    assert.equal(state.syncTokenBaseUrls?.get("demo"), newServer.baseUrl);
+    assert.equal(mock.providers.has("demo"), false, "the stale provider was cleaned");
+    assert.equal(state.results.has("demo"), false, "the stale runtime result was cleaned");
+    assert.ok(refreshed > 0, "onRefresh runs after the stale-state cleanup");
+    assert.equal(ctx.notifications.length, 1);
+    assert.match(ctx.notifications[0]?.msg ?? "", /changed/);
+
+    // Release the gated sync: it completes against the preserved token and
+    // registers the fresh configuration.
+    releaseSync();
+    const syncingPromise = syncing;
+    assert.ok(syncingPromise, "the gated sync was started during the unload");
+    const synced = await syncingPromise;
+    assert.ok(synced.ok, "the pending new sync completed successfully");
+    assert.equal(state.results.get("demo")?.server.baseUrl, newServer.baseUrl);
+    assert.ok(mock.providers.has("demo"), "the new provider is registered");
+    assert.ok(state.registeredProviders.has("demo"));
+    assert.deepEqual(mock.unregistered, ["demo"],
+      "only the stale provider cleanup unregistered, once");
+    assert.equal(state.syncTokens?.get("demo"), freshToken,
+      "the token identity is unchanged after the sync completed");
+  });
+
+  it("skips the unload refresh when the configuration cannot be loaded", async () => {
+    const { globalPath, projectPath } = createTempPaths();
+    fs.writeFileSync(globalPath, JSON.stringify({
+      servers: [{ name: "demo", baseUrl: "http://127.0.0.1:8080" }],
+    }));
+    const { mock, requests } = runUnloadRace(
+      globalPath,
+      projectPath,
+      () => {
+        // Corrupt the config so loadConfig throws during the validation.
+        fs.writeFileSync(globalPath, "{ not valid json");
+      },
+    );
+
+    const ctx = createMockCtx();
+    await mock.commandHandler!("unload demo/one", ctx.ctx);
+
+    assert.deepEqual(requests, ["POST /v1/unload"],
+      "an unreadable config never triggers the post-unload refresh");
+    assert.equal(mock.providers.has("demo"), true, "state is left untouched");
+    assert.equal(ctx.notifications.length, 1);
+    assert.equal(ctx.notifications[0]?.level, "warning");
+    assert.match(ctx.notifications[0]?.msg ?? "", /Unloaded "demo\/one"/);
+    assert.match(ctx.notifications[0]?.msg ?? "", /configuration could not be loaded/);
   });
 });

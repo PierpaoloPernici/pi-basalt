@@ -5,6 +5,7 @@ import path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import {
   createRuntimeState,
+  forgetServerState,
   recordSyncFailure,
   removeAndUnregisterServer,
   syncAllServers,
@@ -70,6 +71,46 @@ afterEach(() => {
 });
 
 describe("sync", () => {
+  it("forgetServerState can preserve a pending sync token while cleaning the rest", async () => {
+    const mock = createMockPi();
+    const state = createRuntimeState();
+    const server: BasaltServerConfig = { name: "gpu", baseUrl: "http://gpu:8080" };
+    const result = await syncServer(mock.pi, server, state, {
+      fetchImpl: async () =>
+        jsonResponse({ data: [{ id: "m", status: { value: "loaded" } }] }),
+    });
+    assert.ok(result.ok);
+    const token = state.syncTokens?.get("gpu");
+    assert.ok(token);
+    assert.equal(state.syncTokenBaseUrls?.get("gpu"), "http://gpu:8080");
+
+    // Preserve mode keeps the token and its ownership record but still
+    // cleans provider, signature and result.
+    const cleanedPreserve = forgetServerState(mock.pi, state, "gpu", {
+      preserveSyncToken: true,
+    });
+    assert.equal(cleanedPreserve, true);
+    assert.equal(state.syncTokens?.get("gpu"), token, "token preserved");
+    assert.equal(state.syncTokenBaseUrls?.get("gpu"), "http://gpu:8080",
+      "token ownership preserved");
+    assert.equal(mock.registered.has("gpu"), false, "provider unregistered");
+    assert.equal(state.registeredProviders.has("gpu"), false);
+    assert.equal(state.providerSignatures?.has("gpu"), false);
+    assert.equal(state.results.has("gpu"), false);
+
+    // Default mode deletes the token and its ownership record.
+    const cleanedDefault = forgetServerState(mock.pi, state, "gpu");
+    assert.equal(cleanedDefault, true, "token deletion alone counts as cleaned");
+    assert.equal(state.syncTokens?.has("gpu"), false);
+    assert.equal(state.syncTokenBaseUrls?.has("gpu"), false);
+
+    // A preserve call with nothing left to clean reports no cleanup.
+    assert.equal(
+      forgetServerState(mock.pi, state, "gpu", { preserveSyncToken: true }),
+      false,
+    );
+  });
+
   it("syncs multiple servers when one is ok and one is offline", async () => {
     const tmp = makeTempConfigPath();
     tempDirs.push(tmp.dir);

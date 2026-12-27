@@ -88,6 +88,10 @@ export async function syncServer(
   } else {
     syncToken = Symbol();
     tokens.set(server.name, syncToken);
+    // Remember which configuration this token belongs to, so stale-state
+    // cleanup can tell a fresh-config pending sync from an outdated one.
+    const baseUrls = state.syncTokenBaseUrls ??= new Map<string, string>();
+    baseUrls.set(server.name, server.baseUrl);
   }
   try {
     // An already-aborted signal fails fast instead of issuing a request.
@@ -193,7 +197,10 @@ export async function syncAllServers(
   );
 
   for (const name of state.syncTokens?.keys() ?? []) {
-    if (!enabledNames.has(name)) state.syncTokens?.delete(name);
+    if (!enabledNames.has(name)) {
+      state.syncTokens?.delete(name);
+      state.syncTokenBaseUrls?.delete(name);
+    }
   }
 
   for (const providerId of Array.from(state.registeredProviders)) {
@@ -215,9 +222,11 @@ export async function syncAllServers(
   // or overwrites these tokens, so workers still queued behind the concurrency
   // cap see themselves superseded instead of registering stale servers.
   const syncTokens = state.syncTokens ??= new Map<string, symbol>();
+  const syncTokenBaseUrls = state.syncTokenBaseUrls ??= new Map<string, string>();
   const preassignedTokens = enabledServers.map((server) => {
     const token = Symbol();
     syncTokens.set(server.name, token);
+    syncTokenBaseUrls.set(server.name, server.baseUrl);
     return token;
   });
 
@@ -243,6 +252,47 @@ export async function syncAllServers(
   return results;
 }
 
+/**
+ * Drops every piece of runtime state a server left behind: its pending sync
+ * token (invalidating in-flight syncs), its registered provider (with its
+ * config signature) and its last sync result. Safe to call for names with
+ * no state at all. With `preserveSyncToken: true` the pending sync token
+ * (and its recorded base URL) is kept while everything else is still
+ * cleaned — used when a newer configuration already owns the name and its
+ * in-flight sync must survive the cleanup of the stale state. Returns true
+ * when at least one piece was actually cleaned, so callers can react only
+ * to real cleanup.
+ */
+export function forgetServerState(
+  pi: PiExtensionAPI,
+  state: BasaltRuntimeState,
+  name: string,
+  options?: { preserveSyncToken?: boolean },
+): boolean {
+  let cleaned = false;
+  if (options?.preserveSyncToken === true) {
+    // Keep the token and its ownership record; only the remaining pieces
+    // below can count as cleaned.
+  } else if (state.syncTokens?.delete(name)) {
+    cleaned = true;
+    state.syncTokenBaseUrls?.delete(name);
+  }
+  const providerId = formatProviderId(name);
+  if (state.registeredProviders.has(providerId)) {
+    pi.unregisterProvider(providerId);
+    state.registeredProviders.delete(providerId);
+    cleaned = true;
+  }
+  // Drop an orphaned signature even when no provider is registered anymore.
+  if (state.providerSignatures?.delete(providerId)) {
+    cleaned = true;
+  }
+  if (state.results.delete(name)) {
+    cleaned = true;
+  }
+  return cleaned;
+}
+
 export function removeAndUnregisterServer(
   pi: PiExtensionAPI,
   name: string,
@@ -250,13 +300,6 @@ export function removeAndUnregisterServer(
   globalPath?: string,
 ): boolean {
   const { removed } = removeServer(name, globalPath);
-  state.syncTokens?.delete(name);
-  const providerId = formatProviderId(name);
-  if (state.registeredProviders.has(providerId)) {
-    pi.unregisterProvider(providerId);
-    state.registeredProviders.delete(providerId);
-    state.providerSignatures?.delete(providerId);
-  }
-  state.results.delete(name);
+  forgetServerState(pi, state, name);
   return removed;
 }
