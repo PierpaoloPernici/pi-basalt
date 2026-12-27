@@ -1,5 +1,4 @@
 import { BasaltClientError, fetchHealth, fetchMetrics, unloadModel } from "./client.ts";
-import { getBasaltArgumentCompletions } from "./completions.ts";
 import {
   DEFAULT_GLOBAL_CONFIG_PATH,
   getProjectConfigPath,
@@ -11,7 +10,6 @@ import {
   readConfigFile,
   upsertServer,
 } from "./config.ts";
-import { createLifecycle } from "./lifecycle.ts";
 import { formatProviderId } from "./mapper.ts";
 import {
   recordSyncFailure,
@@ -45,17 +43,9 @@ import {
 
 export { formatServerList } from "./ui.ts";
 
-export interface BasaltCommandOptions {
-  globalPath?: string;
-  projectPath?: string;
-  env?: NodeJS.ProcessEnv;
-  fetchImpl?: typeof fetch;
-  lifecycle?: ReturnType<typeof createLifecycle>;
-  onRefresh?: () => void;
-  signal?: AbortSignal;
-}
-
-type CommandRuntime = BasaltCommandOptions & Required<Pick<BasaltCommandOptions, "lifecycle">>;
+import type { BasaltCommandOptions, CommandRuntime } from "./register.ts";
+export { registerBasaltCommand } from "./register.ts";
+export type { BasaltCommandOptions } from "./register.ts";
 
 const API_PROTOCOLS: BasaltApiProtocol[] = [
   "openai-completions",
@@ -1474,32 +1464,7 @@ async function handleModelLifecycle(
   );
 }
 
-export function registerBasaltCommand(
-  pi: PiExtensionAPI,
-  state: BasaltRuntimeState,
-  config: BasaltCommandOptions = {},
-): void {
-  const options: CommandRuntime = {
-    ...config,
-    lifecycle: config.lifecycle ?? createLifecycle(pi, state, config),
-  };
-  pi.registerCommand("basalt", {
-    description: "Inspect and manage Basalt LLM servers and models",
-    getArgumentCompletions: (prefix) =>
-      getBasaltArgumentCompletions(prefix, state, options),
-    handler: async (args: string, ctx: PiCommandContext): Promise<void> => {
-      try {
-        await dispatchBasaltCommand(pi, state, options, args, ctx);
-      } catch (err) {
-        // Config/IO errors must never reject the handler; Task A guarantees
-        // that config error messages never contain credential values.
-        notify(ctx, `Basalt command failed: ${errorMessage(err)}`, "error");
-      }
-    },
-  });
-}
-
-async function dispatchBasaltCommand(
+export async function dispatchBasaltCommand(
   pi: PiExtensionAPI,
   state: BasaltRuntimeState,
   options: CommandRuntime,

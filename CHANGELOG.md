@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Load command handlers on first use and allow an optional initial discovery wait limit with `PI_BASALT_STARTUP_MS`.
+
 ## [0.4.2] - 2026-12-27
 
 ### Changed

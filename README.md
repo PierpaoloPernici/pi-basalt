@@ -11,7 +11,9 @@
 
 A [**Pi**](https://pi.dev) coding agent extension that discovers, registers, and dynamically updates models served by one or more **Basalt** servers (local or remote with API key), eliminating manual edits to `models.json`.
 
-At startup, pi-basalt queries all enabled servers in parallel and waits for discovery to finish. It registers models from each server that responds successfully. A slow server can delay startup until its discovery timeout expires (`timeoutMs`, 5000 ms by default).
+By default, pi-basalt queries all enabled servers in parallel and waits for discovery to finish. It registers models from each server that responds successfully. A slow server can delay startup until its discovery timeout expires (`timeoutMs`, 5000 ms by default).
+
+To limit the initial wait, run `PI_BASALT_STARTUP_MS=300 pi`. Use `0` to start discovery entirely in the background. Requests keep their normal timeouts and providers appear as servers respond. Leave this variable unset if you need a Basalt model at launch. Late providers may miss default model selection, session restore, `--model`, or `--list-models`.
 
 ---
 
