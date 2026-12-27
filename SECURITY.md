@@ -6,8 +6,8 @@ Security fixes are applied to the latest released version of `pi-basalt`.
 
 | Version | Supported |
 | --- | --- |
-| 0.4.x | Yes |
-| < 0.4 | No |
+| 0.5.x | Yes |
+| < 0.5 | No |
 
 ## Reporting a vulnerability
 
@@ -34,7 +34,7 @@ Pi. It ships with **zero runtime dependencies** (Node.js built-ins only).
   (`!command`) or literals. Resolved values stay in memory, `!command` output is briefly cached
   per environment, and neither resolved nor literal secrets are printed by `/basalt list`,
   prompts, notifications or error messages.
-- Error messages redact resolved API keys and literal header values before they are shown.
+- Discovery errors and load failure details redact API keys and header values resolved for the request.
 
 ### Network
 

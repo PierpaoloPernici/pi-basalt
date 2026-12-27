@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-27
+
 ### Added
 
 - Add targeted subcommands `/basalt refresh <server>` (re-sync one configured server), `/basalt status <server>` (render that server and fetch only its metrics, reporting disabled servers without a refresh hint), and `/basalt info <model>` (full model details for `id` or `server/model` without opening the interactive menu, including failed models stored in `skippedFailed`; ambiguous ids report an error instead of a picker).
