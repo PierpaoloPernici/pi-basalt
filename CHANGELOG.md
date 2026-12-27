@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-27
+
+### Changed
+
+- Publish npm releases via GitHub Actions Trusted Publishing (OIDC) with provenance (`.github/workflows/publish.yml`) and normalize `repository.url` in `package.json`.
+
 ## [0.4.1] - 2026-12-27
 
 ### Security
@@ -101,7 +107,8 @@
 - Pi discovers Basalt models automatically and shows their capabilities in `/model`.
 - Use `/basalt` to manage servers, browse models, switch models, and load or unload them.
 
-[Unreleased]: https://github.com/PierpaoloPernici/pi-basalt/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/PierpaoloPernici/pi-basalt/compare/v0.4.2...HEAD
+[0.4.2]: https://github.com/PierpaoloPernici/pi-basalt/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/PierpaoloPernici/pi-basalt/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/PierpaoloPernici/pi-basalt/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/PierpaoloPernici/pi-basalt/compare/v0.2.0...v0.3.0
