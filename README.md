@@ -200,15 +200,49 @@ Status icons used across lists, pickers, and completions: `●` loaded, `○` un
 | `/basalt list` | Compact model catalog: one header per server with its model count (`[HOLODECK] · 7 models`) and aligned rows with status icon (`●` loaded, `○` unloaded, `◐` loading/starting, `☾` asleep — colored in the TUI; failed models are excluded and shown only in `status`), model id, right-aligned context/output (`256K/32K`) and modalities (`text`, `img`, `vid`). The active model is marked with `▸ `. Long ids are truncated on narrow terminals. Stays fast: no network requests, no latency, reasoning or extras (use `status` for those). |
 | `/basalt status [server]` | Full operational view: server URL, latency and protocol, GPU metrics from `/metrics` (10-cell usage bar with progressive color, `used/total GiB`, VRAM reserve, temperature, utilization — or `VRAM unavailable (<reason>)` when it fails), and aligned model columns with explicit status (`loaded`, `asleep`, `unloaded`, `starting`), modalities, compact reasoning efforts (`efforts=[xh·h·l·off]`), `parent`, `run`/`queue`, `parked` and skipped `failed` models. Pass `<server>` to render only that server and fetch only its metrics (disabled servers report that they are disabled instead of suggesting a refresh); the active model is marked with `▸ `. Narrow terminals truncate long ids and move reasoning/extras to an indented second line instead of wrapping: the available width subtracts the `⬢ Basalt:` notification prefix and a small margin, widths are measured in display columns (CJK and emoji count as two), unknown sync failures show `unknown error`, and two-line rows omit `no-reasoning`. |
 | `/basalt ping` | Probes `/health` on every enabled configured server in parallel and reports latency and state (`ok`, `loading`, model name, or a short error such as `timeout`, `HTTP 401`, `network error`, `aborted`). |
-| `/basalt doctor` | Read-only diagnostics in one report: global/project config presence and validity, `BASALT_URL` fallback, per-server origin and credential kind (`literal (hidden)`, env reference set/missing, `!command` not run), insecure plain-HTTP warnings, health probe (disabled servers skipped), discovered model count, provider registration, and Node version versus `>=22.18`. |
+| `/basalt doctor` | Read-only diagnostics in one report, grouped into indented `Config`, `Servers` and `Runtime` sections with aligned state symbols (`✓`, `·`, `✕`, `◐`) and per-server `Credentials`, `Health`, `Models` and optional `Warning` rows: global/project config presence and validity, `BASALT_URL` fallback, per-server origin and credential kind (`literal (hidden)`, env reference set/missing, `!command` not run), insecure plain-HTTP warnings, health probe (disabled servers skipped), discovered model count, provider registration, and Node version versus `>=22.18`. |
 | `/basalt use [server/model]` | Switches the active session model via `pi.setModel` (or suggests `/model` if unavailable) and honors `loadOnSelect`. |
-| `/basalt info <model>` | Shows full model details for `server/model` or a unique bare model id without opening the interactive menu, including failed models and their failure cause; ambiguous ids ask for `server/model`. |
+| `/basalt info <model>` | Shows full model details for `server/model` or a unique bare model id without opening the interactive menu, including failed models and their failure cause; the model id is the title and the remaining fields are aligned two-column rows (`Provider`, `Status`, `Context`, `Modalities`, `Reasoning`, optional `Parent`/`Queue`); ambiguous ids ask for `server/model`. |
 | `/basalt refresh [server]` | Re-runs discovery on all servers, or only the named configured server, and hot-reloads providers and models in Pi. If discovery fails for a server, Pi removes its models until the next successful sync. |
 | `/basalt add` | Interactive wizard (TUI only): prompts for name and URL, checks `/health` to detect `api_key: true/false`, prompts for API key (`$ENV_VAR`, `!command`, or literal), selects the API protocol, validates `/v1/models`, saves to `~/.pi/agent/basalt.json`, and registers the provider immediately. Server names use letters, digits, `.`, `_` or `-`; an existing name is refused instead of overwritten. |
 | `/basalt edit [name]` | Interactive editor (TUI only) for an existing global server's URL, API key, API protocol, `maxTokensCap`, `includeUnloaded`, and `includeVideoModality`. Project-only servers are refused: edit `.pi/basalt.json` or move the entry to `~/.pi/agent/basalt.json`. Pressing Enter keeps the current value (literal keys are never echoed); enter `-` to clear the API key. |
 | `/basalt remove [name]` | Removes the server from the global config and calls `pi.unregisterProvider(...)` after confirmation. Unknown names are reported as not found without prompting; project-only servers and the `BASALT_URL` fallback are refused. Without a name, only global-config servers are offered. |
 | `/basalt load [server/model]` | Starts a background load and reports the elapsed time when ready. |
 | `/basalt unload [server/model]` | Sends `POST /v1/unload` to the target server and refreshes its state only if the server is still enabled and configured with the same base URL; a server disabled, removed or reconfigured during the request has its stale state cleaned up instead of re-registered, while state and pending syncs already belonging to the new configuration are preserved. |
+
+### Diagnostic output examples
+
+`/basalt info <model>`:
+
+```text
+Qwen4-pi
+  Provider    HOLODECK · http://127.0.0.1:8080
+  Status      ● loaded
+  Context     1M (1048576) · output 32K (32768)
+  Modalities  text, img, vid (video off in Pi)
+  Reasoning   xhigh · high · low · none (default: high)
+  Parent      Qwen4
+  Queue       running=1 · queued=0
+```
+
+`/basalt doctor`:
+
+```text
+Diagnostics
+  Config
+    Global config   ✓ found       /home/pier/.pi/agent/basalt.json
+    Project config  · not found   /home/pier/Projects/example/.pi/basalt.json
+    BASALT_URL      · absent
+
+  Servers
+    HOLODECK  global · enabled
+      Credentials  apiKey literal (hidden)
+      Health       ✓ ok · 1ms
+      Models       7 models discovered · provider registered
+
+  Runtime
+    Node  v22.18.0  ✓ ok (requires >=22.18)
+```
 
 ---
 
