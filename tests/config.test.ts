@@ -14,6 +14,7 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import {
   DEFAULT_GLOBAL_CONFIG_PATH,
+  formatSafeBaseUrl,
   getProjectConfigPath,
   isInsecureRemoteBaseUrl,
   loadConfig,
@@ -24,6 +25,7 @@ import {
   resolveSecretValueAsync,
   saveGlobalConfig,
   upsertServer,
+  VALID_API_PROTOCOLS,
 } from "../src/config.ts";
 import type { BasaltServerConfig } from "../src/types.ts";
 
@@ -134,6 +136,37 @@ describe("normalizeBaseUrl", () => {
       normalizeBaseUrl("https://gpu.example.com/basalt/v1/"),
       "https://gpu.example.com/basalt",
     );
+  });
+});
+
+describe("formatSafeBaseUrl", () => {
+  it("returns normalized URL for valid http(s) inputs", () => {
+    assert.equal(
+      formatSafeBaseUrl("  http://localhost:8080/v1/  "),
+      "http://localhost:8080",
+    );
+    assert.equal(
+      formatSafeBaseUrl("https://gpu.example.com/basalt/v1"),
+      "https://gpu.example.com/basalt",
+    );
+  });
+
+  it("returns empty string for invalid, credentialed, query, fragment, or missing URLs", () => {
+    for (const input of [
+      undefined,
+      null,
+      42,
+      "",
+      "   ",
+      "not-a-url",
+      "ftp://gpu.example.com",
+      "https://user:pass@gpu.example.com",
+      "https://user@gpu.example.com",
+      "http://localhost:8080?key=secret",
+      "https://gpu.example.com#frag",
+    ]) {
+      assert.equal(formatSafeBaseUrl(input), "");
+    }
   });
 });
 
@@ -298,7 +331,7 @@ describe("loadConfig", () => {
       });
       assert.equal(withoutKey.servers.length, 1);
       assert.equal(withoutKey.servers[0].name, "basalt");
-      assert.equal(withoutKey.servers[0].baseUrl, "http://127.0.0.1:8080/v1");
+      assert.equal(withoutKey.servers[0].baseUrl, "http://127.0.0.1:8080");
       assert.equal(withoutKey.servers[0].apiKey, undefined);
 
       const withKey = loadConfig({
@@ -315,6 +348,75 @@ describe("loadConfig", () => {
           baseUrl: "https://gpu.example.com",
           apiKey: "$BASALT_API_KEY",
         },
+      ]);
+    });
+  });
+
+  it("rejects BASALT_URL with credentials or invalid URLs without echoing secrets", () => {
+    withTempDir((dir) => {
+      const globalPath = path.join(dir, "global.json");
+      const projectPath = path.join(dir, "project.json");
+      for (const badUrl of [
+        "https://user:pass@host",
+        "http://user:pass@host:8080/v1",
+        "https://host?secret=user",
+        "https://host#pass",
+        "ftp://user:pass@host",
+        "not-a-url",
+      ]) {
+        assert.throws(
+          () => loadConfig({ globalPath, projectPath, env: { BASALT_URL: badUrl } }),
+          (error) => {
+            assert.ok(error instanceof Error);
+            assert.equal(
+              error.message,
+              "Invalid BASALT_URL environment variable: expected a valid http(s) URL without credentials, query parameters, or fragments.",
+            );
+            assert.doesNotMatch(error.message, /user|pass/);
+            return true;
+          },
+        );
+      }
+    });
+  });
+
+  it("rejects global or standalone project servers missing baseUrl while allowing partial project overrides", () => {
+    withTempDir((dir) => {
+      const globalPath = path.join(dir, "global.json");
+      const projectPath = path.join(dir, "project.json");
+
+      // Global server missing baseUrl fails immediately.
+      writeFileSync(globalPath, JSON.stringify({ servers: [{ name: "gpu" }] }));
+      assert.throws(
+        () => loadConfig({ globalPath, projectPath }),
+        /servers\[0\]\.baseUrl is required/,
+      );
+
+      // Standalone project server missing baseUrl fails after merge.
+      rmSync(globalPath, { force: true });
+      writeFileSync(projectPath, JSON.stringify({ servers: [{ name: "local\n" }] }));
+      assert.throws(
+        () => loadConfig({ globalPath, projectPath }),
+        /servers\[0\]\.name must not contain control characters/,
+      );
+
+      writeFileSync(projectPath, JSON.stringify({ servers: [{ name: "local", timeoutMs: 2000 }] }));
+      assert.throws(
+        () => loadConfig({ globalPath, projectPath }),
+        /Invalid Basalt config: server "local" is missing required "baseUrl"/,
+      );
+
+      // Partial project override without baseUrl succeeds when matching global server exists.
+      writeFileSync(
+        globalPath,
+        JSON.stringify({ servers: [{ name: "gpu", baseUrl: "https://gpu.example" }] }),
+      );
+      writeFileSync(
+        projectPath,
+        JSON.stringify({ servers: [{ name: "gpu", timeoutMs: 2000 }] }),
+      );
+      assert.deepEqual(loadConfig({ globalPath, projectPath }).servers, [
+        { name: "gpu", baseUrl: "https://gpu.example", timeoutMs: 2000 },
       ]);
     });
   });
@@ -499,6 +601,49 @@ describe("readConfigFile validation", () => {
       // baseUrl is optional for project-only overrides of global entries.
       writeFileSync(globalPath, JSON.stringify({ servers: [{ name: "gpu" }] }));
       assert.deepEqual(readConfigFile(globalPath)?.servers, [{ name: "gpu" }]);
+      assert.throws(
+        () => readConfigFile(globalPath, { requireBaseUrl: true }),
+        /servers\[0\]\.baseUrl is required/,
+      );
+    });
+  });
+
+  it("rejects control characters and newlines in server names", () => {
+    withTempDir((dir) => {
+      const globalPath = path.join(dir, "global.json");
+      for (const badName of ["gpu\nline", "gpu\r", "gpu\t1", "gpu\u0000", "gpu\u007f", "gpu\u009b"]) {
+        writeFileSync(
+          globalPath,
+          JSON.stringify({ servers: [{ name: badName, baseUrl: "https://gpu.example" }] }),
+        );
+        assert.throws(
+          () => readConfigFile(globalPath),
+          /servers\[0\]\.name must not contain control characters/,
+        );
+      }
+    });
+  });
+
+  it("validates server.api against supported protocols", () => {
+    withTempDir((dir) => {
+      const globalPath = path.join(dir, "global.json");
+      for (const api of VALID_API_PROTOCOLS) {
+        writeFileSync(
+          globalPath,
+          JSON.stringify({ servers: [{ name: "gpu", baseUrl: "https://gpu.example", api }] }),
+        );
+        assert.equal(readConfigFile(globalPath)?.servers[0].api, api);
+      }
+      for (const badApi of ["invalid-api", "", 42, null]) {
+        writeFileSync(
+          globalPath,
+          JSON.stringify({ servers: [{ name: "gpu", baseUrl: "https://gpu.example", api: badApi }] }),
+        );
+        assert.throws(
+          () => readConfigFile(globalPath),
+          /servers\[0\]\.api must be one of openai-completions, openai-responses, anthropic-messages/,
+        );
+      }
     });
   });
 
@@ -911,6 +1056,11 @@ describe("basalt config JSON Schema", () => {
     const namePattern = new RegExp(schema.$defs.server.properties.name.pattern);
     assert.equal(namePattern.test("gpu"), true);
     assert.equal(namePattern.test("   "), false);
+    assert.equal(namePattern.test("gpu\nline"), false);
+    assert.equal(namePattern.test("gpu\t1"), false);
+    assert.equal(namePattern.test("gpu\u0000"), false);
+    assert.equal(namePattern.test("gpu\u007f"), false);
+    assert.equal(namePattern.test("gpu\u009b"), false);
     const baseUrlPattern = new RegExp(schema.$defs.server.properties.baseUrl.pattern);
     for (const valid of ["http://127.0.0.1:8080", "https://gpu.example.com/basalt", "http://host/v1"]) {
       assert.equal(baseUrlPattern.test(valid), true, `schema should accept ${valid}`);

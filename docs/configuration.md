@@ -63,7 +63,7 @@ Example global configuration with a local and a remote server:
 | `includeUnloaded` | `boolean` | `true` | Include unloaded or sleeping models in discovery. |
 | `includeVideoModality` | `boolean` | `false` | Include the `video` input modality in Pi when reported by the model. |
 | `maxTokensCap` | `integer` | `32768` | Upper bound applied to each model's `maxTokens`. |
-| `timeoutMs` | `integer` | `5000` | Per-request timeout for discovery and client requests, in milliseconds. |
+| `timeoutMs` | `integer` | `5000` / `30000` / `15000` | Per-request timeout in milliseconds. When omitted, defaults to `5000` ms for discovery (`/v1/models`) and `/metrics`, `30000` ms for `/v1/load`, and `15000` ms for `/v1/unload`. Setting `timeoutMs` overrides all per-request timeouts. |
 | `loadTimeoutMs` | `integer` | `300000` | Overall model load readiness deadline, in milliseconds. |
 | `loadOnSelect` | `string` | `"ask"` | Behavior when explicitly selecting an unloaded model: `ask`, `always`, or `lazy`. |
 | `modelOverrides` | `object` | — | Per-model overrides keyed by model ID (`maxTokens`, `contextWindow`, `reasoning`, `name`). |

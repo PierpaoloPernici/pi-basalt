@@ -1,5 +1,5 @@
 import { normalizeBaseUrl } from "./config.ts";
-import { redactSecrets } from "./sanitize.ts";
+import { normalizeSecrets, redactSecrets } from "./sanitize.ts";
 import type {
   BasaltApiProtocol,
   BasaltModelRow,
@@ -170,13 +170,51 @@ function asNonEmptyString(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() !== "" ? value : undefined;
 }
 
-/** Redacts known secrets from a normalized row's status error, if any. */
-function redactStatusError(row: BasaltModelRow, secrets: string[]): void {
-  const status = row.status;
-  if (secrets.length === 0) return;
-  if (status !== undefined && typeof status.error === "string") {
-    status.error = redactSecrets(status.error, secrets);
+const CANONICAL_MODEL_STATUSES = new Set([
+  "loaded",
+  "loading",
+  "unloaded",
+  "starting",
+  "failed",
+  "asleep",
+]);
+
+/**
+ * Redacts known secrets from a normalized row's display fields in-place.
+ * Canonical protocol statuses are preserved so a secret matching a status
+ * token cannot alter model classification; arbitrary status strings are
+ * redacted. Returns `false` when an identifier (`id` or `parent`) reflects a
+ * secret so callers drop the row rather than displaying a broken identifier.
+ */
+function redactModelRow(row: BasaltModelRow, secrets: string[]): boolean {
+  const normalizedSecrets = normalizeSecrets(secrets);
+  if (normalizedSecrets.length === 0) return true;
+
+  if (redactSecrets(row.id, normalizedSecrets) !== row.id) {
+    return false;
   }
+  if (row.parent !== undefined && redactSecrets(row.parent, normalizedSecrets) !== row.parent) {
+    return false;
+  }
+
+  if (row.status !== undefined) {
+    if (!CANONICAL_MODEL_STATUSES.has(row.status.value)) {
+      row.status.value = redactSecrets(row.status.value, normalizedSecrets);
+    }
+    if (typeof row.status.error === "string") {
+      row.status.error = redactSecrets(row.status.error, normalizedSecrets);
+    }
+  }
+  if (row.reasoning?.supported_efforts) {
+    row.reasoning.supported_efforts = row.reasoning.supported_efforts.map((effort) =>
+      redactSecrets(effort, normalizedSecrets),
+    );
+  }
+  if (typeof row.reasoning?.default_effort === "string") {
+    row.reasoning.default_effort = redactSecrets(row.reasoning.default_effort, normalizedSecrets);
+  }
+
+  return true;
 }
 
 function asFiniteNumber(value: unknown): number | undefined {
@@ -345,15 +383,17 @@ export function mapBasaltModel(
 ): MappedBasaltModel | null {
   const normalized = normalizeModelRow(row);
   if (normalized === null) return null;
-  // Server-supplied failure reasons may echo credentials: redact before the
-  // row reaches any mapped output (raw included).
-  redactStatusError(normalized, secrets);
-
+  // Classify status before redaction so credentials matching protocol status
+  // tokens cannot alter filtering.
   const status = normalized.status?.value ?? "loaded";
+  // Server-supplied fields may echo credentials: drop rows whose identifiers
+  // reflect a secret and redact all remaining display fields before mapping.
+  if (!redactModelRow(normalized, secrets)) return null;
+
   if (status === "failed") {
     return null;
   }
-  if (status === "unloaded" && server.includeUnloaded === false) {
+  if ((status === "unloaded" || normalized.asleep === true) && server.includeUnloaded === false) {
     return null;
   }
   return buildMappedModel(normalized, server);
@@ -387,23 +427,28 @@ export function mapBasaltModels(
   const mapped: MappedBasaltModel[] = [];
   const skippedFailed: BasaltModelRow[] = [];
 
+  let hasStarting = false;
   for (const entry of rows) {
     const normalized = normalizeModelRow(entry);
     // Rows without a plain-object shape or a valid id are dropped silently.
     if (normalized === null) continue;
-    redactStatusError(normalized, secrets);
+    // Classify status before redaction so credentials matching protocol status
+    // tokens cannot alter filtering, skippedFailed or hasStarting.
     const status = normalized.status?.value ?? "loaded";
+    if (!redactModelRow(normalized, secrets)) continue;
     if (status === "failed") {
       skippedFailed.push(normalized);
       continue;
     }
-    if (status === "unloaded" && server.includeUnloaded === false) {
+    if ((status === "unloaded" || normalized.asleep === true) && server.includeUnloaded === false) {
       continue;
+    }
+    if (status === "starting") {
+      hasStarting = true;
     }
     mapped.push(buildMappedModel(normalized, server));
   }
 
-  const hasStarting = mapped.some((m) => m.status === "starting");
   return { mapped, skippedFailed, hasStarting };
 }
 

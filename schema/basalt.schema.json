@@ -25,8 +25,8 @@
         "name": {
           "type": "string",
           "minLength": 1,
-          "pattern": "\\S",
-          "description": "Server name; also used as the Pi provider ID (trimmed). Must contain at least one non-whitespace character. /basalt add accepts letters, digits, '.', '_' and '-'."
+          "pattern": "^(?!.*[\\u0000-\\u001f\\u007f-\\u009f]).*\\S.*$",
+          "description": "Server name; also used as the Pi provider ID (trimmed). Must contain at least one non-whitespace character and no control characters. /basalt add accepts letters, digits, '.', '_' and '-'."
         },
         "baseUrl": {
           "type": "string",

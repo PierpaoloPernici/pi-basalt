@@ -1,6 +1,7 @@
 import { BasaltClientError, fetchHealth, fetchMetrics, unloadModel } from "./client.ts";
 import {
   DEFAULT_GLOBAL_CONFIG_PATH,
+  formatSafeBaseUrl,
   getProjectConfigPath,
   isSecretReference,
   isInsecureRemoteBaseUrl,
@@ -1084,15 +1085,24 @@ async function handleEdit(
   const globalFile = readConfigFile(
     options?.globalPath ?? DEFAULT_GLOBAL_CONFIG_PATH,
   );
-  const inGlobal = globalFile?.servers.some((s) => s.name === name) ?? false;
-  if (!inGlobal && isProjectServer(name, options)) {
+  const globalEntry = globalFile?.servers.find((s) => s.name === name);
+  const projectFile = readConfigFile(
+    options?.projectPath ?? getProjectConfigPath(),
+  );
+  const projectEntry = projectFile?.servers.find((s) => s.name === name);
+  if (!globalEntry && projectEntry) {
     notifyProjectOnlyServer(ctx, name, options);
     return;
   }
 
+  const baseForEdit = globalEntry ?? existing;
+
+  const safeExistingUrl = formatSafeBaseUrl(baseForEdit.baseUrl);
   const rawUrl = await ctx.ui.input(
-    `Server URL (Enter to keep: ${existing.baseUrl})`,
-    existing.baseUrl,
+    safeExistingUrl
+      ? `Server URL (Enter to keep: ${safeExistingUrl})`
+      : "Server URL (Enter for: http://127.0.0.1:8080)",
+    safeExistingUrl,
   );
   if (rawUrl === undefined) {
     notify(ctx, "Edit server canceled.", "info");
@@ -1101,20 +1111,22 @@ async function handleEdit(
 
   let baseUrl: string;
   try {
-    baseUrl = normalizeBaseUrl(rawUrl.trim() || existing.baseUrl);
+    baseUrl = normalizeBaseUrl(
+      rawUrl.trim() || (safeExistingUrl || "http://127.0.0.1:8080"),
+    );
   } catch (err) {
     notify(ctx, `Invalid server URL: ${errorMessage(err)}`, "error");
     return;
   }
 
-  const isRef = isSecretReference(existing.apiKey);
-  const hasLiteralKey = Boolean(existing.apiKey && !isRef);
+  const isRef = isSecretReference(baseForEdit.apiKey);
+  const hasLiteralKey = Boolean(baseForEdit.apiKey && !isRef);
 
   let keyPrompt: string;
   let keyDefault: string;
   if (isRef) {
-    keyPrompt = `API key (Enter to keep ${existing.apiKey}, '-' to clear, or new value)`;
-    keyDefault = existing.apiKey ?? "";
+    keyPrompt = `API key (Enter to keep ${baseForEdit.apiKey}, '-' to clear, or new value)`;
+    keyDefault = baseForEdit.apiKey ?? "";
   } else if (hasLiteralKey) {
     keyPrompt =
       "API key (Enter to keep current, '-' to clear, or new value)";
@@ -1134,7 +1146,7 @@ async function handleEdit(
   const trimmedKey = rawApiKey.trim();
   let nextApiKey: string | undefined;
   if (trimmedKey === "") {
-    nextApiKey = existing.apiKey;
+    nextApiKey = baseForEdit.apiKey;
   } else if (trimmedKey === "-") {
     nextApiKey = undefined;
   } else {
@@ -1142,8 +1154,8 @@ async function handleEdit(
   }
 
   const currentApi: BasaltApiProtocol =
-    existing.api && isApiProtocol(existing.api)
-      ? existing.api
+    baseForEdit.api && isApiProtocol(baseForEdit.api)
+      ? baseForEdit.api
       : "openai-completions";
   const orderedProtocols: BasaltApiProtocol[] = [
     currentApi,
@@ -1158,7 +1170,7 @@ async function handleEdit(
     ? selectedApi
     : currentApi;
 
-  const currentMaxTokens = existing.maxTokensCap ?? 32768;
+  const currentMaxTokens = baseForEdit.maxTokensCap ?? 32768;
   const rawMaxTokens = await ctx.ui.input(
     `Max tokens cap (Enter to keep: ${currentMaxTokens})`,
     String(currentMaxTokens),
@@ -1186,7 +1198,7 @@ async function handleEdit(
 
   const includeUnloadedChoice = await ctx.ui.select(
     "Include unloaded models",
-    existing.includeUnloaded === false ? ["No", "Yes"] : ["Yes", "No"],
+    baseForEdit.includeUnloaded === false ? ["No", "Yes"] : ["Yes", "No"],
   );
   if (includeUnloadedChoice === undefined) {
     notify(ctx, "Edit server canceled.", "info");
@@ -1196,7 +1208,7 @@ async function handleEdit(
 
   const includeVideoChoice = await ctx.ui.select(
     "Include video modality in Pi input",
-    existing.includeVideoModality === true ? ["Yes", "No"] : ["No", "Yes"],
+    baseForEdit.includeVideoModality === true ? ["Yes", "No"] : ["No", "Yes"],
   );
   if (includeVideoChoice === undefined) {
     notify(ctx, "Edit server canceled.", "info");
@@ -1204,8 +1216,8 @@ async function handleEdit(
   }
   const includeVideoModality = includeVideoChoice === "Yes";
 
-  const updated: BasaltServerConfig = {
-    ...existing,
+  const updatedGlobal: BasaltServerConfig = {
+    ...baseForEdit,
     baseUrl,
     api,
     maxTokensCap: parsedMaxTokens,
@@ -1213,21 +1225,60 @@ async function handleEdit(
     includeVideoModality,
   };
   if (nextApiKey !== undefined) {
-    updated.apiKey = nextApiKey;
+    updatedGlobal.apiKey = nextApiKey;
   } else {
-    delete updated.apiKey;
+    delete updatedGlobal.apiKey;
+  }
+
+  const effectiveServer: BasaltServerConfig = projectEntry
+    ? { ...updatedGlobal, ...projectEntry }
+    : updatedGlobal;
+
+  if (
+    (updatedGlobal.apiKey || updatedGlobal.headers) &&
+    projectEntry &&
+    Object.hasOwn(projectEntry, "baseUrl") &&
+    formatSafeBaseUrl(projectEntry.baseUrl) !== formatSafeBaseUrl(updatedGlobal.baseUrl)
+  ) {
+    notify(ctx,
+      "Project Basalt config cannot change the URL of an authenticated server. Update ~/.pi/agent/basalt.json.",
+      "error",
+    );
+    return;
+  }
+
+  if (effectiveServer.enabled === false) {
+    upsertServer(updatedGlobal, options?.globalPath);
+    state.syncTokens?.delete(name);
+    state.syncTokenBaseUrls?.delete(name);
+    state.results.delete(name);
+    const providerId = formatProviderId(name);
+    if (state.registeredProviders.has(providerId)) {
+      pi.unregisterProvider(providerId);
+      state.registeredProviders.delete(providerId);
+      state.providerSignatures?.delete(providerId);
+    }
+    options?.onRefresh?.();
+    notify(ctx,
+      `Updated disabled Basalt server "${name}" (${baseUrl}). Enable it to sync models.`,
+      "info",
+    );
+    return;
   }
 
   // Warn before the validation request so credentials are never sent over
   // plain HTTP before the user has been told.
-  if ((updated.apiKey || updated.headers) && isInsecureRemoteBaseUrl(baseUrl)) {
+  if (
+    (effectiveServer.apiKey || effectiveServer.headers) &&
+    isInsecureRemoteBaseUrl(effectiveServer.baseUrl)
+  ) {
     notify(ctx,
       `Server "${name}" sends credentials over plain HTTP. Use HTTPS for remote servers.`,
       "warning",
     );
   }
 
-  const result = await syncServer(pi, updated, state, {
+  const result = await syncServer(pi, effectiveServer, state, {
     deferFailure: true,
     env: options?.env,
     fetchImpl: options?.fetchImpl,
@@ -1249,7 +1300,10 @@ async function handleEdit(
 
   if (!result.ok) {
     let safeError = scrubSecret(result.error ?? "unknown error", nextApiKey);
-    safeError = scrubSecret(safeError, existing.apiKey);
+    safeError = scrubSecret(safeError, baseForEdit.apiKey);
+    if (existing.apiKey && existing.apiKey !== baseForEdit.apiKey) {
+      safeError = scrubSecret(safeError, existing.apiKey);
+    }
     const saveAnyway = await ctx.ui.confirm(
       `Validation failed for "${name}" (${safeError}). Save anyway?`,
     );
@@ -1259,7 +1313,7 @@ async function handleEdit(
     }
   }
 
-  upsertServer(updated, options?.globalPath);
+  upsertServer(updatedGlobal, options?.globalPath);
   if (!result.ok) recordSyncFailure(pi, state, result);
   options?.onRefresh?.();
 
@@ -1345,6 +1399,21 @@ async function handleRemove(
     // Not defined in any config: there is nothing to remove, and an unknown
     // name must never reach the confirmation prompt.
     notify(ctx, `Server "${name}" was not found.`, "error");
+    return;
+  }
+
+  const projectPath = options?.projectPath ?? getProjectConfigPath();
+  const projectFile = readConfigFile(projectPath);
+  const projectOverrideWithoutUrl =
+    projectFile?.servers.some(
+      (s) => s.name === name && !Object.hasOwn(s, "baseUrl"),
+    ) ?? false;
+  if (projectOverrideWithoutUrl) {
+    notify(
+      ctx,
+      `Cannot remove "${name}" from global config because the project config overrides it without a baseUrl. Remove or add baseUrl to "${name}" in ${projectPath} first.`,
+      "error",
+    );
     return;
   }
 

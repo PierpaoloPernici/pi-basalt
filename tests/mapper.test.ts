@@ -254,7 +254,7 @@ describe("mapBasaltModel", () => {
     assert.deepEqual(noReasoning.supportedEfforts, []);
   });
 
-  it("skips failed models and toggles unloaded models", () => {
+  it("skips failed models and toggles unloaded and asleep models", () => {
     const failedRow: BasaltModelRow = {
       id: "broken",
       status: { value: "failed", error: "OOM" },
@@ -264,14 +264,28 @@ describe("mapBasaltModel", () => {
     const unloadedRow: BasaltModelRow = {
       id: "parked",
       status: { value: "unloaded" },
+    };
+    const asleepLoadedRow: BasaltModelRow = {
+      id: "napping",
+      status: { value: "loaded" },
       asleep: true,
     };
-    const included = mapBasaltModel(unloadedRow, baseServer);
-    assert.ok(included);
-    assert.equal(included.asleep, true);
 
+    // Default (includeUnloaded unset) and includeUnloaded: true include both.
+    assert.ok(mapBasaltModel(unloadedRow, baseServer));
+    const includedAsleep = mapBasaltModel(asleepLoadedRow, baseServer);
+    assert.ok(includedAsleep);
+    assert.equal(includedAsleep.asleep, true);
+    assert.ok(mapBasaltModel(unloadedRow, { ...baseServer, includeUnloaded: true }));
+    assert.ok(mapBasaltModel(asleepLoadedRow, { ...baseServer, includeUnloaded: true }));
+
+    // includeUnloaded: false filters both unloaded and asleep models.
     assert.equal(
       mapBasaltModel(unloadedRow, { ...baseServer, includeUnloaded: false }),
+      null,
+    );
+    assert.equal(
+      mapBasaltModel(asleepLoadedRow, { ...baseServer, includeUnloaded: false }),
       null,
     );
   });
@@ -312,12 +326,13 @@ describe("mapBasaltModel", () => {
 });
 
 describe("mapBasaltModels", () => {
-  it("separates failed models and detects starting status", () => {
+  it("separates failed models, filters unloaded and asleep models, and detects starting status", () => {
     const rows: BasaltModelRow[] = [
       { id: "ready", status: { value: "loaded" } },
       { id: "booting", status: { value: "starting" } },
       { id: "dead", status: { value: "failed", error: "bad weights" } },
       { id: "cold", status: { value: "unloaded" } },
+      { id: "napping", status: { value: "loaded" }, asleep: true },
     ];
 
     const res = mapBasaltModels(rows, { ...baseServer, includeUnloaded: false });
@@ -330,6 +345,17 @@ describe("mapBasaltModels", () => {
       ["dead"],
     );
     assert.equal(res.hasStarting, true);
+
+    const includedDefault = mapBasaltModels(rows, baseServer);
+    assert.deepEqual(
+      includedDefault.mapped.map((m) => m.config.id),
+      ["ready", "booting", "cold", "napping"],
+    );
+    const includedExplicit = mapBasaltModels(rows, { ...baseServer, includeUnloaded: true });
+    assert.deepEqual(
+      includedExplicit.mapped.map((m) => m.config.id),
+      ["ready", "booting", "cold", "napping"],
+    );
 
     const noStart = mapBasaltModels([{ id: "ok" }], baseServer);
     assert.equal(noStart.hasStarting, false);
@@ -391,6 +417,68 @@ describe("mapBasaltModels", () => {
     const plain = mapBasaltModel(row, baseServer);
     assert.ok(plain);
     assert.equal(plain.statusError, "key sk-one leaked");
+  });
+
+  it("drops rows whose id or parent contains a secret, including failed rows", () => {
+    const secrets = ["sk-secret-abc"];
+    const secretId = { id: "model-sk-secret-abc", status: { value: "loaded" } };
+    const secretParent = { id: "adapter", parent: "base-sk-secret-abc", status: { value: "loaded" } };
+    const failedSecretId = { id: "broken-sk-secret-abc", status: { value: "failed", error: "boom" } };
+    const failedSecretParent = { id: "broken-adapter", parent: "sk-secret-abc", status: { value: "failed", error: "boom" } };
+    const clean = { id: "clean", status: { value: "loaded" } };
+    const cleanFailed = { id: "clean-failed", status: { value: "failed", error: "OOM" } };
+
+    assert.equal(mapBasaltModel(secretId, baseServer, secrets), null);
+    assert.equal(mapBasaltModel(secretParent, baseServer, secrets), null);
+    assert.equal(mapBasaltModel(failedSecretId, baseServer, secrets), null);
+    assert.equal(mapBasaltModel(failedSecretParent, baseServer, secrets), null);
+
+    const res = mapBasaltModels(
+      [secretId, secretParent, failedSecretId, failedSecretParent, clean, cleanFailed],
+      baseServer,
+      secrets,
+    );
+    assert.deepEqual(
+      res.mapped.map((m) => m.config.id),
+      ["clean"],
+    );
+    assert.deepEqual(
+      res.skippedFailed.map((m) => m.id),
+      ["clean-failed"],
+    );
+    assert.equal(JSON.stringify(res).includes("sk-secret-abc"), false);
+  });
+
+  it("redacts secrets in status.value, status.error, supported_efforts, and default_effort", () => {
+    const secrets = ["sk-secret-xyz"];
+    const row = {
+      id: "leaky-fields",
+      status: { value: "weird-sk-secret-xyz", error: "failed sk-secret-xyz" },
+      reasoning: {
+        supported_efforts: ["high", "effort-sk-secret-xyz"],
+        default_effort: "sk-secret-xyz",
+      },
+    };
+
+    const single = mapBasaltModel(structuredClone(row), baseServer, secrets);
+    assert.ok(single);
+    assert.equal(single.status, "weird-[REDACTED]");
+    assert.equal(single.statusError, "failed [REDACTED]");
+    assert.deepEqual(single.supportedEfforts, ["high", "effort-[REDACTED]"]);
+    assert.equal(single.defaultEffort, "[REDACTED]");
+    assert.equal(single.raw.status?.value, "weird-[REDACTED]");
+    assert.equal(single.raw.status?.error, "failed [REDACTED]");
+    assert.deepEqual(single.raw.reasoning?.supported_efforts, ["high", "effort-[REDACTED]"]);
+    assert.equal(single.raw.reasoning?.default_effort, "[REDACTED]");
+    assert.equal(JSON.stringify(single).includes("sk-secret-xyz"), false);
+
+    const multi = mapBasaltModels([structuredClone(row)], baseServer, secrets);
+    assert.equal(multi.mapped.length, 1);
+    assert.equal(multi.mapped[0].status, "weird-[REDACTED]");
+    assert.equal(multi.mapped[0].statusError, "failed [REDACTED]");
+    assert.deepEqual(multi.mapped[0].supportedEfforts, ["high", "effort-[REDACTED]"]);
+    assert.equal(multi.mapped[0].defaultEffort, "[REDACTED]");
+    assert.equal(JSON.stringify(multi).includes("sk-secret-xyz"), false);
   });
 });
 
@@ -522,6 +610,60 @@ describe("defensive model row mapping", () => {
       ["bad"],
     );
     assert.equal(res.hasStarting, false);
+  });
+
+  it("classifies canonical statuses even when secrets match status tokens", () => {
+    const secrets = ["failed", "unloaded", "starting", "load", "sk-secret-123"];
+    const server = { ...baseServer, includeUnloaded: false };
+
+    assert.equal(
+      mapBasaltModel({ id: "m1", status: { value: "failed" } }, server, secrets),
+      null,
+    );
+    assert.equal(
+      mapBasaltModel({ id: "m2", status: { value: "unloaded" } }, server, secrets),
+      null,
+    );
+    const starting = mapBasaltModel(
+      { id: "m3", status: { value: "starting" } },
+      server,
+      secrets,
+    );
+    assert.ok(starting);
+    assert.equal(starting.status, "starting");
+
+    const custom = mapBasaltModel(
+      { id: "m4", status: { value: "custom-sk-secret-123" } },
+      server,
+      secrets,
+    );
+    assert.ok(custom);
+    assert.equal(custom.status, "custom-[REDACTED]");
+
+    const batch = mapBasaltModels(
+      [
+        { id: "m0", status: { value: "loaded" } },
+        { id: "m1", status: { value: "failed", error: "oops sk-secret-123" } },
+        { id: "m2", status: { value: "unloaded" } },
+        { id: "m3", status: { value: "starting" } },
+        { id: "m4", status: { value: "custom-sk-secret-123" } },
+      ],
+      server,
+      secrets,
+    );
+    assert.deepEqual(
+      batch.mapped.map((m) => [m.config.id, m.status]),
+      [
+        ["m0", "loaded"],
+        ["m3", "starting"],
+        ["m4", "custom-[REDACTED]"],
+      ],
+    );
+    assert.deepEqual(
+      batch.skippedFailed.map((m) => [m.id, m.status?.value, m.status?.error]),
+      [["m1", "failed", "oops [REDACTED]"]],
+    );
+    assert.equal(batch.hasStarting, true);
   });
 });
 

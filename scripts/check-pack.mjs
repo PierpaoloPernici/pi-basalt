@@ -15,6 +15,8 @@ const REQUIRED = [
   "src/config.ts",
   "src/lifecycle.ts",
   "src/mapper.ts",
+  "src/register.ts",
+  "src/sanitize.ts",
   "src/status.ts",
   "src/sync.ts",
   "src/types.ts",

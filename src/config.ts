@@ -13,7 +13,12 @@ import {
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { BasaltConfigFile, BasaltServerConfig } from "./types.ts";
+import { sanitizeText } from "./sanitize.ts";
+import type {
+  BasaltApiProtocol,
+  BasaltConfigFile,
+  BasaltServerConfig,
+} from "./types.ts";
 
 export const DEFAULT_GLOBAL_CONFIG_PATH = path.join(
   os.homedir(),
@@ -72,6 +77,25 @@ export function normalizeBaseUrl(url: string): string {
   }
 
   return `${parsed.origin}${pathname}`;
+}
+
+export const VALID_API_PROTOCOLS: readonly BasaltApiProtocol[] = [
+  "openai-completions",
+  "openai-responses",
+  "anthropic-messages",
+];
+
+/**
+ * Returns the normalized http(s) base URL when valid (no credentials, query,
+ * or fragment), or an empty string otherwise. Safe for UI display and defaults.
+ */
+export function formatSafeBaseUrl(baseUrl: unknown): string {
+  if (typeof baseUrl !== "string" || !baseUrl.trim()) return "";
+  try {
+    return normalizeBaseUrl(baseUrl);
+  } catch {
+    return "";
+  }
 }
 
 /**
@@ -314,7 +338,10 @@ export async function resolveSecretValueAsync(
   return result;
 }
 
-export function readConfigFile(filePath: string): BasaltConfigFile | null {
+export function readConfigFile(
+  filePath: string,
+  options?: { requireBaseUrl?: boolean },
+): BasaltConfigFile | null {
   let raw: string;
   try {
     raw = readFileSync(filePath, "utf8");
@@ -363,6 +390,11 @@ export function readConfigFile(filePath: string): BasaltConfigFile | null {
         `Invalid Basalt config file (${filePath}): servers[${i}].name must be a non-empty string`,
       );
     }
+    if (/[\u0000-\u001f\u007f-\u009f]/.test(server.name)) {
+      throw new Error(
+        `Invalid Basalt config file (${filePath}): servers[${i}].name must not contain control characters`,
+      );
+    }
     const trimmedName = server.name.trim();
     const previousIndex = seenNames.get(trimmedName);
     if (previousIndex !== undefined) {
@@ -371,6 +403,11 @@ export function readConfigFile(filePath: string): BasaltConfigFile | null {
       );
     }
     seenNames.set(trimmedName, i);
+    if (options?.requireBaseUrl && !Object.hasOwn(server, "baseUrl")) {
+      throw new Error(
+        `Invalid Basalt config file (${filePath}): servers[${i}].baseUrl is required`,
+      );
+    }
     // baseUrl is optional on project entries that only override global fields,
     // but when present it must normalize cleanly. Error messages never echo it.
     if (Object.hasOwn(server, "baseUrl")) {
@@ -384,6 +421,16 @@ export function readConfigFile(filePath: string): BasaltConfigFile | null {
       } catch {
         throw new Error(
           `Invalid Basalt config file (${filePath}): servers[${i}].baseUrl is not a valid http(s) URL`,
+        );
+      }
+    }
+    if (Object.hasOwn(server, "api") && server.api !== undefined) {
+      if (
+        typeof server.api !== "string" ||
+        !(VALID_API_PROTOCOLS as readonly string[]).includes(server.api)
+      ) {
+        throw new Error(
+          `Invalid Basalt config file (${filePath}): servers[${i}].api must be one of openai-completions, openai-responses, anthropic-messages`,
         );
       }
     }
@@ -481,7 +528,7 @@ export function loadConfig(options?: {
   const globalPath = options?.globalPath ?? DEFAULT_GLOBAL_CONFIG_PATH;
   const projectPath = options?.projectPath ?? getProjectConfigPath();
 
-  const globalConfig = readConfigFile(globalPath);
+  const globalConfig = readConfigFile(globalPath, { requireBaseUrl: true });
   const projectConfig = readConfigFile(projectPath);
 
   const merged = new Map<string, BasaltServerConfig>();
@@ -520,14 +567,29 @@ export function loadConfig(options?: {
   }
 
   const servers = Array.from(merged.values());
+  for (const server of servers) {
+    if (typeof server.baseUrl !== "string" || server.baseUrl.trim().length === 0) {
+      throw new Error(
+        `Invalid Basalt config: server "${sanitizeText(server.name)}" is missing required "baseUrl"`,
+      );
+    }
+  }
 
   if (servers.length === 0) {
     const envUrl = (env.BASALT_URL ?? "").trim();
     if (envUrl.length > 0) {
+      let normalizedUrl: string;
+      try {
+        normalizedUrl = normalizeBaseUrl(envUrl);
+      } catch {
+        throw new Error(
+          "Invalid BASALT_URL environment variable: expected a valid http(s) URL without credentials, query parameters, or fragments.",
+        );
+      }
       const hasApiKey = (env.BASALT_API_KEY ?? "").trim().length > 0;
       const fallbackServer: BasaltServerConfig = {
         name: "basalt",
-        baseUrl: envUrl,
+        baseUrl: normalizedUrl,
       };
       if (hasApiKey) {
         fallbackServer.apiKey = "$BASALT_API_KEY";

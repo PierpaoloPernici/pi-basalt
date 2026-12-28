@@ -13,6 +13,8 @@ import {
   formatEffortsCompact,
   formatModalities,
   formatModelCatalog,
+  formatSyncFailure,
+  menuTitle,
   notificationMarker,
   notify,
   formatModelDetails,
@@ -1541,6 +1543,151 @@ describe("width and sanitization robustness", () => {
     assert.match(out, /\[gpu\] \(missing URL\) — ok/);
     const catalog = formatModelCatalog(state);
     assert.match(catalog, /\[gpu\] · 1 model/);
+  });
+
+  it("suppresses credentialed and invalid URLs in formatServerList and formatModelDetails", () => {
+    const credUrl = "https://user:pass@host:8080/v1";
+    const badServer = makeServer({ name: "gpu", baseUrl: credUrl });
+    const state = makeState([
+      {
+        server: badServer,
+        ok: true,
+        latencyMs: 5,
+        models: [makeModel({ raw: { id: "m" } })],
+        skippedFailed: [],
+        hasStarting: false,
+        registeredCount: 1,
+        syncedAt: Date.now(),
+      },
+    ]);
+
+    const list = formatServerList(state);
+    assert.match(list, /\[gpu\] \(invalid URL\) — ok/);
+    assert.equal(list.includes("user"), false);
+    assert.equal(list.includes("pass"), false);
+
+    const details = formatModelDetails(badServer, makeModel({ raw: { id: "m" } }));
+    assert.match(details, /Provider\s+gpu · \(invalid URL\)/);
+    assert.equal(details.includes("user"), false);
+    assert.equal(details.includes("pass"), false);
+
+    const missingDetails = formatModelDetails(
+      { name: "gpu" } as BasaltServerConfig,
+      makeModel({ raw: { id: "m" } }),
+    );
+    assert.match(missingDetails, /Provider\s+gpu · \(missing URL\)/);
+
+    const queryServer = makeServer({ name: "gpu", baseUrl: "http://host:8080?token=secret" });
+    const queryDetails = formatModelDetails(queryServer, makeModel({ raw: { id: "m" } }));
+    assert.match(queryDetails, /Provider\s+gpu · \(invalid URL\)/);
+    assert.equal(queryDetails.includes("secret"), false);
+  });
+
+  it("sanitizes control characters and newlines in server api in formatServerList", () => {
+    const state = makeState([
+      {
+        server: makeServer({
+          name: "gpu",
+          api: "openai-completions\u001b[31m\nfake" as BasaltServerConfig["api"],
+        }),
+        ok: true,
+        latencyMs: 3,
+        models: [],
+        skippedFailed: [],
+        hasStarting: false,
+        registeredCount: 0,
+        syncedAt: Date.now(),
+      },
+    ]);
+    const out = formatServerList(state);
+    assert.equal(out.includes("\u001b"), false);
+    assert.equal(out.split("\n").length, 1);
+    assert.match(out, /api=openai-completions \[31m fake\)/);
+  });
+
+  it("sanitizes server.name in menuTitle", () => {
+    const ctx = {
+      mode: "rpc",
+      ui: {
+        notify() {},
+        async select() { return undefined; },
+        async input() { return undefined; },
+        async confirm() { return false; },
+      },
+    };
+    const onlineState = makeState([
+      {
+        server: makeServer({ name: "gp\u001b[31mu\nfake" }),
+        ok: true,
+        latencyMs: 3,
+        models: [makeModel({ status: "loaded", raw: { id: "m" } })],
+        skippedFailed: [],
+        hasStarting: false,
+        registeredCount: 1,
+        syncedAt: Date.now(),
+      },
+    ]);
+    const onlineTitle = menuTitle(ctx, onlineState);
+    assert.equal(/[\u0000-\u001f\u007f-\u009f]/.test(onlineTitle), false);
+    assert.match(onlineTitle, /gp \[31mu fake · 1\/1 models ready/);
+
+    const offlineState = makeState([
+      {
+        server: makeServer({ name: "gp\u009bu\nline" }),
+        ok: false,
+        errorCode: "network",
+        latencyMs: 3,
+        models: [],
+        skippedFailed: [],
+        hasStarting: false,
+        registeredCount: 0,
+        syncedAt: Date.now(),
+      },
+    ]);
+    const offlineTitle = menuTitle(ctx, offlineState);
+    assert.equal(/[\u0000-\u001f\u007f-\u009f]/.test(offlineTitle), false);
+    assert.match(offlineTitle, /gp u line · unreachable/);
+  });
+
+  it("sanitizes server.name and suppresses invalid/credentialed URLs in formatSyncFailure", () => {
+    const credResult: ServerSyncResult = {
+      server: makeServer({
+        name: "gp\u001b[31mu\nfake",
+        baseUrl: "https://user:pass@secret.host:8080/v1",
+      }),
+      ok: false,
+      errorCode: "network",
+      latencyMs: 10,
+      models: [],
+      skippedFailed: [],
+      hasStarting: false,
+      registeredCount: 0,
+      syncedAt: Date.now(),
+    };
+    const credMsg = formatSyncFailure(credResult);
+    assert.equal(/[\u0000-\u001f\u007f-\u009f]/.test(credMsg), false);
+    assert.equal(credMsg.includes("user"), false);
+    assert.equal(credMsg.includes("pass"), false);
+    assert.equal(credMsg.includes("secret.host"), false);
+    assert.match(credMsg, /^gp \[31mu fake is unreachable\. Run \/basalt refresh/);
+
+    const validResult: ServerSyncResult = {
+      server: makeServer({
+        name: "gp\u009bu",
+        baseUrl: "http://gpu.local:8080/",
+      }),
+      ok: false,
+      errorCode: "auth",
+      latencyMs: 10,
+      models: [],
+      skippedFailed: [],
+      hasStarting: false,
+      registeredCount: 0,
+      syncedAt: Date.now(),
+    };
+    const validMsg = formatSyncFailure(validResult);
+    assert.equal(/[\u0000-\u001f\u007f-\u009f]/.test(validMsg), false);
+    assert.match(validMsg, /^gp u \(gpu\.local:8080\): authentication failed\./);
   });
 
   it("classifies http and invalid_response sync failures safely", () => {

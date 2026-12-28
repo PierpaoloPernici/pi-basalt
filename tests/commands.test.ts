@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import { formatServerList, registerBasaltCommand } from "../src/commands.ts";
+import { loadConfig } from "../src/config.ts";
 import { createRuntimeState, syncServer } from "../src/sync.ts";
 import type {
   BasaltRuntimeState,
@@ -1024,6 +1025,292 @@ describe("registerBasaltCommand", () => {
     assert.match(ctx.notifications[0]?.msg ?? "", /Updated Basalt server "holodeck"/);
   });
 
+  it("edits a disabled server without syncing, cleans stale state, and preserves enabled: false", async () => {
+    const { globalPath, projectPath } = createTempPaths();
+    fs.writeFileSync(
+      globalPath,
+      JSON.stringify({
+        servers: [
+          {
+            name: "off",
+            baseUrl: "https://old.example.com",
+            api: "openai-completions",
+            enabled: false,
+          },
+        ],
+      }),
+      "utf8",
+    );
+
+    let fetchCalls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      fetchCalls += 1;
+      return jsonResponse({ data: [{ id: "qwen" }] });
+    };
+
+    const mockPi = createMockPi();
+    const state = createRuntimeState();
+    state.syncTokens = new Map([["off", Symbol("old")]]);
+    state.syncTokenBaseUrls = new Map([["off", "https://old.example.com"]]);
+    state.results.set("off", {
+      server: { name: "off", baseUrl: "https://old.example.com" },
+      ok: true,
+      latencyMs: 5,
+      models: [makeModel({ id: "qwen" })],
+      skippedFailed: [],
+      hasStarting: false,
+      registeredCount: 1,
+      syncedAt: Date.now(),
+    });
+    state.registeredProviders.add("off");
+    state.providerSignatures = new Map([["off", "sig-old"]]);
+    mockPi.providers.set("off", { baseUrl: "https://old.example.com" });
+
+    let refreshed = 0;
+    registerBasaltCommand(mockPi.api, state, {
+      globalPath,
+      projectPath,
+      env: {},
+      fetchImpl,
+      onRefresh: () => { refreshed += 1; },
+    });
+    assert.ok(mockPi.commandHandler);
+
+    const ctx = createMockCtx({
+      mode: "tui",
+      inputs: ["https://new.example.com", "", "65536"],
+      selects: ["openai-responses", "No", "Yes"],
+    });
+    await mockPi.commandHandler("edit off", ctx.ctx);
+
+    assert.equal(fetchCalls, 0);
+    assert.deepEqual(mockPi.unregistered, ["off"]);
+    assert.equal(mockPi.providers.has("off"), false);
+    assert.equal(state.registeredProviders.has("off"), false);
+    assert.equal(state.providerSignatures?.has("off"), false);
+    assert.equal(state.results.has("off"), false);
+    assert.equal(state.syncTokens?.has("off"), false);
+    assert.equal(state.syncTokenBaseUrls?.has("off"), false);
+    assert.equal(refreshed, 1);
+
+    const saved = JSON.parse(fs.readFileSync(globalPath, "utf8")) as {
+      servers: {
+        name: string;
+        baseUrl: string;
+        api?: string;
+        maxTokensCap?: number;
+        includeUnloaded?: boolean;
+        includeVideoModality?: boolean;
+        enabled?: boolean;
+      }[];
+    };
+    assert.equal(saved.servers[0]?.baseUrl, "https://new.example.com");
+    assert.equal(saved.servers[0]?.api, "openai-responses");
+    assert.equal(saved.servers[0]?.maxTokensCap, 65536);
+    assert.equal(saved.servers[0]?.includeUnloaded, false);
+    assert.equal(saved.servers[0]?.includeVideoModality, true);
+    assert.equal(saved.servers[0]?.enabled, false);
+
+    assert.equal(ctx.notifications.length, 1);
+    assert.equal(ctx.notifications[0]?.level, "info");
+    assert.match(
+      ctx.notifications[0]?.msg ?? "",
+      /Updated disabled Basalt server "off" \(https:\/\/new\.example\.com\)\. Enable it to sync models\./,
+    );
+  });
+
+  it("persists only global fields while syncing with project overrides during /basalt edit", async () => {
+    const { globalPath, projectPath } = createTempPaths();
+    fs.writeFileSync(
+      globalPath,
+      JSON.stringify({
+        servers: [
+          {
+            name: "gpu",
+            baseUrl: "https://gpu.example.com",
+            api: "openai-completions",
+            maxTokensCap: 32768,
+          },
+        ],
+      }),
+      "utf8",
+    );
+    fs.writeFileSync(
+      projectPath,
+      JSON.stringify({
+        servers: [
+          {
+            name: "gpu",
+            loadOnSelect: "always",
+            timeoutMs: 9000,
+            modelOverrides: {
+              qwen3: { contextWindow: 131072 },
+            },
+          },
+        ],
+      }),
+      "utf8",
+    );
+
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/v1/models")) {
+        return jsonResponse({
+          data: [
+            { id: "qwen3", status: { value: "loaded" }, context_length: 32768 },
+          ],
+        });
+      }
+      return jsonResponse({ error: "not found" }, 404);
+    };
+
+    const mockPi = createMockPi();
+    const state = createRuntimeState();
+    registerBasaltCommand(mockPi.api, state, {
+      globalPath,
+      projectPath,
+      env: {},
+      fetchImpl,
+    });
+    assert.ok(mockPi.commandHandler);
+
+    const ctx = createMockCtx({
+      mode: "tui",
+      inputs: ["https://gpu-updated.example.com", "", "65536"],
+      selects: ["openai-responses", "Yes", "No"],
+    });
+    await mockPi.commandHandler("edit gpu", ctx.ctx);
+
+    const saved = JSON.parse(fs.readFileSync(globalPath, "utf8")) as {
+      servers: Record<string, unknown>[];
+    };
+    const savedGlobal = saved.servers[0];
+    assert.ok(savedGlobal);
+    assert.equal(savedGlobal.baseUrl, "https://gpu-updated.example.com");
+    assert.equal(savedGlobal.api, "openai-responses");
+    assert.equal(savedGlobal.maxTokensCap, 65536);
+    assert.equal("modelOverrides" in savedGlobal, false);
+    assert.equal("loadOnSelect" in savedGlobal, false);
+    assert.equal("timeoutMs" in savedGlobal, false);
+
+    const syncedServer = state.results.get("gpu")?.server;
+    assert.ok(syncedServer);
+    assert.equal(syncedServer.baseUrl, "https://gpu-updated.example.com");
+    assert.equal(syncedServer.loadOnSelect, "always");
+    assert.equal(syncedServer.timeoutMs, 9000);
+    assert.deepEqual(syncedServer.modelOverrides, {
+      qwen3: { contextWindow: 131072 },
+    });
+
+    const registeredModel = mockPi.providers.get("gpu")?.models?.[0];
+    assert.equal(registeredModel?.contextWindow, 131072);
+    assert.match(ctx.notifications.at(-1)?.msg ?? "", /Updated Basalt server "gpu"/);
+  });
+
+  it("refuses /basalt edit when adding credentials to a server whose URL is overridden by project config", async () => {
+    const { globalPath, projectPath } = createTempPaths();
+    fs.writeFileSync(
+      globalPath,
+      JSON.stringify({
+        servers: [{ name: "gpu", baseUrl: "https://global.example.com" }],
+      }),
+      "utf8",
+    );
+    fs.writeFileSync(
+      projectPath,
+      JSON.stringify({
+        servers: [{ name: "gpu", baseUrl: "https://project.example.com" }],
+      }),
+      "utf8",
+    );
+
+    let fetchCalls = 0;
+    const mockPi = createMockPi();
+    const state = createRuntimeState();
+    registerBasaltCommand(mockPi.api, state, {
+      globalPath,
+      projectPath,
+      env: {},
+      fetchImpl: async () => {
+        fetchCalls += 1;
+        return jsonResponse({ data: [{ id: "qwen3" }] });
+      },
+    });
+    assert.ok(mockPi.commandHandler);
+
+    const ctx = createMockCtx({
+      mode: "tui",
+      inputs: ["", "sk-new-secret-123", ""],
+      selects: ["openai-completions", "Yes", "No"],
+    });
+    await mockPi.commandHandler("edit gpu", ctx.ctx);
+
+    assert.equal(fetchCalls, 0);
+    assert.equal(ctx.notifications.length, 1);
+    assert.equal(ctx.notifications[0]?.level, "error");
+    assert.match(
+      ctx.notifications[0]?.msg ?? "",
+      /Project Basalt config cannot change the URL of an authenticated server\. Update ~\/\.pi\/agent\/basalt\.json\.$/,
+    );
+
+    const saved = JSON.parse(fs.readFileSync(globalPath, "utf8")) as {
+      servers: { apiKey?: string }[];
+    };
+    assert.equal(saved.servers[0]?.apiKey, undefined);
+  });
+
+  it("suppresses invalid credentialed URLs from runtime state in /basalt edit prompts", async () => {
+    const { globalPath, projectPath } = createTempPaths();
+    const mockPi = createMockPi();
+    const state = createRuntimeState();
+    state.results.set("bad", {
+      server: {
+        name: "bad",
+        baseUrl: "https://user:pass@host.example.com",
+      },
+      ok: false,
+      error: "invalid",
+      latencyMs: 0,
+      models: [],
+      skippedFailed: [],
+      hasStarting: false,
+      registeredCount: 0,
+      syncedAt: Date.now(),
+    });
+
+    registerBasaltCommand(mockPi.api, state, {
+      globalPath,
+      projectPath,
+      env: {},
+      fetchImpl: async () => jsonResponse({ data: [{ id: "qwen3" }] }),
+    });
+    assert.ok(mockPi.commandHandler);
+
+    const ctx = createMockCtx({
+      mode: "tui",
+      inputs: ["", "", ""],
+      selects: ["openai-completions", "Yes", "No"],
+    });
+    await mockPi.commandHandler("edit bad", ctx.ctx);
+
+    const urlCall = ctx.inputCalls[0];
+    assert.ok(urlCall);
+    assert.equal(urlCall.prompt, "Server URL (Enter for: http://127.0.0.1:8080)");
+    assert.equal(urlCall.defaultValue, "");
+
+    const allPromptText = ctx.inputCalls
+      .map((c) => `${c.prompt}\n${c.defaultValue ?? ""}`)
+      .join("\n");
+    assert.equal(allPromptText.includes("user"), false);
+    assert.equal(allPromptText.includes("pass"), false);
+
+    const saved = JSON.parse(fs.readFileSync(globalPath, "utf8")) as {
+      servers: { name: string; baseUrl: string }[];
+    };
+    assert.equal(saved.servers[0]?.baseUrl, "http://127.0.0.1:8080");
+    assert.match(ctx.notifications.at(-1)?.msg ?? "", /Updated Basalt server "bad"/);
+  });
+
   it("handles /basalt remove with confirm false and confirm true", async () => {
     const { globalPath, projectPath } = createTempPaths();
     fs.writeFileSync(
@@ -1364,6 +1651,57 @@ describe("registerBasaltCommand", () => {
       servers: unknown[];
     };
     assert.equal(saved.servers.length, 1);
+  });
+
+  it("refuses to remove a global server when project overrides it without baseUrl, and allows removal when project sets baseUrl", async () => {
+    const { globalPath, projectPath } = createTempPaths();
+    fs.writeFileSync(globalPath, JSON.stringify({
+      servers: [
+        { name: "gpu", baseUrl: "https://gpu.example.com" },
+        { name: "other", baseUrl: "https://other.example.com" },
+      ],
+    }));
+    fs.writeFileSync(projectPath, JSON.stringify({
+      servers: [{ name: "gpu", timeoutMs: 9000 }],
+    }));
+
+    const mock = createMockPi();
+    const state = createRuntimeState();
+    state.registeredProviders.add("gpu");
+    mock.providers.set("gpu", { baseUrl: "https://gpu.example.com" });
+
+    registerBasaltCommand(mock.api, state, { globalPath, projectPath, env: {} });
+    assert.ok(mock.commandHandler);
+
+    const refusedCtx = createMockCtx({ mode: "tui", confirms: [true] });
+    await mock.commandHandler("remove gpu", refusedCtx.ctx);
+    assert.equal(refusedCtx.notifications.length, 1);
+    assert.equal(refusedCtx.notifications[0]?.level, "error");
+    assert.match(refusedCtx.notifications[0]?.msg ?? "", /overrides it without a baseUrl/);
+    assert.ok(refusedCtx.notifications[0]?.msg?.includes(projectPath));
+    assert.equal(refusedCtx.confirmPrompts.length, 0, "refused before confirming");
+    assert.deepEqual(mock.unregistered, []);
+    assert.ok(mock.providers.has("gpu"));
+
+    // Subsequent loadConfig still succeeds with both servers intact.
+    const config = loadConfig({ globalPath, projectPath, env: {} });
+    assert.deepEqual(config.servers.map((s) => s.name), ["gpu", "other"]);
+
+    // When the project entry has its own baseUrl, removing the global entry is allowed.
+    fs.writeFileSync(projectPath, JSON.stringify({
+      servers: [{ name: "gpu", baseUrl: "https://proj-gpu.example.com", timeoutMs: 9000 }],
+    }));
+    const allowedCtx = createMockCtx({ mode: "tui", confirms: [true] });
+    await mock.commandHandler("remove gpu", allowedCtx.ctx);
+    assert.equal(allowedCtx.confirmPrompts.length, 1);
+    assert.equal(allowedCtx.notifications[0]?.level, "info");
+    assert.match(allowedCtx.notifications[0]?.msg ?? "", /Removed Basalt server "gpu"/);
+    assert.deepEqual(mock.unregistered, ["gpu"]);
+    const afterConfig = loadConfig({ globalPath, projectPath, env: {} });
+    assert.deepEqual(afterConfig.servers.map((s) => [s.name, s.baseUrl]), [
+      ["other", "https://other.example.com"],
+      ["gpu", "https://proj-gpu.example.com"],
+    ]);
   });
 
   it("handles BASALT_URL fallback servers without shadowing names or misreporting origin", async () => {

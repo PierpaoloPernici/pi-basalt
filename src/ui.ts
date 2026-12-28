@@ -1,3 +1,4 @@
+import { formatSafeBaseUrl } from "./config.ts";
 import {
   DEFAULT_API_PROTOCOL,
   formatContextLabel,
@@ -151,13 +152,19 @@ export function formatModelDetails(
     statusError !== "" ? ` (${statusError})` : ""
   }`;
 
+  const safeUrl = formatSafeBaseUrl(server.baseUrl);
+  const displayUrl = safeUrl ||
+    (typeof server.baseUrl === "string" && server.baseUrl.trim().length > 0
+      ? "(invalid URL)"
+      : "(missing URL)");
+
   const lines = [
     // Title line: the sanitized model id alone, so the notification prefix
     // never shifts it while the indented label rows below keep their column.
     sanitizeText(model.config.id) || "(unknown model)",
     detailRow(
       "Provider",
-      `${sanitizeText(formatProviderId(server.name))} · ${sanitizeText(server.baseUrl)}`,
+      `${sanitizeText(formatProviderId(server.name))} · ${displayUrl}`,
     ),
     detailRow("Status", statusValue),
     detailRow(
@@ -257,8 +264,9 @@ export function formatSyncProblem(result: ServerSyncResult): string {
 }
 
 export function formatSyncFailure(result: ServerSyncResult): string {
-  const { name, baseUrl } = result.server;
-  const host = URL.canParse(baseUrl) ? ` (${new URL(baseUrl).host})` : "";
+  const name = sanitizeText(result.server.name);
+  const safeUrl = formatSafeBaseUrl(result.server.baseUrl);
+  const host = safeUrl ? ` (${new URL(safeUrl).host})` : "";
   if (result.errorCode === "network") {
     return `${name} is unreachable${host}. Run /basalt refresh when the server is back online.`;
   }
@@ -869,10 +877,13 @@ export function formatServerList(
     const statusText = result.ok
       ? "ok"
       : `error: ${formatSyncProblem(result)}`;
-    const api = result.server.api ?? DEFAULT_API_PROTOCOL;
-    const sanitizedUrl = sanitizeText(result.server.baseUrl);
-    // Defensive: a malformed runtime server entry may lack a base URL.
-    const baseUrl = sanitizedUrl.length > 0 ? sanitizedUrl : "(missing URL)";
+    const api = sanitizeText(result.server.api ?? DEFAULT_API_PROTOCOL) || DEFAULT_API_PROTOCOL;
+    const safeUrl = formatSafeBaseUrl(result.server.baseUrl);
+    // Defensive: suppress credentialed/invalid URLs and handle missing ones.
+    const baseUrl = safeUrl ||
+      (typeof result.server.baseUrl === "string" && result.server.baseUrl.trim().length > 0
+        ? "(invalid URL)"
+        : "(missing URL)");
 
     const headerPlain = `${idLabel} ${baseUrl} — ${statusText} (${result.latencyMs}ms, api=${api})`;
     const lines = [
@@ -1079,7 +1090,7 @@ export function menuTitle(ctx: PiCommandContext, state: BasaltRuntimeState): str
   if (!servers.length) return `${title} · No servers configured`;
   const online = servers.filter((result) => result.ok);
   const scope = servers.length === 1
-    ? servers[0].server.name
+    ? sanitizeText(servers[0].server.name)
     : `${online.length}/${servers.length} servers online`;
   if (!online.length) {
     return servers.length === 1 ? `${title} · ${scope} · ${formatSyncProblem(servers[0])}` : `${title} · ${scope}`;

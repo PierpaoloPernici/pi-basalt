@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Document accurate default request timeouts in `docs/configuration.md` (`5000` ms for discovery and `/metrics`, `30000` ms for `/v1/load`, and `15000` ms for `/v1/unload`).
+- Include `src/register.ts` and `src/sanitize.ts` in `scripts/check-pack.mjs` required tarball files.
+
+### Fixed
+
+- Validate `BASALT_URL` before creating the fallback server entry (fixed error without echoing input) and suppress invalid or credentialed URLs from status lists, model details, sync failures, and `/basalt edit` prompts/defaults.
+- Redact resolved credentials across all server-supplied model display fields (`status.value`, `status.error`, `reasoning.supported_efforts`, `reasoning.default_effort`) and drop model rows (including failed rows) whose `id` or `parent` contains a secret.
+- Keep disabled servers disabled during `/basalt edit` without contacting the endpoint or registering models, cleaning up any stale provider registration and runtime state.
+- Edit only the original global entry in `/basalt edit` so project overrides (`modelOverrides`, `loadOnSelect`, etc.) are no longer persisted into `~/.pi/agent/basalt.json`, while still applying them to the active session sync.
+- Validate `api` against the allowed protocol enum, reject control characters in server names (and tighten `schema/basalt.schema.json`), and sanitize `api` and server names in UI output.
+- Require an effective `baseUrl` for global and standalone project servers while still allowing partial project overrides without `baseUrl`.
+- Refuse `/basalt remove` for a global server when the project config overrides it without a `baseUrl`, preventing orphaned overrides from breaking subsequent config loads.
+- Make `includeUnloaded: false` exclude sleeping models (`asleep: true`) as well as unloaded ones, matching documentation and schema.
+
 ## [0.5.0] - 2026-12-27
 
 ### Added
