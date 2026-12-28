@@ -47,9 +47,9 @@ Pi. It ships with **zero runtime dependencies** (Node.js built-ins only).
 
 ### Configuration
 
-- Config files are validated on load: server names, `baseUrl`, credential types, numeric limits,
-  `loadTimeoutMs`, `loadOnSelect`, `enabled` and `modelOverrides`. Unknown top-level keys are
-  preserved and unknown server fields are kept.
+- Config files are validated on load: server names (no control characters), `baseUrl`, `api`,
+  credential types, numeric limits, `loadTimeoutMs`, `loadOnSelect`, `enabled` and
+  `modelOverrides`. Unknown top-level keys are preserved and unknown server fields are kept.
 - Registered-provider signatures in runtime state store only a salted scrypt digest of the last
   registered provider configuration, so no extra copy of resolved credentials is kept there.
   Discovered server results still hold the configured server entry (including any configured

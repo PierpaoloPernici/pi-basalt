@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-28
+
 ### Changed
 
 - Document accurate default request timeouts in `docs/configuration.md` (`5000` ms for discovery and `/metrics`, `30000` ms for `/v1/load`, and `15000` ms for `/v1/unload`).
