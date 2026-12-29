@@ -4304,6 +4304,36 @@ describe("/basalt refresh with a server argument", () => {
     return paths;
   }
 
+  for (const command of ["refresh local", "refresh"]) {
+    it(`${command} reapplies the active session level against the updated model`, async () => {
+      const mock = createMockPi();
+      const { ctx } = createMockCtx({ model: { provider: "local", id: "m" } });
+      let efforts = ["low", "high"];
+      registerBasaltCommand(mock.api, createRuntimeState(), {
+        ...twoServerConfig(), env: {}, fetchImpl: async () => jsonResponse({
+          data: [{ id: "m", reasoning: { supported_efforts: efforts } }],
+        }),
+      });
+      await mock.commandHandler!("refresh local", ctx);
+      let level: "high" | "xhigh" = "high";
+      Object.defineProperty(ctx, "thinkingLevel", { get: () => level });
+      const reapplied: string[] = [];
+      mock.api.setThinkingLevel = (requested) => {
+        reapplied.push(requested);
+        // Stand in for Pi's setter, using the newly registered capabilities.
+        const map = mock.providers.get("local")?.models?.[0]?.thinkingLevelMap;
+        if (requested === "high" && map?.high === null && map.xhigh === "xhigh") level = "xhigh";
+      };
+      efforts = ["low", "xhigh"];
+      await mock.commandHandler!("refresh remote", ctx);
+      assert.deepEqual(reapplied, [], "same model ID on another provider is irrelevant");
+      await mock.commandHandler!(command, ctx);
+      assert.deepEqual(reapplied, ["high"]);
+      assert.equal(ctx.thinkingLevel, "xhigh");
+      assert.deepEqual(mock.setModelCalls, [], "no model reselection");
+    });
+  }
+
   it("refreshes only the target server and updates its state", async () => {
     const paths = twoServerConfig();
     const fetchedHosts: string[] = [];

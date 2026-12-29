@@ -5,6 +5,7 @@
 ### Fixed
 
 - Offer only the thinking levels advertised by Basalt instead of filling unsupported levels with duplicates. Preserve `max` and map Pi's `off` to Basalt's `none` when advertised.
+- When `/basalt refresh` removes the active session's thinking level, let Pi select a supported level without changing the global default.
 
 ## [0.6.0] - 2026-12-29
 
