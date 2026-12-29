@@ -197,8 +197,22 @@ export function formatModelDetails(
 
 function getActionRank(
   model: MappedBasaltModel,
-  action: "load" | "unload" | "use",
+  action: "load" | "unload" | "sleep" | "wake" | "use",
 ): number {
+  if (action === "sleep") {
+    if (!model.asleep && model.status === "loaded") return 0;
+    if (!model.asleep && (model.status === "loading" || model.status === "starting")) return 1;
+    if (model.asleep) return 2;
+    if (model.status === "unloaded") return 3;
+    return 4;
+  }
+  if (action === "wake") {
+    if (model.asleep) return 0;
+    if (model.status === "loading" || model.status === "starting") return 1;
+    if (model.status === "loaded") return 2;
+    if (model.status === "unloaded") return 3;
+    return 4;
+  }
   if (action === "load") {
     if (model.asleep || model.status === "unloaded") {
       return 0;
@@ -230,7 +244,7 @@ function getActionRank(
 
 export function sortModelsForAction(
   entries: ModelEntry[],
-  action: "load" | "unload" | "use",
+  action: "load" | "unload" | "sleep" | "wake" | "use",
 ): ModelEntry[] {
   return [...entries].sort((a, b) => {
     const rankDiff =

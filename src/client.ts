@@ -690,3 +690,69 @@ export async function unloadModel(
 
   return body;
 }
+
+export async function sleepModel(
+  server: BasaltServerConfig,
+  modelId?: string,
+  options?: {
+    env?: NodeJS.ProcessEnv;
+    fetchImpl?: typeof fetch;
+    signal?: AbortSignal;
+  },
+): Promise<Record<string, unknown>> {
+  const apiKey = await resolveSecretValueAsync(server.apiKey, options?.env);
+  const url = `${controlBaseUrl(server)}/sleep`;
+  const resolvedHeaders = await resolveHeaderValues(server.headers, options?.env);
+  const headers = buildJsonPostHeaders(apiKey, resolvedHeaders);
+  const timeoutMs = server.timeoutMs ?? 30000;
+  const fetchImpl = options?.fetchImpl ?? globalThis.fetch;
+  const payload = modelId ? { model: modelId } : {};
+
+  const { body } = await performJsonRequest(
+    url,
+    {
+      method: "POST",
+      headers,
+      body: JSON.stringify(payload),
+    },
+    timeoutMs,
+    fetchImpl,
+    collectSecrets(apiKey, resolvedHeaders),
+    options?.signal,
+  );
+
+  return body;
+}
+
+export async function wakeModel(
+  server: BasaltServerConfig,
+  modelId?: string,
+  options?: {
+    env?: NodeJS.ProcessEnv;
+    fetchImpl?: typeof fetch;
+    signal?: AbortSignal;
+  },
+): Promise<Record<string, unknown>> {
+  const apiKey = await resolveSecretValueAsync(server.apiKey, options?.env);
+  const url = `${controlBaseUrl(server)}/wake`;
+  const resolvedHeaders = await resolveHeaderValues(server.headers, options?.env);
+  const headers = buildJsonPostHeaders(apiKey, resolvedHeaders);
+  const timeoutMs = server.timeoutMs ?? 30000;
+  const fetchImpl = options?.fetchImpl ?? globalThis.fetch;
+  const payload = modelId ? { model: modelId } : {};
+
+  const { body } = await performJsonRequest(
+    url,
+    {
+      method: "POST",
+      headers,
+      body: JSON.stringify(payload),
+    },
+    timeoutMs,
+    fetchImpl,
+    collectSecrets(apiKey, resolvedHeaders),
+    options?.signal,
+  );
+
+  return body;
+}

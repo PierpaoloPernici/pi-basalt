@@ -76,7 +76,10 @@ describe("BASALT_SUBCOMMANDS", () => {
   it("contains all expected subcommands", () => {
     assert.deepEqual(
       BASALT_SUBCOMMANDS.map((c) => c.value),
-      ["list", "status", "info", "ping", "doctor", "use", "refresh", "add", "edit", "remove", "load", "unload"],
+      [
+        "list", "status", "info", "ping", "doctor", "use", "refresh",
+        "add", "edit", "remove", "load", "unload", "sleep", "wake",
+      ],
     );
   });
 });
@@ -377,6 +380,28 @@ describe("getBasaltArgumentCompletions", () => {
         "unload gpu/asleep-m",
         "unload gpu/starting-m",
         "unload gpu/unloaded-m",
+      ],
+    );
+
+    const sleepAll = getBasaltArgumentCompletions("sleep ", state);
+    assert.deepEqual(
+      sleepAll.map((c) => c.value),
+      [
+        "sleep gpu/loaded-m",
+        "sleep gpu/starting-m",
+        "sleep gpu/asleep-m",
+        "sleep gpu/unloaded-m",
+      ],
+    );
+
+    const wakeAll = getBasaltArgumentCompletions("wake ", state);
+    assert.deepEqual(
+      wakeAll.map((c) => c.value),
+      [
+        "wake gpu/asleep-m",
+        "wake gpu/starting-m",
+        "wake gpu/loaded-m",
+        "wake gpu/unloaded-m",
       ],
     );
 

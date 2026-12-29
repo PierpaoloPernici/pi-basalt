@@ -1,4 +1,11 @@
-import { BasaltClientError, fetchHealth, fetchMetrics, unloadModel } from "./client.ts";
+import {
+  BasaltClientError,
+  fetchHealth,
+  fetchMetrics,
+  sleepModel,
+  unloadModel,
+  wakeModel,
+} from "./client.ts";
 import {
   DEFAULT_GLOBAL_CONFIG_PATH,
   formatSafeBaseUrl,
@@ -105,6 +112,8 @@ const USAGE_TEXT = [
   "  remove [name]        Remove a server and unregister its provider",
   "  load [server/model]  Load a model on a Basalt server",
   "  unload [server/model] Unload a model from a Basalt server",
+  "  sleep [server/model] Put a model to sleep (free VRAM, keep RAM)",
+  "  wake [server/model]  Wake a sleeping model",
 ].join("\n");
 
 function isApiProtocol(value: string): value is BasaltApiProtocol {
@@ -1651,7 +1660,7 @@ async function resolveModelTarget(
   state: BasaltRuntimeState,
   ctx: PiCommandContext,
   rawTarget: string,
-  action: "load" | "unload" | "use",
+  action: "load" | "unload" | "sleep" | "wake" | "use",
 ): Promise<ModelTarget | undefined> {
   const target = rawTarget.trim();
 
@@ -1883,9 +1892,17 @@ async function handleBrowse(
 
     const isLoaded = entry.model.status === "loaded" && !entry.model.asleep;
     const lifecycleLabel = isLoaded ? "Unload model" : "Load model";
+    const sleepWakeLabel = isLoaded
+      ? "Sleep model"
+      : entry.model.asleep
+        ? "Wake model"
+        : undefined;
+    const actions = ["Use this model", lifecycleLabel];
+    if (sleepWakeLabel) actions.push(sleepWakeLabel);
+    actions.push("Inspect details", "Back");
     const action = await ctx.ui.select(
       `${entry.server.name}/${entry.model.config.id}`,
-      ["Use this model", lifecycleLabel, "Inspect details", "Back"],
+      actions,
     );
     if (!action) return;
     if (action === "Back") continue;
@@ -1908,6 +1925,18 @@ async function handleBrowse(
         options,
       );
       if (!isLoaded) return;
+      continue;
+    }
+
+    if (action === "Sleep model" || action === "Wake model") {
+      await handleModelLifecycle(
+        pi,
+        state,
+        ctx,
+        action === "Sleep model" ? "sleep" : "wake",
+        `${entry.server.name}/${entry.model.config.id}`,
+        options,
+      );
       continue;
     }
 
@@ -1957,46 +1986,33 @@ function pendingSyncBelongsToBaseUrl(
     && sameNormalizedBaseUrl(baseUrl, freshBaseUrl);
 }
 
-async function handleModelLifecycle(
+type ModelControlAction = "unload" | "sleep" | "wake";
+
+const MODEL_CONTROL_PAST: Record<ModelControlAction, string> = {
+  unload: "Unloaded",
+  sleep: "Slept",
+  wake: "Woke",
+};
+
+/**
+ * Refreshes server state after an unload/sleep/wake control. The config is
+ * re-read so a server disabled, removed or re-pointed while the control was
+ * in flight is never re-registered from stale state.
+ */
+async function refreshAfterModelControl(
   pi: PiExtensionAPI,
   state: BasaltRuntimeState,
   ctx: PiCommandContext,
-  action: "load" | "unload",
-  rawTarget: string,
+  action: ModelControlAction,
+  target: ModelTarget,
   options: CommandRuntime,
 ): Promise<void> {
-  const target = await resolveModelTarget(state, ctx, rawTarget, action);
-  if (!target) return;
+  const past = MODEL_CONTROL_PAST[action];
+  const controlTarget = `"${target.server.name}/${target.modelId}"`;
 
-  if (action === "load") {
-    void options.lifecycle.load(target.server, target.modelId, ctx);
-    return;
-  }
-
-  // Cancel any stale load monitor (explicit or passive) before unloading so
-  // it can never announce Ready/Failed/deadline for a model being removed.
-  options.lifecycle.cancel(target.server, target.modelId);
-
-  try {
-    await unloadModel(target.server, target.modelId, {
-      env: options.env,
-      fetchImpl: options.fetchImpl,
-      ...(options.signal ? { signal: options.signal } : {}),
-    });
-  } catch (err) {
-    const safeError = scrubSecret(errorMessage(err), target.server.apiKey);
-    notify(ctx,
-      `Failed to unload "${target.server.name}/${target.modelId}": ${safeError}`,
-      "error",
-    );
-    return;
-  }
-
-  const unloadedTarget = `"${target.server.name}/${target.modelId}"`;
-
-  // The config may have changed while the unload POST was in flight (the
+  // The config may have changed while the control POST was in flight (the
   // server disabled, removed or re-pointed). Validate the original target
-  // against a fresh config view before any sync, so the post-unload refresh
+  // against a fresh config view before any sync, so the post-control refresh
   // can never re-register a stale or disabled provider.
   let freshServer: BasaltServerConfig | undefined;
   try {
@@ -2010,37 +2026,37 @@ async function handleModelLifecycle(
     // Unreadable/invalid config: never sync stale state. loadConfig errors
     // contain paths and field names, never credential values.
     notify(ctx,
-      `Unloaded ${unloadedTarget}, but the refresh was skipped: the configuration could not be loaded.`,
+      `${past} ${controlTarget}, but the refresh was skipped: the configuration could not be loaded.`,
       "warning",
     );
     return;
   }
 
   if (!freshServer || freshServer.enabled === false) {
-    // Removed or disabled mid-unload: drop the stale state instead of
+    // Removed or disabled mid-control: drop the stale state instead of
     // syncing it back into the runtime and Pi providers.
     const cleaned = forgetServerState(pi, state, target.server.name);
     if (cleaned) options.onRefresh?.();
     notify(ctx,
       freshServer
-        ? `Unloaded ${unloadedTarget}. Server "${target.server.name}" is disabled; the refresh was skipped.`
-        : `Unloaded ${unloadedTarget}. Server "${target.server.name}" is no longer configured; the refresh was skipped.`,
+        ? `${past} ${controlTarget}. Server "${target.server.name}" is disabled; the refresh was skipped.`
+        : `${past} ${controlTarget}. Server "${target.server.name}" is no longer configured; the refresh was skipped.`,
       "info",
     );
     return;
   }
 
   if (!sameNormalizedBaseUrl(freshServer.baseUrl, target.server.baseUrl)) {
-    // Reconfigured mid-unload: the stale target must not be synced. A refresh
-    // may already have registered the fresh configuration while the unload
-    // was in flight; then everything (provider, signature, result and pending
-    // sync token) belongs to the new config and must be preserved. Otherwise
-    // clean the stale state, keeping a pending sync token that already
-    // belongs to the fresh configuration.
+    // Reconfigured mid-control: the stale target must not be synced. A
+    // refresh may already have registered the fresh configuration while the
+    // control was in flight; then everything (provider, signature, result and
+    // pending sync token) belongs to the new config and must be preserved.
+    // Otherwise clean the stale state, keeping a pending sync token that
+    // already belongs to the fresh configuration.
     const freshBaseUrl = freshServer.baseUrl;
     if (resultBelongsToBaseUrl(state, target.server.name, freshBaseUrl)) {
       notify(ctx,
-        `Unloaded ${unloadedTarget}. The configuration of "${target.server.name}" changed; run /basalt refresh ${target.server.name} to see the updated state.`,
+        `${past} ${controlTarget}. The configuration of "${target.server.name}" changed; run /basalt refresh ${target.server.name} to see the updated state.`,
         "info",
       );
       return;
@@ -2055,7 +2071,7 @@ async function handleModelLifecycle(
     });
     if (cleaned) options.onRefresh?.();
     notify(ctx,
-      `Unloaded ${unloadedTarget}. The configuration of "${target.server.name}" changed; run /basalt refresh ${target.server.name} to see the updated state.`,
+      `${past} ${controlTarget}. The configuration of "${target.server.name}" changed; run /basalt refresh ${target.server.name} to see the updated state.`,
       "info",
     );
     return;
@@ -2072,8 +2088,8 @@ async function handleModelLifecycle(
   if (refreshed.superseded || refreshed.aborted) {
     notify(ctx,
       refreshed.aborted
-        ? `Unloaded ${unloadedTarget}. The refresh was aborted; run /basalt refresh to see the updated state.`
-        : `Unloaded ${unloadedTarget}. A newer sync replaced the refresh; run /basalt refresh to see the updated state.`,
+        ? `${past} ${controlTarget}. The refresh was aborted; run /basalt refresh to see the updated state.`
+        : `${past} ${controlTarget}. A newer sync replaced the refresh; run /basalt refresh to see the updated state.`,
       "info",
     );
     return;
@@ -2085,7 +2101,7 @@ async function handleModelLifecycle(
       target.server.apiKey,
     );
     notify(ctx,
-      `Unloaded "${target.server.name}/${target.modelId}", but refresh failed: ${safeError}`,
+      `${past} ${controlTarget}, but refresh failed: ${safeError}`,
       "warning",
     );
     return;
@@ -2094,10 +2110,72 @@ async function handleModelLifecycle(
   const extra = refreshed.hasStarting
     ? " (model starting; run /basalt refresh when ready)"
     : "";
-  notify(ctx,
-    `Unloaded "${target.server.name}/${target.modelId}".${extra}`,
-    "info",
-  );
+  notify(ctx, `${past} ${controlTarget}.${extra}`, "info");
+}
+
+async function handleModelControl(
+  pi: PiExtensionAPI,
+  state: BasaltRuntimeState,
+  ctx: PiCommandContext,
+  action: ModelControlAction,
+  target: ModelTarget,
+  options: CommandRuntime,
+): Promise<void> {
+  if (action === "unload" || action === "sleep") {
+    // Cancel any stale load monitor (explicit or passive) before removing or
+    // sleeping the model so it can never announce Ready/Failed/deadline for
+    // a model that is no longer serving.
+    options.lifecycle.cancel(target.server, target.modelId);
+  }
+
+  try {
+    const requestOptions = {
+      env: options.env,
+      fetchImpl: options.fetchImpl,
+      ...(options.signal ? { signal: options.signal } : {}),
+    };
+    if (action === "unload") {
+      await unloadModel(target.server, target.modelId, requestOptions);
+    } else if (action === "sleep") {
+      await sleepModel(target.server, target.modelId, requestOptions);
+    } else {
+      // Basalt /wake answers only after the model is awake, so a successful
+      // response is followed directly by the state refresh below.
+      await wakeModel(target.server, target.modelId, requestOptions);
+    }
+  } catch (err) {
+    const baseError = scrubSecret(errorMessage(err), target.server.apiKey);
+    const detail = err instanceof BasaltClientError && err.detail
+      ? scrubSecret(err.detail, target.server.apiKey)
+      : undefined;
+    const safeError = detail ? `${baseError}: ${detail}` : baseError;
+    notify(ctx,
+      `Failed to ${action} "${target.server.name}/${target.modelId}": ${safeError}`,
+      "error",
+    );
+    return;
+  }
+
+  await refreshAfterModelControl(pi, state, ctx, action, target, options);
+}
+
+async function handleModelLifecycle(
+  pi: PiExtensionAPI,
+  state: BasaltRuntimeState,
+  ctx: PiCommandContext,
+  action: "load" | ModelControlAction,
+  rawTarget: string,
+  options: CommandRuntime,
+): Promise<void> {
+  const target = await resolveModelTarget(state, ctx, rawTarget, action);
+  if (!target) return;
+
+  if (action === "load") {
+    void options.lifecycle.load(target.server, target.modelId, ctx);
+    return;
+  }
+
+  await handleModelControl(pi, state, ctx, action, target, options);
 }
 
 export async function dispatchBasaltCommand(
@@ -2171,6 +2249,12 @@ export async function dispatchBasaltCommand(
       return;
     case "unload":
       await handleModelLifecycle(pi, state, ctx, "unload", rest, options);
+      return;
+    case "sleep":
+      await handleModelLifecycle(pi, state, ctx, "sleep", rest, options);
+      return;
+    case "wake":
+      await handleModelLifecycle(pi, state, ctx, "wake", rest, options);
       return;
     default:
       notify(ctx,

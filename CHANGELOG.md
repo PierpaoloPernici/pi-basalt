@@ -4,6 +4,7 @@
 
 ### Added
 
+- Add `/basalt sleep [server/model]` and `/basalt wake [server/model]` (`POST /sleep` and `POST /wake` with `{"model": NAME}`, routed through `webUrl` when configured). Sleep cancels any active load monitor; both refresh model state through the same stale-config guard as unload, and the model browser offers Sleep/Wake for the selected model. Sorting and tab completions cover the new actions.
 - Show additional optional `/health` details in `/basalt ping` and `/basalt doctor`: `paused`, active `swapping`, `loaded_models` (single model name or multi-model count) and short sanitized `startup`/`message` details while starting or loading (`queue_limits` stays omitted for compact output).
 - Add an optional `webUrl` server setting for Basalt instances running with a separate `--web-port` listener: model controls (`/v1/load`, `/v1/unload`) use `webUrl` while discovery, `/metrics` and inference stay on `baseUrl`. `webUrl` follows the same URL validation rules, is documented in `schema/basalt.schema.json`, and project overrides cannot change it for an authenticated server.
 

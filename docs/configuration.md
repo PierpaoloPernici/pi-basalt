@@ -56,7 +56,7 @@ Example global configuration with a local and a remote server:
 | --- | --- | --- | --- |
 | `name` | `string` | required | Server name, also used as the Pi provider ID (trimmed). Must be unique within a file. |
 | `baseUrl` | `string` | required globally | Server base URL. Optional in project overrides. Trailing slashes and `/v1` are normalized. |
-| `webUrl` | `string` | `baseUrl` | Optional base URL of the Basalt web listener when the server runs with a separate `--web-port`. Model controls (`/v1/load`, `/v1/unload`) are sent here, while discovery, `/metrics` and inference stay on `baseUrl`. Accepts the same URL rules as `baseUrl`; project overrides cannot change it for an authenticated server. |
+| `webUrl` | `string` | `baseUrl` | Optional base URL of the Basalt web listener when the server runs with a separate `--web-port`. Model controls (`/v1/load`, `/v1/unload`, `/sleep`, `/wake`) are sent here, while discovery, `/metrics` and inference stay on `baseUrl`. Accepts the same URL rules as `baseUrl`; project overrides cannot change it for an authenticated server. |
 | `apiKey` | `string` | — | Literal key or secret reference (`$ENV_VAR`, `${ENV_VAR}`, `!command`). Global config only. |
 | `api` | `string` | `"openai-completions"` | API protocol: `openai-completions`, `openai-responses`, or `anthropic-messages`. |
 | `headers` | `object` | — | Extra request headers mapped to string values or secret references. Global config only. |
@@ -64,7 +64,7 @@ Example global configuration with a local and a remote server:
 | `includeUnloaded` | `boolean` | `true` | Include unloaded or sleeping models in discovery. |
 | `includeVideoModality` | `boolean` | `false` | Include the `video` input modality in Pi when reported by the model. |
 | `maxTokensCap` | `integer` | `32768` | Upper bound applied to each model's `maxTokens`. |
-| `timeoutMs` | `integer` | `5000` / `30000` / `15000` | Per-request timeout in milliseconds. When omitted, defaults to `5000` ms for discovery (`/v1/models`) and `/metrics`, `30000` ms for `/v1/load`, and `15000` ms for `/v1/unload`. Setting `timeoutMs` overrides all per-request timeouts. |
+| `timeoutMs` | `integer` | `5000` / `30000` / `15000` | Per-request timeout in milliseconds. When omitted, defaults to `5000` ms for discovery (`/v1/models`) and `/metrics`, `30000` ms for `/v1/load`, `/sleep` and `/wake`, and `15000` ms for `/v1/unload`. Setting `timeoutMs` overrides all per-request timeouts. |
 | `loadTimeoutMs` | `integer` | `300000` | Overall model load readiness deadline, in milliseconds. |
 | `loadOnSelect` | `string` | `"ask"` | Behavior when explicitly selecting an unloaded model: `ask`, `always`, or `lazy`. |
 | `modelOverrides` | `object` | — | Per-model overrides keyed by model ID (`maxTokens`, `contextWindow`, `reasoning`, `name`). |
@@ -83,7 +83,7 @@ Trailing slashes and trailing `/v1` suffixes on `baseUrl` and `webUrl` are norma
 
 ### Split API and web listeners (`--web-port`)
 
-When Basalt runs with `--web-port`, the client APIs (`/v1/*`, Anthropic, Kobold, `/metrics`) listen on `--port` while the model controls (`/v1/load`, `/v1/unload`, `/sleep`, `/wake`, ...) listen on the web port; `/health` answers on both. Set `baseUrl` to the API listener and `webUrl` to the web listener so discovery and inference use the API and load/unload use the web port:
+When Basalt runs with `--web-port`, the client APIs (`/v1/*`, Anthropic, Kobold, `/metrics`) listen on `--port` while the model controls (`/v1/load`, `/v1/unload`, `/sleep`, `/wake`, ...) listen on the web port; `/health` answers on both. Set `baseUrl` to the API listener and `webUrl` to the web listener so discovery and inference use the API and load/unload/sleep/wake use the web port:
 
 ```json
 {
@@ -97,7 +97,7 @@ When Basalt runs with `--web-port`, the client APIs (`/v1/*`, Anthropic, Kobold,
 }
 ```
 
-Omit `webUrl` when a single port serves everything; load and unload then use `baseUrl` as before.
+Omit `webUrl` when a single port serves everything; model controls then use `baseUrl` as before.
 
 ## Capability mapping
 

@@ -77,6 +77,8 @@ Type `/basalt` followed by a space and press Tab for completions. Use `server/mo
 | `/basalt use [model]` | Switch to a model |
 | `/basalt load [model]` | Load or wake a model |
 | `/basalt unload [model]` | Unload a model |
+| `/basalt sleep [model]` | Put a model to sleep (free VRAM, keep RAM) |
+| `/basalt wake [model]` | Wake a sleeping model |
 | `/basalt refresh [server]` | Discover models again |
 | `/basalt ping` | Check server connectivity |
 | `/basalt doctor` | Diagnose configuration and discovery problems |

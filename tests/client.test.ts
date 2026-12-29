@@ -11,7 +11,9 @@ import {
   fetchMetrics,
   fetchModels,
   loadModel,
+  sleepModel,
   unloadModel,
+  wakeModel,
 } from "../src/client.ts";
 import type { BasaltServerConfig } from "../src/types.ts";
 
@@ -917,6 +919,72 @@ describe("loadModel and unloadModel", () => {
       "http://localhost:8081/v1/load",
       "http://localhost:8081/v1/unload",
     ]);
+  });
+
+  it("routes sleep and wake controls to webUrl with auth, payload and Content-Type", async () => {
+    const seen: Array<{
+      url: string;
+      method: string;
+      headers: Headers;
+      body: unknown;
+    }> = [];
+    const serverWithWeb: BasaltServerConfig = {
+      ...server,
+      webUrl: "http://localhost:8081/v1/",
+    };
+    const fetchImpl: typeof fetch = async (input, init) => {
+      seen.push({
+        url: String(input),
+        method: init?.method ?? "",
+        headers: new Headers(init?.headers),
+        body: JSON.parse(String(init?.body ?? "{}")),
+      });
+      return jsonResponse({});
+    };
+
+    await sleepModel(serverWithWeb, "qwen-3", { env: { KEY: "tok-1" }, fetchImpl });
+    await wakeModel(serverWithWeb, undefined, { env: { KEY: "tok-1" }, fetchImpl });
+
+    assert.deepEqual(seen.map((r) => `${r.method} ${r.url}`), [
+      "POST http://localhost:8081/sleep",
+      "POST http://localhost:8081/wake",
+    ]);
+    assert.deepEqual(seen.map((r) => r.body), [{ model: "qwen-3" }, {}]);
+    for (const request of seen) {
+      assert.equal(request.headers.get("authorization"), "Bearer tok-1");
+      assert.equal(request.headers.get("content-type"), "application/json");
+    }
+  });
+
+  it("surfaces the server reason when sleep or wake is refused", async () => {
+    await assert.rejects(
+      () =>
+        sleepModel(server, "qwen-3", {
+          env: { KEY: "tok-1" },
+          fetchImpl: async () =>
+            jsonResponse({ status: "busy", reason: "a request is running or queued" }, 409),
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof BasaltClientError);
+        assert.equal(err.code, "http");
+        assert.equal(err.status, 409);
+        assert.equal(err.detail, "a request is running or queued");
+        return true;
+      },
+    );
+    await assert.rejects(
+      () =>
+        wakeModel(server, "qwen-3", {
+          env: { KEY: "tok-1" },
+          fetchImpl: async () => jsonResponse({ status: "not loaded" }, 503),
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof BasaltClientError);
+        assert.equal(err.code, "http");
+        assert.equal(err.status, 503);
+        return true;
+      },
+    );
   });
 
   it("POSTs empty object to /v1/unload when modelId is omitted", async () => {

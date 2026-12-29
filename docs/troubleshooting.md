@@ -30,7 +30,7 @@ If `ping` reports `network error`, check that Basalt is running, the host and po
 
 ## Split API and web listeners
 
-If Basalt runs with a separate `--web-port`, `/v1/models` and `/metrics` respond on the API port while `/v1/load` and `/v1/unload` respond only on the web port. Configure `webUrl` with the web listener's URL so load and unload reach it; a `404` on load/unload usually means `webUrl` is missing or points to the API listener. `/health` answers on both listeners, so `/basalt ping` and `/basalt doctor` work with either URL.
+If Basalt runs with a separate `--web-port`, `/v1/models` and `/metrics` respond on the API port while `/v1/load`, `/v1/unload`, `/sleep` and `/wake` respond only on the web port. Configure `webUrl` with the web listener's URL so model controls reach it; a `404` on load/unload/sleep/wake usually means `webUrl` is missing or points to the API listener. `/health` answers on both listeners, so `/basalt ping` and `/basalt doctor` work with either URL.
 
 ## Disabled servers
 

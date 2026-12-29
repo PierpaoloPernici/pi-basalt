@@ -26,6 +26,8 @@ export const BASALT_SUBCOMMANDS: readonly PiArgumentCompletion[] = [
   { value: "remove", label: "remove — remove a Basalt server" },
   { value: "load", label: "load — load or wake a model" },
   { value: "unload", label: "unload — unload a model" },
+  { value: "sleep", label: "sleep — put a model to sleep (free VRAM, keep RAM)" },
+  { value: "wake", label: "wake — wake a sleeping model" },
 ];
 
 /** Deterministic order for server completion candidates. */
@@ -192,7 +194,10 @@ export function getBasaltArgumentCompletions(
     return completions;
   }
 
-  if (sub === "load" || sub === "unload" || sub === "use" || sub === "info") {
+  if (
+    sub === "load" || sub === "unload" || sub === "sleep" ||
+    sub === "wake" || sub === "use" || sub === "info"
+  ) {
     const entries: ModelEntry[] = [];
     for (const result of state.results.values()) {
       for (const model of result.models) {
@@ -200,7 +205,7 @@ export function getBasaltArgumentCompletions(
       }
     }
 
-    const action = sub === "info" ? "use" : sub as "load" | "unload" | "use";
+    const action = sub === "info" ? "use" : sub as "load" | "unload" | "sleep" | "wake" | "use";
     const sorted = sortModelsForAction(entries, action);
     const filtered = argPrefix
       ? sorted.filter((e) =>

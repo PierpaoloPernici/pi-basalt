@@ -108,8 +108,8 @@ export interface BasaltServerConfig {
   baseUrl: string;
   /**
    * Optional base URL of the Basalt web listener when the server runs with a
-   * separate `--web-port`. Model controls (`/v1/load`, `/v1/unload`) are sent
-   * here; discovery, metrics and inference stay on `baseUrl`.
+   * separate `--web-port`. Model controls (`/v1/load`, `/v1/unload`, `/sleep`,
+   * `/wake`) are sent here; discovery, metrics and inference stay on `baseUrl`.
    */
   webUrl?: string;
   apiKey?: string;

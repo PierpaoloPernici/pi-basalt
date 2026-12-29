@@ -468,6 +468,32 @@ describe("sortModelsForAction", () => {
     );
     assert.deepEqual(forUse, forUnload);
 
+    const forSleep = sortModelsForAction(entries, "sleep").map(
+      (e) => `${e.server.name}/${e.model.config.id}`,
+    );
+    assert.deepEqual(forSleep, [
+      "a/m-loaded-a",
+      "b/m-loaded",
+      "a/m-loading",
+      "a/m-starting",
+      "a/m-asleep",
+      "b/m-unloaded",
+      "a/m-other",
+    ]);
+
+    const forWake = sortModelsForAction(entries, "wake").map(
+      (e) => `${e.server.name}/${e.model.config.id}`,
+    );
+    assert.deepEqual(forWake, [
+      "a/m-asleep",
+      "a/m-loading",
+      "a/m-starting",
+      "a/m-loaded-a",
+      "b/m-loaded",
+      "b/m-unloaded",
+      "a/m-other",
+    ]);
+
     // Original array is untouched
     assert.deepEqual(
       entries.map((e) => `${e.server.name}/${e.model.config.id}`),
