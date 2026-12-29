@@ -67,6 +67,19 @@ export interface BasaltHealthResponse {
 
 export interface BasaltMetricsResponse {
   vram?: Record<string, unknown>;
+  /** Live model activity, including tok_s, prefill rate and slot counts. */
+  live?: {
+    state?: string | null;
+    tok_s?: number | null;
+    prefill_tok_s_mean?: number | null;
+    queued?: number | null;
+    slots?: {
+      total?: number | null;
+      active?: number | null;
+      queue_depth?: number | null;
+    } | null;
+    [key: string]: unknown;
+  } | null;
   machine?: {
     gpu?: {
       name?: string | null;
@@ -87,11 +100,23 @@ export interface BasaltMetricsResponse {
       temp?: number | null;
       power?: number | null;
     }> | null;
+    /** Host RAM readings and breakdown in bytes. */
+    ram_used?: number | null;
+    ram_total?: number | null;
+    ram_parts?: {
+      experts?: number | null;
+      page_cache?: number | null;
+      other?: number | null;
+    } | null;
+    [key: string]: unknown;
   } | null;
   /** Engine facts, including VRAM reserve/free figures in MiB when reported. */
   engine?: {
     vram_free_mib?: number | null;
     vram_elastic?: boolean | null;
+    ram_experts_mib?: number | null;
+    resident_budget_requested_bytes?: number | null;
+    [key: string]: unknown;
   } | null;
   [key: string]: unknown;
 }

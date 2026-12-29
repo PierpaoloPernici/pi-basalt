@@ -279,6 +279,38 @@ describe("formatModelDetails", () => {
     );
   });
 
+  it("shows compact per-model metrics when provided and omits them on bad data", () => {
+    const withMetrics = formatModelDetails(makeServer(), makeModel(), {
+      metrics: {
+        live: {
+          tok_s: 42.14,
+          prefill_tok_s_mean: 1234.5,
+          slots: { total: 4.9, active: 1.9, queue_depth: 2 },
+        },
+        hardware: {
+          ram_used: 4 * 1024 ** 3,
+          ram_total: 16 * 1024 ** 3,
+        },
+        engine: { ram_experts_mib: 1024 },
+      },
+    });
+    assert.equal(
+      withMetrics.split("\n").find((line) => line.startsWith("  Metrics")),
+      "  Metrics     slots 1/4 (2 queued) · 42.1 tok/s · prefill 1234.5 tok/s · RAM 4.0/16.0 GiB · experts 1.0 GiB",
+    );
+
+    const badMetrics = formatModelDetails(makeServer(), makeModel(), {
+      metrics: {
+        live: {
+          tok_s: Number.NaN,
+          slots: { total: 0, active: 1, queue_depth: -2 },
+        },
+        hardware: { ram_used: -1, ram_total: 0 },
+      },
+    });
+    assert.equal(badMetrics.includes("Metrics"), false);
+  });
+
   it("omits parent and queue when absent and shows no-reasoning", () => {
     const details = formatModelDetails(makeServer(), makeModel());
     assert.equal(details.includes("Parent"), false);
@@ -740,6 +772,22 @@ describe("VRAM usage bar", () => {
       { colors: true },
     );
     assert.match(overColored.split("\n")[1], /\x1b\[31m/);
+  });
+
+  it("shows a compact RAM line from hardware metrics when present", () => {
+    const extras = new Map<string, ServerStatusExtras>();
+    extras.set("gpu", {
+      metrics: {
+        hardware: {
+          ram_used: 4 * 1024 ** 3,
+          ram_total: 16 * 1024 ** 3,
+        },
+      },
+    });
+    const output = formatServerList(stateWithNoModels(), extras);
+    const lines = output.split("\n");
+    assert.equal(lines[1], "  RAM 4.0/16.0 GiB");
+    assert.equal(formatServerList(stateWithNoModels()).split("\n").length, 1);
   });
 
   it("picks the color from the unrounded percentage at the 60% boundary", () => {

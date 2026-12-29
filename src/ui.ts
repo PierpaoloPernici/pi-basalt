@@ -44,6 +44,10 @@ export interface ServerStatusExtras {
   metricsError?: string;
 }
 
+export interface ModelDetailsExtras {
+  metrics?: BasaltMetricsResponse;
+}
+
 export function formatStatusIcon(model: MappedBasaltModel): string {
   if (model.asleep) {
     return "☾";
@@ -130,9 +134,77 @@ function detailRow(label: string, value: string): string {
   return `  ${label.padEnd(10)}  ${value}`;
 }
 
+function formatBytesGib(bytes: number): string {
+  return (bytes / (1024 * 1024 * 1024)).toFixed(1);
+}
+
+function formatTokenRate(value: number): string {
+  const rounded = Math.round(value * 10) / 10;
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+}
+
+/**
+ * Compact per-model telemetry row from /metrics?model=NAME: slots/queue,
+ * decode and prefill throughput, host RAM and resident experts when reported.
+ * Returns undefined when nothing usable is present; never throws on bad data.
+ */
+function formatModelMetricsLine(
+  metrics: BasaltMetricsResponse | undefined,
+): string | undefined {
+  if (metrics === undefined) return undefined;
+  try {
+    const parts: string[] = [];
+    const live = metrics.live;
+    const slots = live && typeof live === "object" ? live.slots : undefined;
+    if (slots && typeof slots === "object") {
+      const total = finiteNumber(slots.total);
+      const active = finiteNumber(slots.active);
+      if (total !== undefined && total > 0 && active !== undefined && active >= 0) {
+        const totalInt = Math.trunc(total);
+        const activeInt = Math.min(Math.trunc(active), totalInt);
+        let slotText = `slots ${activeInt}/${totalInt}`;
+        const queued = finiteNumber(slots.queue_depth) ?? finiteNumber(live?.queued);
+        if (queued !== undefined && queued > 0) {
+          slotText += ` (${Math.trunc(queued)} queued)`;
+        }
+        parts.push(slotText);
+      }
+    }
+    const decode = finiteNumber(live?.tok_s);
+    if (decode !== undefined && decode >= 0) {
+      parts.push(`${formatTokenRate(decode)} tok/s`);
+    }
+    const prefill = finiteNumber(live?.prefill_tok_s_mean);
+    if (prefill !== undefined && prefill > 0) {
+      parts.push(`prefill ${formatTokenRate(prefill)} tok/s`);
+    }
+    const hw = metrics.hardware;
+    if (hw && typeof hw === "object") {
+      const used = finiteNumber(hw.ram_used);
+      const total = finiteNumber(hw.ram_total);
+      if (used !== undefined && used >= 0 && total !== undefined && total > 0) {
+        parts.push(`RAM ${formatBytesGib(used)}/${formatBytesGib(total)} GiB`);
+      }
+    }
+    const expertsMib = finiteNumber(metrics.engine?.ram_experts_mib);
+    if (expertsMib !== undefined && expertsMib > 0) {
+      parts.push(`experts ${formatGiB(expertsMib)} GiB`);
+    } else {
+      const expertsBytes = finiteNumber(metrics.hardware?.ram_parts?.experts);
+      if (expertsBytes !== undefined && expertsBytes > 0) {
+        parts.push(`experts ${formatBytesGib(expertsBytes)} GiB`);
+      }
+    }
+    return parts.length > 0 ? parts.join(" · ") : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function formatModelDetails(
   server: BasaltServerConfig,
   model: MappedBasaltModel,
+  extras?: ModelDetailsExtras,
 ): string {
   const efforts = model.config.reasoning ? sanitizedEfforts(model) : [];
   const reasoningBase = formatReasoningSummary(efforts);
@@ -190,6 +262,11 @@ export function formatModelDetails(
         `running=${model.raw.running ?? 0} · queued=${model.raw.queued ?? 0}`,
       ),
     );
+  }
+
+  const metricsLine = formatModelMetricsLine(extras?.metrics);
+  if (metricsLine !== undefined) {
+    lines.push(detailRow("Metrics", metricsLine));
   }
 
   return lines.join("\n");
@@ -471,6 +548,31 @@ function formatVramBar(pct: number, colors: boolean): string {
   const fullPart = filled > 0 ? paint(full, vramUsageColor(clamped), true) : "";
   const emptyPart = filled < VRAM_BAR_WIDTH ? paint(empty, COLOR_DIM, true) : "";
   return `[${fullPart}${emptyPart}]`;
+}
+
+/**
+ * Compact host RAM usage line from the console hardware snapshot (bytes).
+ * Returns `undefined` when the figures are absent or invalid.
+ */
+function formatRamLine(
+  extras: ServerStatusExtras,
+  width?: number,
+): string | undefined {
+  if (extras.metrics === undefined) return undefined;
+  try {
+    const hw = extras.metrics.hardware;
+    const used = finiteNumber(hw?.ram_used);
+    const total = finiteNumber(hw?.ram_total);
+    if (used === undefined || used < 0 || total === undefined || total <= 0) {
+      return undefined;
+    }
+    return clampPlain(
+      `  RAM ${formatBytesGib(used)}/${formatBytesGib(total)} GiB`,
+      width,
+    );
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -911,6 +1013,10 @@ export function formatServerList(
       const vramLine = formatVramLine(serverExtras, colors, width);
       if (vramLine !== undefined) {
         lines.push(vramLine);
+      }
+      const ramLine = formatRamLine(serverExtras, width);
+      if (ramLine !== undefined) {
+        lines.push(ramLine);
       }
     }
 

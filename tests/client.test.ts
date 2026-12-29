@@ -714,6 +714,30 @@ describe("fetchMetrics", () => {
     assert.equal(result.machine?.gpu?.name, "RTX 4090");
   });
 
+  it("requests per-model metrics with an encoded model query parameter", async () => {
+    const seenUrls: string[] = [];
+    const fetchImpl: typeof fetch = async (input) => {
+      seenUrls.push(String(input));
+      return jsonResponse({});
+    };
+
+    await fetchMetrics(server, {
+      env: { TEST_API_KEY: "secret-abc" },
+      model: " qwen/40b ",
+      fetchImpl,
+    });
+    await fetchMetrics(server, {
+      env: { TEST_API_KEY: "secret-abc" },
+      model: "   ",
+      fetchImpl,
+    });
+
+    assert.deepEqual(seenUrls, [
+      "https://gpu.example.com/proxy/metrics?model=qwen%2F40b",
+      "https://gpu.example.com/proxy/metrics",
+    ]);
+  });
+
   it("sends resolved Bearer auth headers without a Prometheus Accept header", async () => {
     let seenHeaders = new Headers();
 

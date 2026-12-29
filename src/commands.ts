@@ -31,6 +31,7 @@ import type {
   BasaltApiProtocol,
   BasaltConfigFile,
   BasaltHealthResponse,
+  BasaltMetricsResponse,
   BasaltRuntimeState,
   BasaltServerConfig,
   MappedBasaltModel,
@@ -915,6 +916,12 @@ const METRICS_CONCURRENCY = 4;
 const METRICS_TIMEOUT_CAP_MS = 5000;
 
 /**
+ * Hard cap for the best-effort per-model metrics request behind /basalt info:
+ * a slow or missing metrics endpoint must never block or break details.
+ */
+const MODEL_METRICS_TIMEOUT_CAP_MS = 3000;
+
+/**
  * Fetches /metrics for enabled servers with bounded concurrency. Every
  * failure is captured as a short, humanized, secret-free reason (timeout,
  * network error, HTTP <status>, ...) so metrics can never block or annotate
@@ -958,6 +965,29 @@ async function collectServerStatusExtras(
     return new Map();
   }
   return extras;
+}
+
+/**
+ * Best-effort `/metrics?model=NAME` for model details. Failures and aborted
+ * commands simply omit the Metrics row without emitting notifications.
+ */
+async function collectModelMetrics(
+  server: BasaltServerConfig,
+  modelId: string,
+  options: CommandRuntime,
+): Promise<BasaltMetricsResponse | undefined> {
+  if (options.signal?.aborted) return undefined;
+  try {
+    return await fetchMetrics(server, {
+      env: options.env,
+      fetchImpl: options.fetchImpl,
+      model: modelId,
+      timeoutMs: Math.min(server.timeoutMs ?? 5000, MODEL_METRICS_TIMEOUT_CAP_MS),
+      ...(options.signal ? { signal: options.signal } : {}),
+    });
+  } catch {
+    return undefined;
+  }
 }
 
 async function handleStatus(
@@ -1776,6 +1806,7 @@ async function handleInfo(
   state: BasaltRuntimeState,
   ctx: PiCommandContext,
   rawTarget: string,
+  options: CommandRuntime,
 ): Promise<void> {
   const target = rawTarget.trim();
   if (!target) {
@@ -1798,7 +1829,8 @@ async function handleInfo(
         (m) => m.config.id === modelId || m.raw.id === modelId,
       );
       if (model) {
-        notify(ctx, formatModelDetails(result.server, model), "info");
+        const metrics = await collectModelMetrics(result.server, model.config.id, options);
+        notify(ctx, formatModelDetails(result.server, model, { metrics }), "info");
         return;
       }
       const failedModel = findFailedModelDetails(result, modelId);
@@ -1815,21 +1847,28 @@ async function handleInfo(
     // An unknown server prefix falls through to the bare-id search below.
   }
 
-  const matches: Array<{ server: BasaltServerConfig; model: MappedBasaltModel }> = [];
+  const matches: Array<{
+    server: BasaltServerConfig;
+    model: MappedBasaltModel;
+    failed: boolean;
+  }> = [];
   for (const result of state.results.values()) {
     for (const model of result.models) {
       if (model.config.id === target || model.raw.id === target) {
-        matches.push({ server: result.server, model });
+        matches.push({ server: result.server, model, failed: false });
       }
     }
     const failedModel = findFailedModelDetails(result, target);
     if (failedModel) {
-      matches.push({ server: result.server, model: failedModel });
+      matches.push({ server: result.server, model: failedModel, failed: true });
     }
   }
   if (matches.length === 1) {
     const only = matches[0];
-    notify(ctx, formatModelDetails(only.server, only.model), "info");
+    const metrics = only.failed
+      ? undefined
+      : await collectModelMetrics(only.server, only.model.config.id, options);
+    notify(ctx, formatModelDetails(only.server, only.model, { metrics }), "info");
     return;
   }
   if (matches.length > 1) {
@@ -1941,7 +1980,8 @@ async function handleBrowse(
     }
 
     if (action === "Inspect details") {
-      notify(ctx, formatModelDetails(entry.server, entry.model), "info");
+      const metrics = await collectModelMetrics(entry.server, entry.model.config.id, options);
+      notify(ctx, formatModelDetails(entry.server, entry.model, { metrics }), "info");
       continue;
     }
   }
@@ -2230,7 +2270,7 @@ export async function dispatchBasaltCommand(
       await handleUse(pi, state, ctx, rest);
       return;
     case "info":
-      await handleInfo(state, ctx, rest);
+      await handleInfo(state, ctx, rest, options);
       return;
     case "refresh":
       await handleRefresh(pi, state, ctx, rest, options);

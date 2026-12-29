@@ -51,7 +51,7 @@ Discover models again and update Pi providers for all servers or just one, for e
 
 #### `/basalt info <model>`
 
-Inspect a model by unique ID or `server/model` without opening a picker. If the ID is ambiguous, specify the server. Failed models include the failure cause when available. See the [examples](#diagnostic-output-examples) below.
+Inspect a model by unique ID or `server/model` without opening a picker. If the ID is ambiguous, specify the server. Failed models include the failure cause when available. When the server answers `GET /metrics?model=NAME` within a short best-effort timeout (capped at 3 seconds), the details also include a compact **Metrics** row with slots (and queued requests when nonzero), decode and prefill throughput, host RAM usage and resident experts; a missing or failing metrics endpoint simply omits the row. See the [examples](#diagnostic-output-examples) below.
 
 ### Server status and diagnostics
 
@@ -59,7 +59,7 @@ Inspect a model by unique ID or `server/model` without opening a picker. If the 
 
 Show the server URL, latency and protocol. Use `/basalt status HOLODECK` to fetch metrics for that server alone. Disabled servers are identified without a refresh prompt.
 
-- **GPU** — The `/metrics` response supplies a color-coded 10-cell VRAM bar, used/total GiB, reserve, temperature and utilization. A failed request shows `VRAM unavailable` with the reason.
+- **GPU** — The `/metrics` response supplies a color-coded 10-cell VRAM bar, used/total GiB, reserve, temperature and utilization. When the console hardware snapshot reports host RAM, a compact `RAM used/total GiB` line follows. A failed request shows `VRAM unavailable` with the reason.
 - **Models** — Rows include status, modalities, reasoning levels such as `efforts=[xh·h·l·off]`, adapter parent, running and queued requests, and parked state. Failed models appear separately.
 - **Narrow terminals** — Pi shortens IDs and moves reasoning and extra fields to an indented second line, omitting `no-reasoning`. Width calculations allow for the notification prefix, a small margin and double-width CJK characters and emoji.
 

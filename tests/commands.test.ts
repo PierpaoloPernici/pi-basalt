@@ -512,6 +512,11 @@ describe("registerBasaltCommand", () => {
     const fetchImpl: typeof fetch = async (input, init) => {
       const url = typeof input === "string" ? input : input.toString();
       const parsed = new URL(url);
+      if (parsed.pathname === "/metrics") {
+        return jsonResponse({
+          live: { tok_s: 12.3, slots: { total: 2, active: 0, queue_depth: 0 } },
+        });
+      }
       if (parsed.pathname === "/v1/load" && init?.method === "POST") {
         modelStatus = "loaded";
         return jsonResponse({ status: "loaded" });
@@ -599,6 +604,7 @@ describe("registerBasaltCommand", () => {
 
     const messages = ctx.notifications.map((n) => n.msg);
     assert.ok(messages.some((m) => /Basalt: qwen3-8b\n/.test(m) && /Status/.test(m)));
+    assert.ok(messages.some((m) => /Metrics\s+slots 0\/2 · 12\.3 tok\/s/.test(m)));
     assert.ok(messages.some((m) => m.includes('Loaded "local/qwen3-8b"')));
     assert.ok(messages.some((m) => m.includes("Switched to local/qwen3-8b.")));
   });
@@ -4450,7 +4456,10 @@ describe("/basalt info", () => {
 
   it("shows details for server/model and for a bare unique id", async () => {
     const mock = createMockPi();
-    registerBasaltCommand(mock.api, infoState());
+    registerBasaltCommand(mock.api, infoState(), {
+      env: {},
+      fetchImpl: async () => jsonResponse({}, 404),
+    });
     assert.ok(mock.commandHandler);
 
     const directCtx = createMockCtx();
@@ -4475,7 +4484,10 @@ describe("/basalt info", () => {
 
   it("shows usage without a target instead of opening a picker", async () => {
     const mock = createMockPi();
-    registerBasaltCommand(mock.api, infoState());
+    registerBasaltCommand(mock.api, infoState(), {
+      env: {},
+      fetchImpl: async () => jsonResponse({}, 404),
+    });
     assert.ok(mock.commandHandler);
 
     const ctx = createMockCtx({ mode: "tui" });
@@ -4489,7 +4501,10 @@ describe("/basalt info", () => {
 
   it("errors for unknown models", async () => {
     const mock = createMockPi();
-    registerBasaltCommand(mock.api, infoState());
+    registerBasaltCommand(mock.api, infoState(), {
+      env: {},
+      fetchImpl: async () => jsonResponse({}, 404),
+    });
     assert.ok(mock.commandHandler);
 
     // Known server, unknown model id.
@@ -4509,7 +4524,10 @@ describe("/basalt info", () => {
 
   it("includes the failure cause when the model statusError is set", async () => {
     const mock = createMockPi();
-    registerBasaltCommand(mock.api, infoState());
+    registerBasaltCommand(mock.api, infoState(), {
+      env: {},
+      fetchImpl: async () => jsonResponse({}, 404),
+    });
     assert.ok(mock.commandHandler);
 
     const ctx = createMockCtx();
@@ -4521,9 +4539,81 @@ describe("/basalt info", () => {
     assert.match(msg, /Status\s+✕ failed \(CUDA out of memory\)/);
   });
 
+  it("adds per-model metrics to info details and tolerates failures", async (t) => {
+    const requested: string[] = [];
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, infoState(), {
+      env: {},
+      fetchImpl: async (input) => {
+        const parsed = new URL(String(input));
+        requested.push(`${parsed.pathname}${parsed.search}`);
+        return jsonResponse({
+          live: {
+            tok_s: 25.4,
+            prefill_tok_s_mean: 0,
+            slots: { total: 2, active: 1, queue_depth: 0 },
+          },
+          hardware: {
+            ram_used: 2 * 1024 ** 3,
+            ram_total: 8 * 1024 ** 3,
+          },
+          engine: { ram_experts_mib: 512 },
+        });
+      },
+    });
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx();
+    await mock.commandHandler("info local/qwen3-8b", ctx.ctx);
+    assert.deepEqual(requested, ["/metrics?model=qwen3-8b"]);
+    const msg = ctx.notifications[0]?.msg ?? "";
+    assert.match(
+      msg,
+      /Metrics\s+slots 1\/2 · 25\.4 tok\/s · RAM 2\.0\/8\.0 GiB · experts 0\.5 GiB/,
+    );
+
+    // A failing metrics endpoint never blocks or breaks info details.
+    const failing = createMockPi();
+    registerBasaltCommand(failing.api, infoState(), {
+      env: {},
+      fetchImpl: async () => jsonResponse({}, 500),
+    });
+    assert.ok(failing.commandHandler);
+    const failingCtx = createMockCtx();
+    await failing.commandHandler("info local/qwen3-8b", failingCtx.ctx);
+    assert.equal(failingCtx.notifications.length, 1);
+    assert.equal(failingCtx.notifications[0]?.level, "info");
+    const failingMsg = failingCtx.notifications[0]?.msg ?? "";
+    assert.match(failingMsg, /  Status\s+● loaded/);
+    assert.equal(failingMsg.includes("Metrics"), false);
+
+    // The best-effort metrics request is capped at 3 seconds.
+    const observedTimeouts: number[] = [];
+    const originalTimeout = AbortSignal.timeout;
+    t.mock.method(AbortSignal, "timeout", (ms?: number) => {
+      observedTimeouts.push(ms ?? -1);
+      return originalTimeout.call(AbortSignal, ms ?? 5000);
+    });
+    const slowState = infoState();
+    const slowServer = slowState.results.get("local");
+    if (slowServer) slowServer.server.timeoutMs = 600_000;
+    const timed = createMockPi();
+    registerBasaltCommand(timed.api, slowState, {
+      env: {},
+      fetchImpl: async () => jsonResponse({}),
+    });
+    assert.ok(timed.commandHandler);
+    await timed.commandHandler("info local/qwen3-8b", createMockCtx().ctx);
+    assert.ok(observedTimeouts.includes(3000), "per-model info metrics use a 3000ms cap");
+    assert.equal(observedTimeouts.includes(600_000), false);
+  });
+
   it("reports an ambiguous bare id as an error instead of opening a picker", async () => {
     const mock = createMockPi();
-    registerBasaltCommand(mock.api, infoState());
+    registerBasaltCommand(mock.api, infoState(), {
+      env: {},
+      fetchImpl: async () => jsonResponse({}, 404),
+    });
     assert.ok(mock.commandHandler);
 
     // qwen3-8b exists on both local and remote: even in TUI mode info must
@@ -4546,7 +4636,10 @@ describe("/basalt info", () => {
       makeModel({ id: "adapter-alias", raw: { id: "adapter-real" }, parent: "qwen3-8b" }),
     );
     const mock = createMockPi();
-    registerBasaltCommand(mock.api, state);
+    registerBasaltCommand(mock.api, state, {
+      env: {},
+      fetchImpl: async () => jsonResponse({}, 404),
+    });
     assert.ok(mock.commandHandler);
 
     const ctx = createMockCtx();
@@ -4561,7 +4654,10 @@ describe("/basalt info", () => {
 
   it("errors for an unknown server/model without opening a picker", async () => {
     const mock = createMockPi();
-    registerBasaltCommand(mock.api, infoState());
+    registerBasaltCommand(mock.api, infoState(), {
+      env: {},
+      fetchImpl: async () => jsonResponse({}, 404),
+    });
     assert.ok(mock.commandHandler);
 
     const ctx = createMockCtx({ mode: "tui" });
@@ -4587,7 +4683,10 @@ describe("/basalt info", () => {
       syncedAt: Date.now(),
     });
     const mock = createMockPi();
-    registerBasaltCommand(mock.api, state);
+    registerBasaltCommand(mock.api, state, {
+      env: {},
+      fetchImpl: async () => jsonResponse({}, 404),
+    });
     assert.ok(mock.commandHandler);
 
     // A server/model target resolves the failed row and shows its cause.
@@ -4643,7 +4742,10 @@ describe("/basalt info", () => {
       syncedAt: Date.now(),
     });
     const mock = createMockPi();
-    registerBasaltCommand(mock.api, state);
+    registerBasaltCommand(mock.api, state, {
+      env: {},
+      fetchImpl: async () => jsonResponse({}, 404),
+    });
     assert.ok(mock.commandHandler);
 
     // Loaded on local AND failed on remote: ambiguous even in TUI mode.

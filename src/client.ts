@@ -533,10 +533,14 @@ export async function fetchMetrics(
     signal?: AbortSignal;
     /** Per-request timeout override; defaults to the server timeout or 5000ms. */
     timeoutMs?: number;
+    /** Optional model id: requests that model's own metrics via `?model=NAME`. */
+    model?: string;
   },
 ): Promise<BasaltMetricsResponse> {
   const apiKey = await resolveSecretValueAsync(server.apiKey, options?.env);
-  const url = `${normalizeBaseUrl(server.baseUrl)}/metrics`;
+  const model = options?.model?.trim();
+  const query = model ? `?model=${encodeURIComponent(model)}` : "";
+  const url = `${normalizeBaseUrl(server.baseUrl)}/metrics${query}`;
   const resolvedHeaders = await resolveHeaderValues(server.headers, options?.env);
   const headers = buildAuthHeaders(apiKey, resolvedHeaders);
   const timeoutMs = options?.timeoutMs ?? server.timeoutMs ?? 5000;
