@@ -219,6 +219,115 @@ function formatModelMemoryLine(
   }
 }
 
+const DETAIL_VALUE_MAX_LENGTH = 80;
+
+/** Formats one scalar or primitive array value from a server metadata record. */
+function formatDetailScalar(value: unknown): string {
+  if (typeof value === "string") return sanitizeText(value, DETAIL_VALUE_MAX_LENGTH);
+  if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  if (typeof value === "boolean") return value ? "yes" : "no";
+  if (value === null) return "none";
+  if (Array.isArray(value)) {
+    const items = value.map(formatDetailScalar).filter((item) => item.length > 0);
+    return items.length > 0 ? items.join(", ") : "none";
+  }
+  return "";
+}
+
+/** Compact `key=value · key=value` rendering of a server metadata record. */
+function formatDetailRecord(
+  record: Record<string, unknown>,
+  preferredOrder: string[] = [],
+  skipKeys: string[] = [],
+): string | undefined {
+  const skipped = new Set(skipKeys);
+  const entries: Array<[string, unknown]> = [];
+  for (const key of preferredOrder) {
+    if (!skipped.has(key) && Object.hasOwn(record, key)) entries.push([key, record[key]]);
+  }
+  for (const [key, value] of Object.entries(record)) {
+    if (!preferredOrder.includes(key) && !skipped.has(key)) entries.push([key, value]);
+  }
+  const parts: string[] = [];
+  for (const [key, value] of entries) {
+    const cleanKey = sanitizeText(key, DETAIL_VALUE_MAX_LENGTH);
+    if (cleanKey.length === 0) continue;
+    const formatted = formatDetailScalar(value);
+    if (formatted.length === 0) continue;
+    parts.push(`${cleanKey}=${formatted}`);
+  }
+  return parts.length > 0 ? parts.join(" · ") : undefined;
+}
+
+/**
+ * Compact KV-format metadata from the model row. The configured/in-use type
+ * from `basalt.kv` leads the row with its default in parentheses
+ * (`<type> (default: <default>)`); falls back to key=value for unknown shapes.
+ */
+function formatKvDetails(
+  kv: Record<string, unknown> | undefined,
+  activeKv = "",
+): string | undefined {
+  const parts: string[] = [];
+  if (activeKv.length > 0) parts.push(activeKv);
+  if (kv !== undefined) {
+    const supported = Array.isArray(kv.supported)
+      ? kv.supported.map(formatDetailScalar).filter((item) => item.length > 0)
+      : [];
+    const defaultFormat = typeof kv.default === "string"
+      ? sanitizeText(kv.default, DETAIL_VALUE_MAX_LENGTH)
+      : "";
+    const experimental = Array.isArray(kv.experimental)
+      ? kv.experimental.map(formatDetailScalar).filter((item) => item.length > 0)
+      : [];
+    if (defaultFormat.length > 0) {
+      if (activeKv.length > 0) {
+        // Keep the active type and its default in one compact group, like
+        // Reasoning's `... (default: high)`.
+        parts[0] = `${activeKv} (default: ${defaultFormat})`;
+      } else {
+        parts.push(`(default: ${defaultFormat})`);
+      }
+    }
+    if (supported.length > 0) parts.push(`supported ${supported.join(", ")}`);
+    if (experimental.length > 0) parts.push(`experimental ${experimental.join(", ")}`);
+    if (parts.length === 0) return formatDetailRecord(kv);
+  }
+  return parts.length > 0 ? parts.join(" · ") : undefined;
+}
+
+/**
+ * Compact placement facts (`basalt` row metadata) in a stable key order.
+ * `slots` is omitted when Metrics reports slot counts, and `kv` is omitted
+ * when the KV row already names the in-use type.
+ */
+function formatBasaltDetails(
+  basalt: Record<string, unknown> | undefined,
+  omitSlots = false,
+  omitKv = false,
+): string | undefined {
+  if (basalt === undefined) return undefined;
+  const skipKeys: string[] = [];
+  if (omitSlots) skipKeys.push("slots");
+  if (omitKv) skipKeys.push("kv");
+  return formatDetailRecord(
+    basalt,
+    ["gpus", "gpu_ids", "kv", "slots", "video"],
+    skipKeys,
+  );
+}
+
+/** True when /metrics reports usable live slot counts in the Metrics row. */
+function metricsHasSlots(metrics: BasaltMetricsResponse | undefined): boolean {
+  const live = metrics?.live;
+  if (!live || typeof live !== "object") return false;
+  const slots = live.slots;
+  if (!slots || typeof slots !== "object") return false;
+  const total = finiteNumber(slots.total);
+  const active = finiteNumber(slots.active);
+  return total !== undefined && total > 0 && active !== undefined && active >= 0;
+}
+
 export function formatModelDetails(
   server: BasaltServerConfig,
   model: MappedBasaltModel,
@@ -248,6 +357,8 @@ export function formatModelDetails(
       ? "(invalid URL)"
       : "(missing URL)");
 
+  const metricsLine = formatModelMetricsLine(extras?.metrics);
+  const memoryLine = formatModelMemoryLine(extras?.metrics);
   const lines = [
     // Title line: the sanitized model id alone, so the notification prefix
     // never shifts it while the indented label rows below keep their column.
@@ -264,6 +375,23 @@ export function formatModelDetails(
     detailRow("Modalities", formatModalities(model)),
     detailRow("Reasoning", reasoningLine),
   ];
+
+  const rawActiveKv = model.raw.basalt?.kv;
+  const activeKv = typeof rawActiveKv === "string"
+    ? sanitizeText(rawActiveKv, DETAIL_VALUE_MAX_LENGTH)
+    : "";
+  const kvLine = formatKvDetails(model.raw.kv, activeKv);
+  if (kvLine !== undefined) {
+    lines.push(detailRow("KV", kvLine));
+  }
+  const basaltLine = formatBasaltDetails(
+    model.raw.basalt,
+    metricsHasSlots(extras?.metrics),
+    activeKv.length > 0,
+  );
+  if (basaltLine !== undefined) {
+    lines.push(detailRow("Basalt", basaltLine));
+  }
 
   const parent = sanitizeText(model.parent);
   if (parent) {
@@ -282,11 +410,9 @@ export function formatModelDetails(
     );
   }
 
-  const metricsLine = formatModelMetricsLine(extras?.metrics);
   if (metricsLine !== undefined) {
     lines.push(detailRow("Metrics", metricsLine));
   }
-  const memoryLine = formatModelMemoryLine(extras?.metrics);
   if (memoryLine !== undefined) {
     lines.push(detailRow("Memory", memoryLine));
   }

@@ -333,6 +333,73 @@ describe("mapBasaltModel", () => {
     );
   });
 
+  it("preserves kv and basalt metadata with defensive normalization and redaction", () => {
+    const mapped = mapBasaltModel({
+      id: "meta-model",
+      kv: { supported: ["fp8", "int8"], default: "fp8", experimental: [] },
+      basalt: { gpus: 1, gpu_ids: [0], kv: "int8", slots: 8 },
+    }, baseServer);
+    assert.ok(mapped);
+    assert.deepEqual(mapped.raw.kv, {
+      supported: ["fp8", "int8"],
+      default: "fp8",
+      experimental: [],
+    });
+    assert.deepEqual(mapped.raw.basalt, {
+      gpus: 1,
+      gpu_ids: [0],
+      kv: "int8",
+      slots: 8,
+    });
+
+    const redacted = mapBasaltModel({
+      id: "secret-meta",
+      kv: {
+        supported: ["sk-secret", null, { nested: true }],
+        default: "sk-secret",
+      },
+      basalt: {
+        gpus: 1,
+        gpu_ids: [0, "sk-secret", null],
+        kv: "sk-secret",
+        slots: 8,
+        nested: { token: "sk-secret" },
+      },
+    }, baseServer, ["sk-secret"]);
+    assert.ok(redacted);
+    assert.deepEqual(redacted.raw.kv, {
+      supported: ["[REDACTED]"],
+      default: "[REDACTED]",
+    });
+    assert.deepEqual(redacted.raw.basalt, {
+      gpus: 1,
+      gpu_ids: [0, "[REDACTED]"],
+      kv: "[REDACTED]",
+      slots: 8,
+      nested: { token: "[REDACTED]" },
+    });
+    assert.equal(JSON.stringify(redacted).includes("sk-secret"), false);
+
+    const junk = mapBasaltModel({ id: "junk-meta", kv: "nope", basalt: [1, 2] }, baseServer);
+    assert.ok(junk);
+    assert.equal(junk.raw.kv, undefined);
+    assert.equal(junk.raw.basalt, undefined);
+
+    // Pathologically nested metadata is truncated at a bounded depth.
+    let deep: Record<string, unknown> = { leaf: "end" };
+    for (let i = 0; i < 50; i++) deep = { level: i, next: deep };
+    const capped = mapBasaltModel({ id: "deep-meta", kv: { custom: deep } }, baseServer);
+    assert.ok(capped);
+    let node: unknown = capped.raw.kv;
+    let depth = 0;
+    while (node && typeof node === "object") {
+      depth += 1;
+      const record = node as Record<string, unknown>;
+      node = record.next ?? record.custom;
+    }
+    assert.ok(depth <= 9, `expected bounded metadata depth, got ${depth}`);
+  });
+
   it("preserves parent adapter and applies modelOverrides and meta.n_ctx fallback", () => {
     const row: BasaltModelRow = {
       id: "lora-adapter",

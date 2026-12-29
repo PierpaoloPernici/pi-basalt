@@ -193,6 +193,59 @@ const CANONICAL_MODEL_STATUSES = new Set([
   "asleep",
 ]);
 
+/** Maximum nested plain-object depth copied from display metadata records. */
+const MAX_DISPLAY_RECORD_DEPTH = 8;
+
+/**
+ * Copies a JSON-like record from a model row, keeping only display-safe
+ * primitives, arrays of primitives and nested plain objects up to a bounded
+ * depth so pathologically nested payloads can never exhaust the stack.
+ */
+function cloneDisplayRecord(
+  value: unknown,
+  depth = 0,
+): Record<string, unknown> | undefined {
+  if (!isPlainObject(value)) return undefined;
+  const out: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (!key.trim()) continue;
+    if (
+      typeof entry === "string" ||
+      typeof entry === "boolean" ||
+      entry === null ||
+      (typeof entry === "number" && Number.isFinite(entry))
+    ) {
+      out[key] = entry;
+    } else if (Array.isArray(entry)) {
+      out[key] = entry.filter((item): item is string | number | boolean =>
+        typeof item === "string" ||
+        typeof item === "boolean" ||
+        (typeof item === "number" && Number.isFinite(item)));
+    } else if (isPlainObject(entry) && depth < MAX_DISPLAY_RECORD_DEPTH) {
+      const nested = cloneDisplayRecord(entry, depth + 1);
+      if (nested !== undefined) out[key] = nested;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/** Recursively redacts string values and keys in a display record. */
+function redactDisplayValue(value: unknown, secrets: string[]): unknown {
+  if (typeof value === "string") return redactSecrets(value, secrets);
+  if (Array.isArray(value)) {
+    return value.map((item) =>
+      typeof item === "string" ? redactSecrets(item, secrets) : item);
+  }
+  if (isPlainObject(value)) {
+    const out: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value)) {
+      out[redactSecrets(key, secrets)] = redactDisplayValue(entry, secrets);
+    }
+    return out;
+  }
+  return value;
+}
+
 /**
  * Redacts known secrets from a normalized row's display fields in-place.
  * Canonical protocol statuses are preserved so a secret matching a status
@@ -226,6 +279,14 @@ function redactModelRow(row: BasaltModelRow, secrets: string[]): boolean {
   }
   if (typeof row.reasoning?.default_effort === "string") {
     row.reasoning.default_effort = redactSecrets(row.reasoning.default_effort, normalizedSecrets);
+  }
+  if (row.kv !== undefined) {
+    const redacted = redactDisplayValue(row.kv, normalizedSecrets);
+    row.kv = isPlainObject(redacted) ? redacted : undefined;
+  }
+  if (row.basalt !== undefined) {
+    const redacted = redactDisplayValue(row.basalt, normalizedSecrets);
+    row.basalt = isPlainObject(redacted) ? redacted : undefined;
   }
 
   return true;
@@ -287,6 +348,11 @@ function normalizeModelRow(value: unknown): BasaltModelRow | null {
         : {}),
     };
   }
+
+  const kv = cloneDisplayRecord(value.kv);
+  if (kv !== undefined) row.kv = kv;
+  const basalt = cloneDisplayRecord(value.basalt);
+  if (basalt !== undefined) row.basalt = basalt;
 
   const running = asFiniteNumber(value.running);
   if (running !== undefined) row.running = running;

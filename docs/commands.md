@@ -51,7 +51,7 @@ Discover models again and update Pi providers for all servers or just one, for e
 
 #### `/basalt info <model>`
 
-Inspect a model by unique ID or `server/model` without opening a picker. If the ID is ambiguous, specify the server. Failed models include the failure cause when available. When the server answers `GET /metrics?model=NAME` within a short best-effort timeout (capped at 3 seconds), the details also include two compact rows: **Metrics** with slots (and queued requests when nonzero) plus decode/prefill throughput, and **Memory** with host RAM usage and resident experts; a missing or failing metrics endpoint simply omits its rows. See the [examples](#diagnostic-output-examples) below.
+Inspect a model by unique ID or `server/model` without opening a picker. If the ID is ambiguous, specify the server. Failed models include the failure cause when available. When `/v1/models` reports them, **KV** leads with the in-use type from `basalt.kv` and its default in parentheses (`int8 (default: fp16)`), followed by `supported` and `experimental`, and **Basalt** shows placement facts (`gpus`, `gpu_ids`, `slots`, ...). `kv` is omitted from **Basalt** when the **KV** row already names the in-use type, and `slots` is omitted when **Metrics** already reports slot counts. When the server answers `GET /metrics?model=NAME` within a short best-effort timeout (capped at 3 seconds), the details also include two compact rows, **Metrics** (slots, queued requests, decode/prefill throughput) and **Memory** (host RAM usage and resident experts); a missing or failing metrics endpoint simply omits its rows. See the [examples](#diagnostic-output-examples) below.
 
 ### Server status and diagnostics
 

@@ -328,6 +328,79 @@ describe("formatModelDetails", () => {
     assert.equal(badMetrics.includes("Memory"), false);
   });
 
+  it("shows kv and basalt metadata rows when present, sanitized", () => {
+    const details = formatModelDetails(makeServer(), makeModel({
+      raw: {
+        id: "meta-model",
+        kv: { supported: ["fp8", "int8"], default: "fp8", experimental: [] },
+        basalt: { gpus: 1, gpu_ids: [0], kv: "int8", slots: 8 },
+      },
+    }));
+    const lines = details.split("\n");
+    assert.equal(
+      lines.find((line) => line.startsWith("  KV")),
+      "  KV          int8 (default: fp8) · supported fp8, int8",
+    );
+    assert.equal(
+      lines.find((line) => line.startsWith("  Basalt")),
+      "  Basalt      gpus=1 · gpu_ids=0 · slots=8",
+    );
+
+    // When Metrics already reports slots, the Basalt row omits the duplicate.
+    const withMetrics = formatModelDetails(makeServer(), makeModel({
+      raw: {
+        id: "meta-model",
+        kv: { supported: ["fp8", "int8"], default: "fp8", experimental: [] },
+        basalt: { gpus: 1, gpu_ids: [0], kv: "int8", slots: 8 },
+      },
+    }), {
+      metrics: { live: { slots: { total: 8, active: 0, queue_depth: 0 } } },
+    });
+    assert.equal(
+      withMetrics.split("\n").find((line) => line.startsWith("  Basalt")),
+      "  Basalt      gpus=1 · gpu_ids=0",
+    );
+    assert.equal(
+      withMetrics.split("\n").find((line) => line.startsWith("  KV")),
+      "  KV          int8 (default: fp8) · supported fp8, int8",
+    );
+    assert.match(withMetrics, /Metrics\s+slots 0\/8/);
+
+    // basalt.kv alone still reports the in-use type in the KV row.
+    const activeOnly = formatModelDetails(makeServer(), makeModel({
+      raw: { id: "active-kv", basalt: { gpus: 1, kv: "fp8" } },
+    }));
+    assert.match(activeOnly, /  KV          fp8$/m);
+    assert.equal(activeOnly.includes("kv=fp8"), false);
+
+    const messy = formatModelDetails(makeServer(), makeModel({
+      raw: {
+        id: "meta-model",
+        kv: {
+          supported: ["fp8\u0000\nx", 42],
+          default: "int8\u001b[31m",
+          experimental: ["k8v5"],
+        },
+        basalt: {
+          gpus: 1,
+          gpu_ids: [0],
+          kv: null,
+          video: true,
+          weird: "ok\u009b",
+        },
+      },
+    }));
+    assert.equal(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/.test(messy), false);
+    assert.match(
+      messy,
+      /KV\s+\(default: int8 \[31m\) · supported fp8 x, 42 · experimental k8v5/,
+    );
+    assert.match(
+      messy,
+      /Basalt\s+gpus=1 · gpu_ids=0 · kv=none · video=yes · weird=ok/,
+    );
+  });
+
   it("omits parent and queue when absent and shows no-reasoning", () => {
     const details = formatModelDetails(makeServer(), makeModel());
     assert.equal(details.includes("Parent"), false);
