@@ -14,7 +14,7 @@ Set `loadOnSelect` per server in `basalt.json`:
 | `always` | Start loading in the background. |
 | `lazy` | Wait for the first message. |
 
-Pi prefixes notifications with `⬢ Basalt:` or `* Basalt:` on basic terminals. When a load begins, Pi shows a notification and updates the footer with progress from `/health`, for example `Loading "server/id"… 45%`. Only increasing percentages appear. Without a status line, Pi sends occasional progress notifications.
+Pi prefixes notifications with `⬢ Basalt:` or `* Basalt:` on basic terminals. When a load begins, Pi shows a notification and updates the footer with progress from `/health`, for example `Loading "server/id"… 45%`. A loading message reported by the server is appended after an em dash (for example `Loading "server/id"… 45% — loading the model's weights`). HTTP `503` loading responses from `--health-loading 503` are read as progress, not treated as errors. Only increasing percentages appear. Without a status line, Pi sends occasional progress notifications.
 
 Pi reports elapsed time when the model is ready and includes the cause of failures when available. Deferred loads are monitored after your first message. Polling backs off from 0.5 to 2 seconds. Passive monitoring stops after a few idle polls. If readiness is unclear, run `/basalt refresh` before retrying.
 
@@ -81,7 +81,7 @@ A successful health probe can coexist with a discovery failure. Check the **Mode
 |---|---|
 | `/basalt use [server/model]` | Switches the active session model via `pi.setModel` (or suggests `/model` if unavailable) and honors `loadOnSelect`. |
 | `/basalt load [server/model]` | Starts a background load and reports the elapsed time when ready. |
-| `/basalt unload [server/model]` | Sends `POST /v1/unload` to the target server and refreshes its state only if the server is still enabled and configured with the same base URL. A server disabled, removed or reconfigured during the request has its stale state cleaned up instead of re-registered, while state and pending syncs already belonging to the new configuration are preserved. |
+| `/basalt unload [server/model]` | Sends `POST /v1/unload` to the target server (at `webUrl` when configured, otherwise `baseUrl`) and refreshes its state only if the server is still enabled and configured with the same base URL. A server disabled, removed or reconfigured during the request has its stale state cleaned up instead of re-registered, while state and pending syncs already belonging to the new configuration are preserved. |
 
 ### Server configuration
 

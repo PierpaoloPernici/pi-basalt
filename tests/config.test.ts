@@ -539,6 +539,45 @@ describe("loadConfig", () => {
     });
   });
 
+  it("keeps project webUrl overrides bound to the authenticated control endpoint", () => {
+    withTempDir((dir) => {
+      const globalPath = path.join(dir, "global.json");
+      const projectPath = path.join(dir, "project.json");
+      const baseUrl = "https://gpu.example/proxy";
+      saveGlobalConfig({
+        servers: [{ name: "gpu", baseUrl, apiKey: "$GLOBAL_KEY" }],
+      }, globalPath);
+
+      // Without a configured webUrl the control endpoint is baseUrl: adding a
+      // different webUrl through a project would redirect credentials.
+      for (const webUrl of ["https://other.example", "http://127.0.0.1:8081"]) {
+        writeFileSync(projectPath, JSON.stringify({ servers: [{ name: "gpu", webUrl }] }));
+        assert.throws(() => loadConfig({ globalPath, projectPath }), /cannot change the URL/);
+      }
+      // A normalized equivalent of baseUrl is accepted.
+      writeFileSync(projectPath, JSON.stringify({
+        servers: [{ name: "gpu", webUrl: baseUrl + "/v1/" }],
+      }));
+      assert.equal(loadConfig({ globalPath, projectPath }).servers[0].webUrl, baseUrl + "/v1/");
+
+      // With an explicit webUrl, project overrides must keep the same endpoint.
+      saveGlobalConfig({
+        servers: [{ name: "gpu", baseUrl, webUrl: "https://web.example:9000", apiKey: "$GLOBAL_KEY" }],
+      }, globalPath);
+      writeFileSync(projectPath, JSON.stringify({
+        servers: [{ name: "gpu", webUrl: "https://other.example" }],
+      }));
+      assert.throws(() => loadConfig({ globalPath, projectPath }), /cannot change the URL/);
+      writeFileSync(projectPath, JSON.stringify({
+        servers: [{ name: "gpu", webUrl: "https://web.example:9000/v1/" }],
+      }));
+      assert.equal(
+        loadConfig({ globalPath, projectPath }).servers[0].webUrl,
+        "https://web.example:9000/v1/",
+      );
+    });
+  });
+
   it("throws descriptive error on invalid JSON or invalid servers shape", () => {
     withTempDir((dir) => {
       const badJson = path.join(dir, "bad.json");
@@ -605,6 +644,26 @@ describe("readConfigFile validation", () => {
         () => readConfigFile(globalPath, { requireBaseUrl: true }),
         /servers\[0\]\.baseUrl is required/,
       );
+    });
+  });
+
+  it("rejects empty or malformed webUrl values", () => {
+    withTempDir((dir) => {
+      const globalPath = path.join(dir, "global.json");
+      for (const webUrl of ["", "   ", 42, null, "not-a-url", "ftp://gpu.example", "https://user:pass@host"]) {
+        writeFileSync(globalPath, JSON.stringify({
+          servers: [{ name: "gpu", baseUrl: "https://gpu.example", webUrl }],
+        }));
+        assert.throws(() => readConfigFile(globalPath), (error) => {
+          assert.ok(error instanceof Error);
+          assert.match(error.message, /servers\[0\]\.webUrl/);
+          return true;
+        });
+      }
+      writeFileSync(globalPath, JSON.stringify({
+        servers: [{ name: "gpu", baseUrl: "https://gpu.example", webUrl: "https://web.example:9000/v1/" }],
+      }));
+      assert.equal(readConfigFile(globalPath)?.servers[0].webUrl, "https://web.example:9000/v1/");
     });
   });
 
@@ -1017,6 +1076,7 @@ describe("basalt config JSON Schema", () => {
     const serverFields = [
       "name",
       "baseUrl",
+      "webUrl",
       "apiKey",
       "api",
       "headers",
@@ -1062,8 +1122,10 @@ describe("basalt config JSON Schema", () => {
     assert.equal(namePattern.test("gpu\u007f"), false);
     assert.equal(namePattern.test("gpu\u009b"), false);
     const baseUrlPattern = new RegExp(schema.$defs.server.properties.baseUrl.pattern);
+    const webUrlPattern = new RegExp(schema.$defs.server.properties.webUrl.pattern);
     for (const valid of ["http://127.0.0.1:8080", "https://gpu.example.com/basalt", "http://host/v1"]) {
       assert.equal(baseUrlPattern.test(valid), true, `schema should accept ${valid}`);
+      assert.equal(webUrlPattern.test(valid), true, `schema should accept webUrl ${valid}`);
       normalizeBaseUrl(valid);
     }
     for (const invalid of [
@@ -1076,6 +1138,7 @@ describe("basalt config JSON Schema", () => {
       "ftp://host",
     ]) {
       assert.equal(baseUrlPattern.test(invalid), false, `schema should reject ${invalid}`);
+      assert.equal(webUrlPattern.test(invalid), false, `schema should reject webUrl ${invalid}`);
       assert.throws(() => normalizeBaseUrl(invalid));
     }
 

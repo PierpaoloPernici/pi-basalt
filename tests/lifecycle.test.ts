@@ -379,6 +379,34 @@ describe("model lifecycle", () => {
     assert.match(notices[notices.length - 1], /Ready in \d+\.\ds/);
   });
 
+  it("reports progress from HTTP 503 health loading payloads and their message", async () => {
+    let polls = 0;
+    const { lifecycle, server, ctx, notices, statusUpdates } = await setup(
+      async (url, init) => {
+        if (init?.method === "POST") return Response.json({ status: "loading" });
+        if (String(url).includes("/health")) {
+          return Response.json({
+            status: "loading",
+            loading: true,
+            percent: null,
+            progress: 0.45,
+            message: "loading the model's\nweights",
+          }, { status: 503 });
+        }
+        polls += 1;
+        return models(polls >= 4 ? "loaded" : "unloaded");
+      },
+      { pollIntervalMs: 10, progressThrottleMs: 5, withStatus: true },
+    );
+    await lifecycle.load(server, "base", ctx);
+    // With a status line, progress stays in place instead of notifications.
+    assert.equal(notices.some((n) => /… \d+%/.test(n)), false);
+    assert.ok(statusUpdates.some(
+      (u) => u.text === 'Loading "local/base"… 45% — loading the model\'s weights',
+    ));
+    assert.match(notices[notices.length - 1], /Ready in \d+\.\ds/);
+  });
+
   it("throttles progress notifications to one per window", async () => {
     let healthCalls = 0;
     const { lifecycle, server, ctx, notices } = await setup(

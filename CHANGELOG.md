@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Add an optional `webUrl` server setting for Basalt instances running with a separate `--web-port` listener: model controls (`/v1/load`, `/v1/unload`) use `webUrl` while discovery, `/metrics` and inference stay on `baseUrl`. `webUrl` follows the same URL validation rules, is documented in `schema/basalt.schema.json`, and project overrides cannot change it for an authenticated server.
+
+### Fixed
+
+- Read HTTP `503` `/health` loading payloads (for example under `--health-loading 503`) instead of rejecting them as errors, so load progress from `progress` (0-1) or `percent` and the server's loading message are reported; HTTP `503` startup payloads also surface as `starting` in ping and doctor.
+
 ## [0.5.1] - 2026-12-28
 
 ### Changed

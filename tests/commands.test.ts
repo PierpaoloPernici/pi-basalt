@@ -1207,6 +1207,58 @@ describe("registerBasaltCommand", () => {
     assert.match(ctx.notifications.at(-1)?.msg ?? "", /Updated Basalt server "gpu"/);
   });
 
+  it("refuses /basalt edit when adding credentials to a server whose webUrl is overridden by project config", async () => {
+    const { globalPath, projectPath } = createTempPaths();
+    fs.writeFileSync(
+      globalPath,
+      JSON.stringify({
+        servers: [{ name: "gpu", baseUrl: "https://global.example.com" }],
+      }),
+      "utf8",
+    );
+    fs.writeFileSync(
+      projectPath,
+      JSON.stringify({
+        servers: [{ name: "gpu", webUrl: "https://project-web.example.com" }],
+      }),
+      "utf8",
+    );
+
+    let fetchCalls = 0;
+    const mockPi = createMockPi();
+    const state = createRuntimeState();
+    registerBasaltCommand(mockPi.api, state, {
+      globalPath,
+      projectPath,
+      env: {},
+      fetchImpl: async () => {
+        fetchCalls += 1;
+        return jsonResponse({ data: [{ id: "qwen3" }] });
+      },
+    });
+    assert.ok(mockPi.commandHandler);
+
+    const ctx = createMockCtx({
+      mode: "tui",
+      inputs: ["", "sk-new-secret-123", ""],
+      selects: ["openai-completions", "Yes", "No"],
+    });
+    await mockPi.commandHandler("edit gpu", ctx.ctx);
+
+    assert.equal(fetchCalls, 0);
+    assert.equal(ctx.notifications.length, 1);
+    assert.equal(ctx.notifications[0]?.level, "error");
+    assert.match(
+      ctx.notifications[0]?.msg ?? "",
+      /Project Basalt config cannot change the URL of an authenticated server\. Update ~\/\.pi\/agent\/basalt\.json\.$/,
+    );
+
+    const saved = JSON.parse(fs.readFileSync(globalPath, "utf8")) as {
+      servers: { apiKey?: string }[];
+    };
+    assert.equal(saved.servers[0]?.apiKey, undefined);
+  });
+
   it("refuses /basalt edit when adding credentials to a server whose URL is overridden by project config", async () => {
     const { globalPath, projectPath } = createTempPaths();
     fs.writeFileSync(
@@ -2275,6 +2327,27 @@ describe("/basalt ping", () => {
     assert.deepEqual(healthPaths, ["/health", "/health", "/health"]);
   });
 
+  it("reports an HTTP 503 starting health payload as starting, not an error", async () => {
+    const paths = createTempPaths();
+    fs.writeFileSync(paths.globalPath, JSON.stringify({
+      servers: [{ name: "booting", baseUrl: "http://booting.example:8080" }],
+    }));
+
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, createRuntimeState(), {
+      ...paths,
+      env: {},
+      fetchImpl: async () => jsonResponse({ status: "starting", service: "basalt" }, 503),
+    });
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx();
+    await mock.commandHandler("ping", ctx.ctx);
+
+    assert.equal(ctx.notifications[0]?.level, "info");
+    assert.match(ctx.notifications[0]?.msg ?? "", /booting: starting · \d+ms/);
+  });
+
   it("classifies failures and warns when every server fails", async () => {
     const paths = createTempPaths();
     fs.writeFileSync(paths.globalPath, JSON.stringify({
@@ -2876,6 +2949,27 @@ describe("/basalt doctor", () => {
     assert.match(msg, /Health\s+◐ starting · \d+ms/);
   });
 
+  it("treats HTTP 503 starting health payloads as healthy", async () => {
+    const paths = createTempPaths();
+    fs.writeFileSync(paths.globalPath, JSON.stringify({
+      servers: [{ name: "booting", baseUrl: "http://booting.example:8080" }],
+    }));
+
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, createRuntimeState(), {
+      ...paths,
+      env: {},
+      fetchImpl: async () => jsonResponse({ status: "starting", service: "basalt" }, 503),
+    });
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx();
+    await mock.commandHandler("doctor", ctx.ctx);
+
+    assert.equal(ctx.notifications[0]?.level, "info");
+    assert.match(ctx.notifications[0]?.msg ?? "", /Health\s+◐ starting · \d+ms/);
+  });
+
   it("treats loading health statuses as healthy", async () => {
     const paths = createTempPaths();
     fs.writeFileSync(paths.globalPath, JSON.stringify({
@@ -2984,6 +3078,35 @@ describe("/basalt doctor", () => {
       msg.indexOf("Models") < msg.indexOf("Warning"),
       "Warning row follows Models in the server block",
     );
+    assert.equal(msg.includes(secret), false);
+  });
+
+  it("warns about credentials over plain HTTP on a separate webUrl", async () => {
+    const paths = createTempPaths();
+    const secret = "sk-literal-doctor-web-key";
+    fs.writeFileSync(paths.globalPath, JSON.stringify({
+      servers: [{
+        name: "gpu",
+        baseUrl: "https://gpu.example.com",
+        webUrl: "http://web.example.com:9000",
+        apiKey: secret,
+      }],
+    }));
+
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, createRuntimeState(), {
+      ...paths,
+      env: {},
+      fetchImpl: healthyFetch(),
+    });
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx();
+    await mock.commandHandler("doctor", ctx.ctx);
+
+    assert.equal(ctx.notifications[0]?.level, "warning");
+    const msg = ctx.notifications[0]?.msg ?? "";
+    assert.match(msg, /Warning\s+gpu sends credentials over plain HTTP \(web\.example\.com:9000\)\. Use HTTPS\./);
     assert.equal(msg.includes(secret), false);
   });
 

@@ -42,12 +42,14 @@ Pi. It ships with **zero runtime dependencies** (Node.js built-ins only).
   forwarded to a redirect target.
 - Base URLs that embed credentials, query parameters or hash fragments are rejected.
 - When credentials are configured for a plain `http://` URL on a non-loopback host, `/basalt
-  add` and `/basalt edit` warn about the risk before any validation request is sent.
+  add` and `/basalt edit` warn about the risk before any validation request is sent, and
+  `/basalt doctor` flags insecure `baseUrl` and `webUrl` endpoints. Project overrides cannot
+  redirect the control endpoint of an authenticated server.
 - JSON responses are capped at 10 MiB and oversized bodies are rejected and cancelled.
 
 ### Configuration
 
-- Config files are validated on load: server names (no control characters), `baseUrl`, `api`,
+- Config files are validated on load: server names (no control characters), `baseUrl`, `webUrl`, `api`,
   credential types, numeric limits, `loadTimeoutMs`, `loadOnSelect`, `enabled` and
   `modelOverrides`. Unknown top-level keys are preserved and unknown server fields are kept.
 - Registered-provider signatures in runtime state store only a salted scrypt digest of the last

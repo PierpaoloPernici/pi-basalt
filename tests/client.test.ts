@@ -73,6 +73,26 @@ describe("fetchHealth", () => {
     assert.deepEqual(result, { status: "ok", loaded: true, model: "llama-3" });
   });
 
+  it("accepts 503 loading and starting health payloads", async () => {
+    const loading = await fetchHealth("http://localhost:8080", {
+      fetchImpl: async () => jsonResponse({
+        status: "loading",
+        loading: true,
+        percent: 42,
+        progress: 0.42,
+        message: "loading the model's weights",
+      }, 503),
+    });
+    assert.equal(loading.status, "loading");
+    assert.equal(loading.progress, 0.42);
+    assert.equal(loading.message, "loading the model's weights");
+
+    const starting = await fetchHealth("http://localhost:8080", {
+      fetchImpl: async () => jsonResponse({ status: "starting", service: "basalt" }, 503),
+    });
+    assert.equal(starting.status, "starting");
+  });
+
   it("throws BasaltClientError(http) on non-2xx responses", async () => {
     const fetchImpl: typeof fetch = async () =>
       jsonResponse({ error: "boom" }, 503);
@@ -879,6 +899,24 @@ describe("loadModel and unloadModel", () => {
     assert.equal(seenHeaders.get("content-type"), "application/json");
     assert.deepEqual(JSON.parse(seenBody), { model: "qwen-3" });
     assert.deepEqual(res, { loaded: true, model: "qwen-3" });
+  });
+
+  it("routes load and unload controls to webUrl when configured", async () => {
+    const seenUrls: string[] = [];
+    const serverWithWeb: BasaltServerConfig = {
+      ...server,
+      webUrl: "http://localhost:8081/v1/",
+    };
+    const fetchImpl: typeof fetch = async (input) => {
+      seenUrls.push(String(input));
+      return jsonResponse({});
+    };
+    await loadModel(serverWithWeb, "qwen-3", { env: { KEY: "tok-1" }, fetchImpl });
+    await unloadModel(serverWithWeb, "qwen-3", { env: { KEY: "tok-1" }, fetchImpl });
+    assert.deepEqual(seenUrls, [
+      "http://localhost:8081/v1/load",
+      "http://localhost:8081/v1/unload",
+    ]);
   });
 
   it("POSTs empty object to /v1/unload when modelId is omitted", async () => {

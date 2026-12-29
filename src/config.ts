@@ -424,6 +424,22 @@ export function readConfigFile(
         );
       }
     }
+    // webUrl is optional, but when present it follows the same URL rules as
+    // baseUrl. Error messages never echo the configured value.
+    if (Object.hasOwn(server, "webUrl")) {
+      if (typeof server.webUrl !== "string" || !server.webUrl.trim()) {
+        throw new Error(
+          `Invalid Basalt config file (${filePath}): servers[${i}].webUrl must be a non-empty string`,
+        );
+      }
+      try {
+        normalizeBaseUrl(server.webUrl);
+      } catch {
+        throw new Error(
+          `Invalid Basalt config file (${filePath}): servers[${i}].webUrl is not a valid http(s) URL`,
+        );
+      }
+    }
     if (Object.hasOwn(server, "api") && server.api !== undefined) {
       if (
         typeof server.api !== "string" ||
@@ -555,6 +571,18 @@ export function loadConfig(options?: {
       Object.hasOwn(server, "baseUrl") &&
       (typeof server.baseUrl !== "string" ||
         normalizeBaseUrl(server.baseUrl) !== normalizeBaseUrl(existing.baseUrl))
+    ) {
+      throw new Error(
+        "Project Basalt config cannot change the URL of an authenticated server. Update ~/.pi/agent/basalt.json.",
+      );
+    }
+    if (
+      existing &&
+      (existing.apiKey || existing.headers) &&
+      Object.hasOwn(server, "webUrl") &&
+      (typeof server.webUrl !== "string" ||
+        normalizeBaseUrl(server.webUrl) !==
+          normalizeBaseUrl(existing.webUrl ?? existing.baseUrl))
     ) {
       throw new Error(
         "Project Basalt config cannot change the URL of an authenticated server. Update ~/.pi/agent/basalt.json.",

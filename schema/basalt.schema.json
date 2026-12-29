@@ -33,6 +33,11 @@
           "pattern": "^https?://[^/?#@\\s]+(?:/[^?#\\s]*)?$",
           "description": "Server base URL. Optional on project entries that only override global fields. Embedded credentials, query parameters and hash fragments are rejected; trailing slashes and a trailing /v1 are normalized."
         },
+        "webUrl": {
+          "type": "string",
+          "pattern": "^https?://[^/?#@\\s]+(?:/[^?#\\s]*)?$",
+          "description": "Optional base URL of the Basalt web listener when the server runs with a separate --web-port. Model controls (/v1/load, /v1/unload) are sent here; discovery, metrics and inference stay on baseUrl. Same URL rules as baseUrl; project overrides cannot change it on an authenticated server."
+        },
         "apiKey": {
           "type": "string",
           "description": "Literal key or secret reference ($ENV_VAR, ${ENV_VAR}, !command). Global config only; project files cannot set credentials."

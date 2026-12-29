@@ -339,6 +339,17 @@ async function probeServerHealth(
   }
 }
 
+/**
+ * True when any server endpoint that receives configured credentials uses
+ * plain HTTP to a non-loopback host.
+ */
+function hasInsecureRemoteServerUrl(
+  server: Pick<BasaltServerConfig, "baseUrl" | "webUrl">,
+): boolean {
+  return isInsecureRemoteBaseUrl(server.baseUrl) ||
+    (typeof server.webUrl === "string" && isInsecureRemoteBaseUrl(server.webUrl));
+}
+
 /** Short, secret-free description of a health probe failure. */
 function formatProbeErrorText(err: unknown): string {
   if (err instanceof BasaltClientError) {
@@ -701,12 +712,22 @@ async function handleDoctor(
         serverLines.push(doctorServerRow("Models", "not synced yet · run /basalt refresh"));
       }
 
-      if (hasCredential && isInsecureRemoteBaseUrl(server.baseUrl)) {
-        failed = true;
-        serverLines.push(doctorServerRow(
-          "Warning",
-          `${name} sends credentials over plain HTTP (${baseUrlHost(server.baseUrl)}). Use HTTPS.`,
+      if (hasCredential) {
+        // Credentials reach both listeners (discovery and inference on the
+        // API, load/unload controls on webUrl when configured).
+        const insecureHosts = Array.from(new Set(
+          [server.baseUrl, server.webUrl]
+            .filter((url): url is string => typeof url === "string" && url.trim().length > 0)
+            .filter(isInsecureRemoteBaseUrl)
+            .map(baseUrlHost),
         ));
+        if (insecureHosts.length > 0) {
+          failed = true;
+          serverLines.push(doctorServerRow(
+            "Warning",
+            `${name} sends credentials over plain HTTP (${insecureHosts.join(", ")}). Use HTTPS.`,
+          ));
+        }
       }
     }
   }
@@ -962,7 +983,7 @@ async function handleAdd(
 
   // Warn before the validation request so credentials are never sent over
   // plain HTTP before the user has been told.
-  if ((server.apiKey || server.headers) && isInsecureRemoteBaseUrl(baseUrl)) {
+  if ((server.apiKey || server.headers) && hasInsecureRemoteServerUrl(server)) {
     notify(ctx,
       `Server "${name}" sends credentials over plain HTTP. Use HTTPS for remote servers.`,
       "warning",
@@ -1234,17 +1255,19 @@ async function handleEdit(
     ? { ...updatedGlobal, ...projectEntry }
     : updatedGlobal;
 
-  if (
-    (updatedGlobal.apiKey || updatedGlobal.headers) &&
-    projectEntry &&
-    Object.hasOwn(projectEntry, "baseUrl") &&
-    formatSafeBaseUrl(projectEntry.baseUrl) !== formatSafeBaseUrl(updatedGlobal.baseUrl)
-  ) {
-    notify(ctx,
-      "Project Basalt config cannot change the URL of an authenticated server. Update ~/.pi/agent/basalt.json.",
-      "error",
-    );
-    return;
+  if ((updatedGlobal.apiKey || updatedGlobal.headers) && projectEntry) {
+    const changesBaseUrl = Object.hasOwn(projectEntry, "baseUrl") &&
+      formatSafeBaseUrl(projectEntry.baseUrl) !== formatSafeBaseUrl(updatedGlobal.baseUrl);
+    const changesWebUrl = Object.hasOwn(projectEntry, "webUrl") &&
+      formatSafeBaseUrl(projectEntry.webUrl) !==
+        formatSafeBaseUrl(updatedGlobal.webUrl ?? updatedGlobal.baseUrl);
+    if (changesBaseUrl || changesWebUrl) {
+      notify(ctx,
+        "Project Basalt config cannot change the URL of an authenticated server. Update ~/.pi/agent/basalt.json.",
+        "error",
+      );
+      return;
+    }
   }
 
   if (effectiveServer.enabled === false) {
@@ -1270,7 +1293,7 @@ async function handleEdit(
   // plain HTTP before the user has been told.
   if (
     (effectiveServer.apiKey || effectiveServer.headers) &&
-    isInsecureRemoteBaseUrl(effectiveServer.baseUrl)
+    hasInsecureRemoteServerUrl(effectiveServer)
   ) {
     notify(ctx,
       `Server "${name}" sends credentials over plain HTTP. Use HTTPS for remote servers.`,

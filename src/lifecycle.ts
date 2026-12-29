@@ -4,6 +4,7 @@ import { BasaltClientError, fetchHealth, fetchModels, loadModel } from "./client
 import { sanitizeText } from "./sanitize.ts";
 import { syncServer } from "./sync.ts";
 import type {
+  BasaltHealthResponse,
   BasaltModelRow,
   BasaltRuntimeState,
   BasaltServerConfig,
@@ -46,6 +47,25 @@ interface Job {
 
 /** Maximum length of a server-supplied reason echoed into a notification. */
 const MAX_CAUSE_LENGTH = 200;
+
+/** Maximum length of the /health loading message shown in the progress line. */
+const MAX_PROGRESS_MESSAGE_LENGTH = 80;
+
+/**
+ * Extracts a percentage from a /health payload. Older and single-port
+ * Basalt servers report `percent` (0-100), while `--health-loading 503`
+ * payloads also include `progress` as a 0-1 fraction; percent wins when
+ * both are present.
+ */
+function healthProgressPercent(health: BasaltHealthResponse): number | null {
+  if (typeof health.percent === "number" && Number.isFinite(health.percent)) {
+    return health.percent;
+  }
+  if (typeof health.progress === "number" && Number.isFinite(health.progress)) {
+    return health.progress * 100;
+  }
+  return null;
+}
 
 type LoadPhase = "loading" | "ready" | "failed" | "unknown";
 
@@ -156,7 +176,7 @@ export function createLifecycle(
         clearStatus(ctx, statusKey);
       }
     }
-    function reportProgress(percent: number | null | undefined) {
+    function reportProgress(percent: number | null | undefined, message?: unknown) {
       if (settled || !active()) return;
       if (typeof percent !== "number" || !Number.isFinite(percent)) return;
       // Servers may report out-of-range values: clamp to [0, 100] and never
@@ -165,13 +185,17 @@ export function createLifecycle(
       if (rounded === 0) return;
       // Unchanged or decreasing percentages are never worth announcing.
       if (lastProgressPercent !== null && rounded <= lastProgressPercent) return;
+      // Server-supplied loading message (e.g. "loading the model's weights"):
+      // sanitized and capped so it can never fake extra lines or flood the UI.
+      const reason = sanitizeText(message, MAX_PROGRESS_MESSAGE_LENGTH);
+      const suffix = reason.length > 0 ? ` — ${reason}` : "";
       if (typeof ctx.ui.setStatus === "function") {
         // In-place status line: update the stable key directly instead of
         // emitting percentage notification lines. A throwing host setStatus
         // must never fail the load itself.
         lastProgressPercent = rounded;
         try {
-          ctx.ui.setStatus(statusKey, `Loading ${target}… ${rounded}%`);
+          ctx.ui.setStatus(statusKey, `Loading ${target}… ${rounded}%${suffix}`);
         } catch {
           // Ignore: progress is best-effort and never load-critical.
         }
@@ -182,7 +206,7 @@ export function createLifecycle(
       if (now - lastProgressAt < progressThrottleMs) return;
       lastProgressPercent = rounded;
       lastProgressAt = now;
-      notify(ctx, `Loading ${target}… ${rounded}%`, "info");
+      notify(ctx, `Loading ${target}… ${rounded}%${suffix}`, "info");
     }
     const request = {
       signal: requestSignal,
@@ -282,7 +306,9 @@ export function createLifecycle(
               fetchImpl: options.fetchImpl,
               signal: probeSignal,
             }).then((health) => {
-              if (probeController === controller) reportProgress(health.percent);
+              if (probeController === controller) {
+                reportProgress(healthProgressPercent(health), health.message);
+              }
             }).catch(() => {
               // A failing progress probe must never abort or fail the load.
             }).finally(() => {

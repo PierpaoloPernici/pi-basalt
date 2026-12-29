@@ -56,6 +56,7 @@ Example global configuration with a local and a remote server:
 | --- | --- | --- | --- |
 | `name` | `string` | required | Server name, also used as the Pi provider ID (trimmed). Must be unique within a file. |
 | `baseUrl` | `string` | required globally | Server base URL. Optional in project overrides. Trailing slashes and `/v1` are normalized. |
+| `webUrl` | `string` | `baseUrl` | Optional base URL of the Basalt web listener when the server runs with a separate `--web-port`. Model controls (`/v1/load`, `/v1/unload`) are sent here, while discovery, `/metrics` and inference stay on `baseUrl`. Accepts the same URL rules as `baseUrl`; project overrides cannot change it for an authenticated server. |
 | `apiKey` | `string` | — | Literal key or secret reference (`$ENV_VAR`, `${ENV_VAR}`, `!command`). Global config only. |
 | `api` | `string` | `"openai-completions"` | API protocol: `openai-completions`, `openai-responses`, or `anthropic-messages`. |
 | `headers` | `object` | — | Extra request headers mapped to string values or secret references. Global config only. |
@@ -78,7 +79,25 @@ The `apiKey` field and values in `headers` support three forms:
 
 Resolved API keys and literal header values are never printed by `/basalt list` or included in error messages. HTTP redirects are never followed, so configured credentials are not forwarded to a redirect target. Command references resolve asynchronously and are cached briefly per environment, so readiness polling does not spawn a shell for every request.
 
-Trailing slashes and trailing `/v1` suffixes on `baseUrl` are normalized automatically. URLs with embedded credentials (`https://user:pass@host`), query parameters, or hash fragments are rejected. JSON responses are capped at 10 MiB and rejected when larger. When credentials are configured for a plain `http://` URL on a non-loopback host, `/basalt add` and `/basalt edit` warn before sending any validation request. Config files are validated on load, including `baseUrl`, duplicate server names, `maxTokensCap`, `timeoutMs`, `enabled`, and `modelOverrides`.
+Trailing slashes and trailing `/v1` suffixes on `baseUrl` and `webUrl` are normalized automatically. URLs with embedded credentials (`https://user:pass@host`), query parameters, or hash fragments are rejected. JSON responses are capped at 10 MiB and rejected when larger. When credentials are configured for a plain `http://` URL on a non-loopback host, `/basalt add` and `/basalt edit` warn before sending any validation request; `/basalt doctor` flags both `baseUrl` and `webUrl` when either is insecure remote HTTP. Config files are validated on load, including `baseUrl`, `webUrl`, duplicate server names, `maxTokensCap`, `timeoutMs`, `enabled`, and `modelOverrides`.
+
+### Split API and web listeners (`--web-port`)
+
+When Basalt runs with `--web-port`, the client APIs (`/v1/*`, Anthropic, Kobold, `/metrics`) listen on `--port` while the model controls (`/v1/load`, `/v1/unload`, `/sleep`, `/wake`, ...) listen on the web port; `/health` answers on both. Set `baseUrl` to the API listener and `webUrl` to the web listener so discovery and inference use the API and load/unload use the web port:
+
+```json
+{
+  "servers": [
+    {
+      "name": "basalt",
+      "baseUrl": "http://127.0.0.1:8080",
+      "webUrl": "http://127.0.0.1:8081"
+    }
+  ]
+}
+```
+
+Omit `webUrl` when a single port serves everything; load and unload then use `baseUrl` as before.
 
 ## Capability mapping
 

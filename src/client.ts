@@ -199,23 +199,18 @@ const ERROR_DETAIL_MAX_BYTES = 8192;
 const ERROR_DETAIL_TIMEOUT_MS = 1000;
 
 /**
- * Best-effort extraction of a sanitized server reason from a non-ok error
- * body. Only a parsed JSON object contributes, via its known reason fields
- * (`error.message` for object `error`, string `error`, `reason`, `message`);
- * only non-empty values count after trimming, so an empty `error.message`
- * falls through to the next candidate. Raw/plain-text bodies are never
- * exposed. Only a small prefix is read within a short dedicated deadline,
- * so the error path never waits on a slow body; incomplete reads, timeouts
- * and read failures simply yield `undefined`. Never throws and never changes
- * the thrown error classification.
+ * Reads at most `maxBytes` of a response body within a short deadline.
+ * Returns undefined when the body cannot be read in time; the reader/body is
+ * always released without waiting on cancellation. Never throws.
  */
-async function extractErrorDetail(
+async function readResponsePrefixWithinDeadline(
   response: Response,
-  secrets?: string[],
+  maxBytes: number,
+  timeoutMs: number,
 ): Promise<string | undefined> {
   // The dedicated deadline races every read step: when it fires, the
   // rejection cancels the reader in the finally block below.
-  const deadline = AbortSignal.timeout(ERROR_DETAIL_TIMEOUT_MS);
+  const deadline = AbortSignal.timeout(timeoutMs);
   const stalled = new Promise<never>((_resolve, reject) => {
     if (deadline.aborted) {
       reject(deadline.reason);
@@ -240,7 +235,7 @@ async function extractErrorDetail(
         const { done, value } = await Promise.race([reader.read(), stalled]);
         if (done) break;
         if (value) {
-          const remaining = ERROR_DETAIL_MAX_BYTES - size;
+          const remaining = maxBytes - size;
           if (remaining <= 0) break;
           const slice = value.byteLength > remaining
             ? value.subarray(0, remaining)
@@ -250,7 +245,7 @@ async function extractErrorDetail(
         }
         // Stop at the prefix budget: the remainder of the body is irrelevant
         // and must never be buffered.
-        if (size >= ERROR_DETAIL_MAX_BYTES) break;
+        if (size >= maxBytes) break;
       }
       text = chunks + decoder.decode();
     } else if (typeof response.text === "function") {
@@ -259,7 +254,7 @@ async function extractErrorDetail(
       text = await Promise.race([response.text(), stalled]);
     }
   } catch {
-    // Timeout or read failure: no detail, classification untouched.
+    // Timeout or read failure: no candidate text.
     return undefined;
   } finally {
     // Release the reader/body without ever waiting on a cancel that may
@@ -274,14 +269,17 @@ async function extractErrorDetail(
       // Already consumed or cancellation unsupported: nothing to do.
     }
   }
+  return text;
+}
 
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text ?? "");
-  } catch {
-    // Incomplete prefix or invalid JSON: nothing safe to expose.
-    return undefined;
-  }
+/**
+ * Extracts a sanitized server reason from an already-parsed JSON value.
+ * Only known reason fields count; raw/plain-text bodies never reach here.
+ */
+function extractErrorDetailFromParsed(
+  parsed: unknown,
+  secrets?: string[],
+): string | undefined {
   if (!isRecord(parsed)) return undefined;
   const error = parsed.error;
   // Only non-empty values (after trimming) count, in candidate order.
@@ -307,6 +305,70 @@ async function extractErrorDetail(
   return detail.length > 0 ? detail : undefined;
 }
 
+/**
+ * Best-effort extraction of a sanitized server reason from a non-ok error
+ * body. Only a parsed JSON object contributes, via its known reason fields
+ * (`error.message` for object `error`, string `error`, `reason`, `message`);
+ * only non-empty values count after trimming, so an empty `error.message`
+ * falls through to the next candidate. Raw/plain-text bodies are never
+ * exposed. Only a small prefix is read within a short dedicated deadline,
+ * so the error path never waits on a slow body; incomplete reads, timeouts
+ * and read failures simply yield `undefined`. Never throws and never changes
+ * the thrown error classification.
+ */
+async function extractErrorDetail(
+  response: Response,
+  secrets?: string[],
+): Promise<string | undefined> {
+  const text = await readResponsePrefixWithinDeadline(
+    response,
+    ERROR_DETAIL_MAX_BYTES,
+    ERROR_DETAIL_TIMEOUT_MS,
+  );
+  if (text === undefined) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    // Incomplete prefix or invalid JSON: nothing safe to expose.
+    return undefined;
+  }
+  return extractErrorDetailFromParsed(parsed, secrets);
+}
+
+/** Prefix budget for a non-ok status body accepted as a valid payload. */
+const ACCEPTED_ERROR_BODY_MAX_BYTES = 64 * 1024;
+const ACCEPTED_ERROR_BODY_TIMEOUT_MS = 1000;
+
+/**
+ * Reads a non-ok response body as a JSON object within a short deadline, so
+ * statuses that also carry a valid payload (for example `/health` with HTTP
+ * 503 while a model loads) can be consumed safely. Never throws.
+ */
+async function readAcceptedErrorJson(
+  response: Response,
+): Promise<Record<string, unknown> | undefined> {
+  const text = await readResponsePrefixWithinDeadline(
+    response,
+    ACCEPTED_ERROR_BODY_MAX_BYTES,
+    ACCEPTED_ERROR_BODY_TIMEOUT_MS,
+  );
+  if (text === undefined) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+  return isRecord(parsed) ? parsed : undefined;
+}
+
+/** Non-ok HTTP statuses that still carry a usable JSON payload. */
+interface ErrorStatusAcceptance {
+  statuses: readonly number[];
+  accept: (status: number, body: Record<string, unknown>) => boolean;
+}
+
 async function performJsonRequest(
   url: string,
   init: RequestInit,
@@ -314,6 +376,7 @@ async function performJsonRequest(
   fetchImpl: typeof fetch,
   secrets?: string[],
   signal?: AbortSignal,
+  acceptedErrorStatus?: ErrorStatusAcceptance,
 ): Promise<{ body: Record<string, unknown>; status: number }> {
   // The per-request timeout is combined with any caller-supplied abort signal.
   // Aborted requests keep being classified as timeouts; callers distinguish
@@ -357,6 +420,21 @@ async function performJsonRequest(
   }
 
   if (!response.ok) {
+    if (acceptedErrorStatus?.statuses.includes(response.status)) {
+      const candidate = await readAcceptedErrorJson(response);
+      if (candidate && acceptedErrorStatus.accept(response.status, candidate)) {
+        return { body: candidate, status: response.status };
+      }
+      const err = new BasaltClientError(
+        `Basalt server returned HTTP ${response.status}`,
+        "http",
+        response.status,
+      );
+      err.detail = candidate
+        ? extractErrorDetailFromParsed(candidate, secrets)
+        : undefined;
+      throw err;
+    }
     const err = new BasaltClientError(
       `Basalt server returned HTTP ${response.status}`,
       "http",
@@ -401,6 +479,20 @@ async function performJsonRequest(
   return { body: parsed, status: response.status };
 }
 
+/**
+ * True when a 503 body is a Basalt health payload rather than a transport
+ * error: `--health-loading 503` reports status loading (with progress and
+ * message), and a booting server reports status starting the same way.
+ */
+function isHealthStatusPayload(body: Record<string, unknown>): boolean {
+  const status = body.status;
+  return status === "loading" ||
+    status === "starting" ||
+    body.loading === true ||
+    typeof body.progress === "number" ||
+    typeof body.percent === "number";
+}
+
 export async function fetchHealth(
   baseUrl: string,
   options?: {
@@ -420,6 +512,10 @@ export async function fetchHealth(
     fetchImpl,
     undefined,
     options?.signal,
+    {
+      statuses: [503],
+      accept: (_status, payload) => isHealthStatusPayload(payload),
+    },
   );
 
   return body as BasaltHealthResponse;
@@ -520,6 +616,15 @@ function buildJsonPostHeaders(
   return headers;
 }
 
+/**
+ * Resolves the base URL for model controls. When Basalt runs with a separate
+ * web listener (`--web-port`), `/v1/load` and `/v1/unload` live on that
+ * listener while discovery and `/metrics` stay on `baseUrl`.
+ */
+function controlBaseUrl(server: BasaltServerConfig): string {
+  return normalizeBaseUrl(server.webUrl ?? server.baseUrl);
+}
+
 export async function loadModel(
   server: BasaltServerConfig,
   modelId?: string,
@@ -530,7 +635,7 @@ export async function loadModel(
   },
 ): Promise<Record<string, unknown>> {
   const apiKey = await resolveSecretValueAsync(server.apiKey, options?.env);
-  const url = `${normalizeBaseUrl(server.baseUrl)}/v1/load`;
+  const url = `${controlBaseUrl(server)}/v1/load`;
   const resolvedHeaders = await resolveHeaderValues(server.headers, options?.env);
   const headers = buildJsonPostHeaders(apiKey, resolvedHeaders);
   const timeoutMs = server.timeoutMs ?? 30000;
@@ -563,7 +668,7 @@ export async function unloadModel(
   },
 ): Promise<Record<string, unknown>> {
   const apiKey = await resolveSecretValueAsync(server.apiKey, options?.env);
-  const url = `${normalizeBaseUrl(server.baseUrl)}/v1/unload`;
+  const url = `${controlBaseUrl(server)}/v1/unload`;
   const resolvedHeaders = await resolveHeaderValues(server.headers, options?.env);
   const headers = buildJsonPostHeaders(apiKey, resolvedHeaders);
   const timeoutMs = server.timeoutMs ?? 15000;
