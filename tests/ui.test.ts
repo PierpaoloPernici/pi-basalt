@@ -296,8 +296,24 @@ describe("formatModelDetails", () => {
     });
     assert.equal(
       withMetrics.split("\n").find((line) => line.startsWith("  Metrics")),
-      "  Metrics     slots 1/4 (2 queued) · 42.1 tok/s · prefill 1234.5 tok/s · RAM 4.0/16.0 GiB · experts 1.0 GiB",
+      "  Metrics     slots 1/4 (2 queued) · 42.1 tok/s · prefill 1234.5 tok/s",
     );
+    assert.equal(
+      withMetrics.split("\n").find((line) => line.startsWith("  Memory")),
+      "  Memory      RAM 4.0/16.0 GiB · experts 1.0 GiB",
+    );
+
+    // Activity-only and memory-only payloads keep just their own row.
+    const metricsOnly = formatModelDetails(makeServer(), makeModel(), {
+      metrics: { live: { tok_s: 7 } },
+    });
+    assert.ok(metricsOnly.includes("  Metrics     7 tok/s"));
+    assert.equal(metricsOnly.includes("Memory"), false);
+    const memoryOnly = formatModelDetails(makeServer(), makeModel(), {
+      metrics: { hardware: { ram_used: 2 * 1024 ** 3, ram_total: 8 * 1024 ** 3 } },
+    });
+    assert.ok(memoryOnly.includes("  Memory      RAM 2.0/8.0 GiB"));
+    assert.equal(memoryOnly.includes("Metrics"), false);
 
     const badMetrics = formatModelDetails(makeServer(), makeModel(), {
       metrics: {
@@ -309,6 +325,7 @@ describe("formatModelDetails", () => {
       },
     });
     assert.equal(badMetrics.includes("Metrics"), false);
+    assert.equal(badMetrics.includes("Memory"), false);
   });
 
   it("omits parent and queue when absent and shows no-reasoning", () => {

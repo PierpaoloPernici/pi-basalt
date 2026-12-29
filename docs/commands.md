@@ -51,7 +51,7 @@ Discover models again and update Pi providers for all servers or just one, for e
 
 #### `/basalt info <model>`
 
-Inspect a model by unique ID or `server/model` without opening a picker. If the ID is ambiguous, specify the server. Failed models include the failure cause when available. When the server answers `GET /metrics?model=NAME` within a short best-effort timeout (capped at 3 seconds), the details also include a compact **Metrics** row with slots (and queued requests when nonzero), decode and prefill throughput, host RAM usage and resident experts; a missing or failing metrics endpoint simply omits the row. See the [examples](#diagnostic-output-examples) below.
+Inspect a model by unique ID or `server/model` without opening a picker. If the ID is ambiguous, specify the server. Failed models include the failure cause when available. When the server answers `GET /metrics?model=NAME` within a short best-effort timeout (capped at 3 seconds), the details also include two compact rows: **Metrics** with slots (and queued requests when nonzero) plus decode/prefill throughput, and **Memory** with host RAM usage and resident experts; a missing or failing metrics endpoint simply omits its rows. See the [examples](#diagnostic-output-examples) below.
 
 ### Server status and diagnostics
 
@@ -72,7 +72,7 @@ Probe `/health` on all enabled servers in parallel. Each result includes latency
 Run read-only checks. Look for ✓ (OK), · (absent), ◐ (starting, loading, paused or swapping) and ✕ (failure).
 
 - **Config** covers global and project files and the `BASALT_URL` fallback.
-- **Servers** shows each server's origin, credential type, health, discovery results and provider registration. The **Health** row also notes `paused`, active `swapping`, and a short sanitized `starting`/`loading` detail from `startup` progress or `message` when reported. Literal keys stay hidden, environment references show whether they resolve, and `!command` references are never executed. Remote HTTP with credentials triggers a warning.
+- **Servers** shows each server's origin, credential type, health, discovery results and provider registration. When `webUrl` is configured and differs from `baseUrl`, a compact **Controls** row shows the normalized control URL for `--web-port` setups. The **Health** row also notes `paused`, active `swapping`, and a short sanitized `starting`/`loading` detail from `startup` progress or `message` when reported. Literal keys stay hidden, environment references show whether they resolve, and `!command` references are never executed. Remote HTTP with credentials triggers a warning.
 - **Runtime** checks Node.js against the minimum version of 22.18.
 
 A successful health probe can coexist with a discovery failure. Check the **Models** row for a brief reason or `unknown error`. Failed discovery raises a warning. Disabled servers show `skipped (disabled)` for both health and models.

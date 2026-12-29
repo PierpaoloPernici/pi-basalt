@@ -2816,6 +2816,25 @@ describe("/basalt ping", () => {
     assert.equal(hasLoneSurrogate(msg), false);
   });
 
+  it("does not repeat loading when the health status is already loading", async () => {
+    const paths = createTempPaths();
+    fs.writeFileSync(paths.globalPath, JSON.stringify({
+      servers: [{ name: "booting", baseUrl: "http://booting.example:8080" }],
+    }));
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, createRuntimeState(), {
+      ...paths,
+      env: {},
+      fetchImpl: async () => jsonResponse({ status: "loading", loading: true }, 503),
+    });
+    assert.ok(mock.commandHandler);
+    const ctx = createMockCtx();
+    await mock.commandHandler("ping", ctx.ctx);
+    const msg = ctx.notifications[0]?.msg ?? "";
+    assert.match(msg, /booting: loading · \d+ms$/m);
+    assert.equal((msg.match(/loading/g) ?? []).length, 1);
+  });
+
   it("surfaces paused, active swap, loaded_models and startup/message details", async () => {
     const paths = createTempPaths();
     const servers = [
@@ -3501,6 +3520,39 @@ describe("/basalt doctor", () => {
     assert.match(msg, /Health\s+◐ starting · \d+ms · loading weights x+/);
     assert.equal(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/.test(msg), false);
     assert.equal(msg.includes("x".repeat(100)), false, "health detail capped");
+  });
+
+  it("shows a Controls row only when webUrl differs from baseUrl", async () => {
+    const paths = createTempPaths();
+    fs.writeFileSync(paths.globalPath, JSON.stringify({
+      servers: [
+        {
+          name: "split",
+          baseUrl: "http://127.0.0.1:8080",
+          webUrl: "http://127.0.0.1:8081/v1/",
+        },
+        {
+          name: "same",
+          baseUrl: "http://127.0.0.1:8082",
+          webUrl: "http://127.0.0.1:8082/v1/",
+        },
+        { name: "single", baseUrl: "http://127.0.0.1:8083" },
+      ],
+    }));
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, createRuntimeState(), {
+      ...paths,
+      env: {},
+      fetchImpl: healthyFetch(),
+    });
+    assert.ok(mock.commandHandler);
+    const ctx = createMockCtx();
+    await mock.commandHandler("doctor", ctx.ctx);
+    const msg = ctx.notifications[0]?.msg ?? "";
+    assert.match(msg, /      Controls     http:\/\/127\.0\.0\.1:8081$/m);
+    assert.equal((msg.match(/^\s*Controls\s+/gm) ?? []).length, 1);
+    assert.equal(msg.includes("8082/v1"), false);
+    assert.equal(msg.includes("8083"), false);
   });
 
   it("warns about credentials over plain HTTP on a separate webUrl", async () => {
@@ -4567,10 +4619,8 @@ describe("/basalt info", () => {
     await mock.commandHandler("info local/qwen3-8b", ctx.ctx);
     assert.deepEqual(requested, ["/metrics?model=qwen3-8b"]);
     const msg = ctx.notifications[0]?.msg ?? "";
-    assert.match(
-      msg,
-      /Metrics\s+slots 1\/2 · 25\.4 tok\/s · RAM 2\.0\/8\.0 GiB · experts 0\.5 GiB/,
-    );
+    assert.match(msg, /Metrics\s+slots 1\/2 · 25\.4 tok\/s/);
+    assert.match(msg, /Memory\s+RAM 2\.0\/8\.0 GiB · experts 0\.5 GiB/);
 
     // A failing metrics endpoint never blocks or breaks info details.
     const failing = createMockPi();
@@ -4586,6 +4636,7 @@ describe("/basalt info", () => {
     const failingMsg = failingCtx.notifications[0]?.msg ?? "";
     assert.match(failingMsg, /  Status\s+● loaded/);
     assert.equal(failingMsg.includes("Metrics"), false);
+    assert.equal(failingMsg.includes("Memory"), false);
 
     // The best-effort metrics request is capped at 3 seconds.
     const observedTimeouts: number[] = [];

@@ -145,9 +145,10 @@ function formatTokenRate(value: number): string {
 }
 
 /**
- * Compact per-model telemetry row from /metrics?model=NAME: slots/queue,
- * decode and prefill throughput, host RAM and resident experts when reported.
- * Returns undefined when nothing usable is present; never throws on bad data.
+ * Compact per-model activity row from /metrics?model=NAME: slots/queue and
+ * decode/prefill throughput. Kept separate from Memory so neither row wraps
+ * awkwardly on 80-100 column terminals. Returns undefined when empty; never
+ * throws on bad data.
  */
 function formatModelMetricsLine(
   metrics: BasaltMetricsResponse | undefined,
@@ -179,6 +180,22 @@ function formatModelMetricsLine(
     if (prefill !== undefined && prefill > 0) {
       parts.push(`prefill ${formatTokenRate(prefill)} tok/s`);
     }
+    return parts.length > 0 ? parts.join(" · ") : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Compact per-model memory row: host RAM usage and resident experts when
+ * reported. Returns undefined when nothing usable is present; never throws.
+ */
+function formatModelMemoryLine(
+  metrics: BasaltMetricsResponse | undefined,
+): string | undefined {
+  if (metrics === undefined) return undefined;
+  try {
+    const parts: string[] = [];
     const hw = metrics.hardware;
     if (hw && typeof hw === "object") {
       const used = finiteNumber(hw.ram_used);
@@ -268,6 +285,10 @@ export function formatModelDetails(
   const metricsLine = formatModelMetricsLine(extras?.metrics);
   if (metricsLine !== undefined) {
     lines.push(detailRow("Metrics", metricsLine));
+  }
+  const memoryLine = formatModelMemoryLine(extras?.metrics);
+  if (memoryLine !== undefined) {
+    lines.push(detailRow("Memory", memoryLine));
   }
 
   return lines.join("\n");

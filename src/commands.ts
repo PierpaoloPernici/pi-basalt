@@ -530,7 +530,8 @@ function formatPingLine(server: BasaltServerConfig, probe: HealthProbeResult): s
   } else if (health.loaded === true) {
     parts.push("loaded");
   }
-  if (health.loading === true) {
+  // Avoid repeating "loading" when the server status already says it.
+  if (health.loading === true && summary.status !== "loading") {
     parts.push("loading");
   }
   if (summary.paused) {
@@ -799,6 +800,13 @@ async function handleDoctor(
         "Credentials",
         credentialParts.length > 0 ? credentialParts.join("; ") : "none",
       ));
+
+      // Surface the separate web listener only when it actually differs from
+      // the API base URL, keeping single-port diagnostics quiet.
+      const safeWebUrl = formatSafeBaseUrl(server.webUrl);
+      if (safeWebUrl.length > 0 && safeWebUrl !== formatSafeBaseUrl(server.baseUrl)) {
+        serverLines.push(doctorServerRow("Controls", safeWebUrl));
+      }
 
       // Only real credentials make plain HTTP a warning-worthy exposure: an
       // empty header object must not trigger a false positive.
