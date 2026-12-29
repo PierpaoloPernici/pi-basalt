@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Offer only the thinking levels advertised by Basalt instead of filling unsupported levels with duplicates. Preserve `max` and map Pi's `off` to Basalt's `none` when advertised.
+
 ## [0.6.0] - 2026-12-29
 
 ### Added

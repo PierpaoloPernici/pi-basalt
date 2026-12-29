@@ -84,6 +84,7 @@ const THINKING_LEVEL_SCALE: readonly PiThinkingLevel[] = [
   "medium",
   "high",
   "xhigh",
+  "max",
 ];
 
 export function computeMaxTokens(
@@ -114,58 +115,24 @@ export function computeMaxTokens(
 
 export function buildThinkingLevelMap(
   supportedEfforts: string[],
-): Partial<Record<PiThinkingLevel, string>> | undefined {
-  const normalized: string[] = [];
-  const seen = new Set<string>();
-
-  for (const raw of supportedEfforts) {
-    const effort = raw.trim().toLowerCase();
-    if (!effort || effort === "none" || seen.has(effort)) {
-      continue;
-    }
-    seen.add(effort);
-    normalized.push(effort);
-  }
-
-  if (normalized.length === 0) {
+): Partial<Record<PiThinkingLevel, string | null>> | undefined {
+  const efforts = new Set(supportedEfforts.map((effort) => effort.trim().toLowerCase()));
+  const activeEfforts = [...efforts].filter((effort) => effort && effort !== "none" && effort !== "off");
+  if (activeEfforts.length === 0) {
     return undefined;
   }
 
-  const indexedEfforts = normalized
-    .map((effort) => ({
-      effort,
-      index: THINKING_LEVEL_SCALE.indexOf(effort as PiThinkingLevel),
-    }))
-    .filter((entry) => entry.index !== -1);
+  // Pi treats omitted standard levels as available. Explicitly hide unsupported ones.
+  const map: Partial<Record<PiThinkingLevel, string | null>> = {
+    off: efforts.has("none") ? "none" : efforts.has("off") ? "off" : null,
+  };
+  for (const level of THINKING_LEVEL_SCALE) {
+    map[level] = efforts.has(level) ? level : null;
+  }
 
-  const map: Partial<Record<PiThinkingLevel, string>> = {};
-
-  for (let targetIdx = 0; targetIdx < THINKING_LEVEL_SCALE.length; targetIdx += 1) {
-    const lvl = THINKING_LEVEL_SCALE[targetIdx];
-
-    if (seen.has(lvl)) {
-      map[lvl] = lvl;
-      continue;
-    }
-
-    if (indexedEfforts.length === 0) {
-      map[lvl] = normalized[0];
-      continue;
-    }
-
-    let best = indexedEfforts[0];
-    let bestDist = Math.abs(best.index - targetIdx);
-
-    for (let i = 1; i < indexedEfforts.length; i += 1) {
-      const candidate = indexedEfforts[i];
-      const dist = Math.abs(candidate.index - targetIdx);
-      if (dist < bestDist || (dist === bestDist && candidate.index > best.index)) {
-        best = candidate;
-        bestDist = dist;
-      }
-    }
-
-    map[lvl] = best.effort;
+  // Keep models with only custom effort names usable without duplicating an effort.
+  if (!THINKING_LEVEL_SCALE.some((level) => efforts.has(level))) {
+    map.high = activeEfforts[0];
   }
 
   return map;
