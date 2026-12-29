@@ -221,6 +221,24 @@ function summarizeRefresh(results: ServerSyncResult[], previous: Map<string, Ser
   };
 }
 
+function reconcileRefreshedSession(
+  pi: PiExtensionAPI,
+  state: BasaltRuntimeState,
+  ctx: PiCommandContext,
+  results: ServerSyncResult[],
+): void {
+  // Read the live selection after discovery: the user may have switched models.
+  const active = ctx.model;
+  if (!active || !pi.setThinkingLevel) return;
+  const result = results.find((r) => formatProviderId(r.server.name) === active.provider);
+  if (!result?.ok || state.results.get(result.server.name) !== result) return;
+  if (!result.models.some((m) => m.config.id === active.id)) return;
+  // Pi clamps against the effective registered model. Its session setter is a
+  // no-op for a supported level and does not change the global preference.
+  const level = ctx.thinkingLevel;
+  if (level !== undefined) pi.setThinkingLevel(level);
+}
+
 async function handleRefresh(
   pi: PiExtensionAPI,
   state: BasaltRuntimeState,
@@ -271,6 +289,7 @@ async function handleRefresh(
       fetchImpl: options?.fetchImpl,
       signal: options?.signal,
     });
+    reconcileRefreshedSession(pi, state, ctx, [result]);
     options?.onRefresh?.();
     const summary = summarizeRefresh([result], previous);
     notify(ctx, summary.message, summary.level);
@@ -285,6 +304,7 @@ async function handleRefresh(
     fetchImpl: options?.fetchImpl,
     signal: options?.signal,
   });
+  reconcileRefreshedSession(pi, state, ctx, results);
   options?.onRefresh?.();
   const summary = summarizeRefresh(results, previous);
   notify(ctx, summary.message, summary.level);

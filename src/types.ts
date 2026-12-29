@@ -213,6 +213,7 @@ export interface PiModelRegistry {
 
 export interface PiCommandContext {
   mode?: string;
+  readonly thinkingLevel?: PiThinkingLevel;
   model?: { provider: string; id: string };
   hasUI?: boolean;
   ui: PiUiContext;
@@ -223,6 +224,7 @@ export interface PiExtensionAPI {
   registerProvider(name: string, config: PiProviderConfigInput): void;
   unregisterProvider(name: string): void;
   setModel?(model: unknown): Promise<boolean>;
+  setThinkingLevel?(level: PiThinkingLevel): void;
   registerCommand(
     name: string,
     def: {
