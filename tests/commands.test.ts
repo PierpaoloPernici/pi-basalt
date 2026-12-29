@@ -1655,8 +1655,11 @@ describe("registerBasaltCommand", () => {
     ]);
     assert.deepEqual(JSON.parse(requests[0]?.body ?? "{}"), { model: "qwen3-8b" });
     assert.equal(state.results.get("local")?.models[0]?.asleep, true);
+    assert.equal(sleepCtx.notifications.length, 2);
     assert.equal(sleepCtx.notifications[0]?.level, "info");
-    assert.match(sleepCtx.notifications[0]?.msg ?? "", /Slept "local\/qwen3-8b"/);
+    assert.match(sleepCtx.notifications[0]?.msg ?? "", /Sleeping "local\/qwen3-8b"…/);
+    assert.equal(sleepCtx.notifications[1]?.level, "info");
+    assert.match(sleepCtx.notifications[1]?.msg ?? "", /Slept "local\/qwen3-8b"/);
 
     const wakeCtx = createMockCtx();
     await mock.commandHandler("wake local/qwen3-8b", wakeCtx.ctx);
@@ -1666,8 +1669,11 @@ describe("registerBasaltCommand", () => {
     ]);
     assert.deepEqual(JSON.parse(requests[2]?.body ?? "{}"), { model: "qwen3-8b" });
     assert.equal(state.results.get("local")?.models[0]?.asleep, false);
+    assert.equal(wakeCtx.notifications.length, 2);
     assert.equal(wakeCtx.notifications[0]?.level, "info");
-    assert.match(wakeCtx.notifications[0]?.msg ?? "", /Woke "local\/qwen3-8b"/);
+    assert.match(wakeCtx.notifications[0]?.msg ?? "", /Waking "local\/qwen3-8b"…/);
+    assert.equal(wakeCtx.notifications[1]?.level, "info");
+    assert.match(wakeCtx.notifications[1]?.msg ?? "", /Woke "local\/qwen3-8b"/);
   });
 
   it("reports sleep/wake refusal reasons and skips the refresh on failure", async () => {
@@ -1705,12 +1711,94 @@ describe("registerBasaltCommand", () => {
     const ctx = createMockCtx();
     await mock.commandHandler("sleep local/qwen3-8b", ctx.ctx);
     assert.deepEqual(requests, ["POST /sleep"]);
-    assert.equal(ctx.notifications.length, 1);
-    assert.equal(ctx.notifications[0]?.level, "error");
+    assert.equal(ctx.notifications.length, 2);
+    assert.match(ctx.notifications[0]?.msg ?? "", /Sleeping "local\/qwen3-8b"…/);
+    assert.equal(ctx.notifications[1]?.level, "error");
     assert.match(
-      ctx.notifications[0]?.msg ?? "",
+      ctx.notifications[1]?.msg ?? "",
       /Failed to sleep "local\/qwen3-8b": .*a request is running or queued/,
     );
+  });
+
+  it("shows and clears in-flight setStatus feedback for sleep and wake", async () => {
+    const { globalPath, projectPath } = createTempPaths();
+    fs.writeFileSync(globalPath, JSON.stringify({
+      servers: [{ name: "local", baseUrl: "http://127.0.0.1:8080" }],
+    }));
+    let fail = false;
+    let asleep = false;
+    let sawWakeStatus = false;
+    let sawSleepStatus = false;
+    const statusUpdates: Array<{ key: string; text: string | undefined }> = [];
+    const fetchImpl: typeof fetch = async (input) => {
+      const parsed = new URL(String(input));
+      if (parsed.pathname === "/wake") {
+        sawWakeStatus = statusUpdates.some((u) =>
+          /^Waking "local\/qwen3-8b"…$/.test(u.text ?? "") &&
+          u.key.startsWith("basalt:control:"));
+        return jsonResponse({ status: "awake" });
+      }
+      if (parsed.pathname === "/sleep") {
+        if (fail) return jsonResponse({ status: "busy", reason: "busy" }, 409);
+        asleep = true;
+        sawSleepStatus = statusUpdates.some((u) =>
+          /^Sleeping "local\/qwen3-8b"…$/.test(u.text ?? "") &&
+          u.key.startsWith("basalt:control:"));
+        return jsonResponse({ status: "asleep" });
+      }
+      return jsonResponse({
+        object: "list",
+        data: [{ id: "qwen3-8b", status: { value: "loaded" }, asleep }],
+      });
+    };
+    const mock = createMockPi();
+    const state = createRuntimeState();
+    state.results.set("local", {
+      server: { name: "local", baseUrl: "http://127.0.0.1:8080" },
+      ok: true,
+      latencyMs: 5,
+      models: [makeModel({ id: "qwen3-8b", status: "loaded" })],
+      skippedFailed: [],
+      hasStarting: false,
+      registeredCount: 1,
+      syncedAt: Date.now(),
+    });
+    registerBasaltCommand(mock.api, state, {
+      globalPath,
+      projectPath,
+      env: {},
+      fetchImpl,
+    });
+    assert.ok(mock.commandHandler);
+
+    const runCtx = () => {
+      const ctx = createMockCtx();
+      ctx.ctx.ui.setStatus = (key, text) => statusUpdates.push({ key, text });
+      return ctx;
+    };
+
+    const wakeCtx = runCtx();
+    await mock.commandHandler("wake local/qwen3-8b", wakeCtx.ctx);
+    assert.equal(sawWakeStatus, true, "status visible while wake is in flight");
+    assert.equal(statusUpdates.length, 2);
+    assert.equal(statusUpdates[0]?.key, statusUpdates[1]?.key);
+    assert.equal(statusUpdates[1]?.text, undefined, "status cleared in finally");
+    assert.equal(wakeCtx.notifications.some((n) => /Waking/.test(n.msg)), false);
+
+    statusUpdates.length = 0;
+    const sleepCtx = runCtx();
+    await mock.commandHandler("sleep local/qwen3-8b", sleepCtx.ctx);
+    assert.equal(sawSleepStatus, true, "status visible while sleep is in flight");
+    assert.equal(statusUpdates.length, 2);
+    assert.equal(statusUpdates[1]?.text, undefined);
+
+    statusUpdates.length = 0;
+    fail = true;
+    const failCtx = runCtx();
+    await mock.commandHandler("sleep local/qwen3-8b", failCtx.ctx);
+    assert.equal(statusUpdates.length, 2);
+    assert.equal(statusUpdates[1]?.text, undefined, "status cleared on failure too");
+    assert.equal(failCtx.notifications.at(-1)?.level, "error");
   });
 
   it("walks a sleep and wake refresh through the shared stale-config guard", async () => {
@@ -1756,10 +1844,11 @@ describe("registerBasaltCommand", () => {
 
     assert.deepEqual(requests, ["POST /sleep"]);
     assert.equal(state.results.has("local"), false);
-    assert.equal(ctx.notifications.length, 1);
-    assert.equal(ctx.notifications[0]?.level, "info");
+    assert.equal(ctx.notifications.length, 2);
+    assert.match(ctx.notifications[0]?.msg ?? "", /Sleeping "local\/qwen3-8b"…/);
+    assert.equal(ctx.notifications[1]?.level, "info");
     assert.match(
-      ctx.notifications[0]?.msg ?? "",
+      ctx.notifications[1]?.msg ?? "",
       /Slept "local\/qwen3-8b"\. Server "local" is disabled; the refresh was skipped\./,
     );
   });
@@ -1788,8 +1877,13 @@ describe("registerBasaltCommand", () => {
     });
     await mock.commandHandler("", awakeCtx.ctx);
     const awakeActions = awakeCtx.selectPrompts[2]?.options ?? [];
-    assert.ok(awakeActions.includes("Sleep model"));
-    assert.equal(awakeActions.includes("Wake model"), false);
+    assert.deepEqual(awakeActions, [
+      "Use this model",
+      "Unload model",
+      "Sleep model",
+      "Inspect details",
+      "Back",
+    ]);
 
     const asleepCtx = createMockCtx({
       mode: "tui",
@@ -1797,8 +1891,13 @@ describe("registerBasaltCommand", () => {
     });
     await mock.commandHandler("", asleepCtx.ctx);
     const asleepActions = asleepCtx.selectPrompts[2]?.options ?? [];
-    assert.ok(asleepActions.includes("Wake model"));
-    assert.equal(asleepActions.includes("Sleep model"), false);
+    assert.deepEqual(asleepActions, [
+      "Use this model",
+      "Wake model",
+      "Unload model",
+      "Inspect details",
+      "Back",
+    ]);
   });
 
   it("reports usage help on unknown subcommand", async () => {

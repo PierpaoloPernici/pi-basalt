@@ -16,7 +16,7 @@ Set `loadOnSelect` per server in `basalt.json`:
 
 Pi prefixes notifications with `⬢ Basalt:` or `* Basalt:` on basic terminals. When a load begins, Pi shows a notification and updates the footer with progress from `/health`, for example `Loading "server/id"… 45%`. A loading message reported by the server is appended after an em dash (for example `Loading "server/id"… 45% — loading the model's weights`). HTTP `503` loading responses from `--health-loading 503` are read as progress, not treated as errors. Only increasing percentages appear. Without a status line, Pi sends occasional progress notifications.
 
-`/basalt sleep` releases a loaded model's VRAM while keeping its process, RAM state and conversations; its next request wakes it automatically. `/basalt wake` wakes a model that was put to sleep (such as by `/basalt sleep` or the console) and waits for Basalt's synchronous reply before refreshing model states.
+`/basalt sleep` releases a loaded model's VRAM while keeping its process, RAM state and conversations; its next request wakes it automatically. `/basalt wake` wakes a model that was put to sleep (such as by `/basalt sleep` or the console) and waits for Basalt's synchronous reply before refreshing model states. While either synchronous control is in flight, Pi shows transient footer feedback (`Sleeping "server/model"…` or `Waking "server/model"…`), or one info notification when no status line is available, always cleared when the request completes.
 
 Pi reports elapsed time when the model is ready and includes the cause of failures when available. Deferred loads are monitored after your first message. Polling backs off from 0.5 to 2 seconds. Passive monitoring stops after a few idle polls. If readiness is unclear, run `/basalt refresh` before retrying.
 
@@ -39,7 +39,7 @@ Press Tab for subcommands, server names and model targets. The model picker prio
 
 #### `/basalt`
 
-Open the interactive menu to see the last known ready count, browse models, load or unload a model, refresh discovery, check server status, ping servers, manage server settings or run diagnostics. Outside the TUI this prints the compact catalog.
+Open the interactive menu to see the last known ready count, browse models, load or unload a model, refresh discovery, check server status, ping servers, manage server settings or run diagnostics. In the model browser, loaded models offer **Sleep model** or **Unload model**, while sleeping models offer **Wake model** and **Unload model** (so they can either wake in place or be fully unloaded). Outside the TUI this prints the compact catalog.
 
 #### `/basalt list`
 
@@ -86,6 +86,8 @@ A successful health probe can coexist with a discovery failure. Check the **Mode
 | `/basalt unload [server/model]` | Sends `POST /v1/unload` to the target server (at `webUrl` when configured, otherwise `baseUrl`) and refreshes its state only if the server is still enabled and configured with the same base URL. A server disabled, removed or reconfigured during the request has its stale state cleaned up instead of re-registered, while state and pending syncs already belonging to the new configuration are preserved. |
 | `/basalt sleep [server/model]` | Sends `POST /sleep` with `{"model": NAME}` (at `webUrl` when configured, otherwise `baseUrl`), cancels any active load monitor and refreshes model states with the same stale-config guard as unload. The model's next request wakes it. |
 | `/basalt wake [server/model]` | Sends `POST /wake` with `{"model": NAME}` (at `webUrl` when configured, otherwise `baseUrl`) and refreshes model states with the same stale-config guard. |
+
+While `/basalt sleep` or `/basalt wake` is in flight, transient status feedback is shown and cleared in `finally`, including on refusals or failures.
 
 ### Server configuration
 

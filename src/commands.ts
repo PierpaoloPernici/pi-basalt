@@ -1938,15 +1938,13 @@ async function handleBrowse(
     if (!entry) return;
 
     const isLoaded = entry.model.status === "loaded" && !entry.model.asleep;
-    const lifecycleLabel = isLoaded ? "Unload model" : "Load model";
-    const sleepWakeLabel = isLoaded
-      ? "Sleep model"
-      : entry.model.asleep
-        ? "Wake model"
-        : undefined;
-    const actions = ["Use this model", lifecycleLabel];
-    if (sleepWakeLabel) actions.push(sleepWakeLabel);
-    actions.push("Inspect details", "Back");
+    // A sleeping model can either wake in place or be unloaded completely;
+    // it never gets both a Load and a Wake action.
+    const actions = entry.model.asleep
+      ? ["Use this model", "Wake model", "Unload model", "Inspect details", "Back"]
+      : isLoaded
+        ? ["Use this model", "Unload model", "Sleep model", "Inspect details", "Back"]
+        : ["Use this model", "Load model", "Inspect details", "Back"];
     const action = await ctx.ui.select(
       `${entry.server.name}/${entry.model.config.id}`,
       actions,
@@ -1963,15 +1961,16 @@ async function handleBrowse(
     }
 
     if (action === "Load model" || action === "Unload model") {
+      const controlAction = action === "Unload model" ? "unload" : "load";
       await handleModelLifecycle(
         pi,
         state,
         ctx,
-        isLoaded ? "unload" : "load",
+        controlAction,
         `${entry.server.name}/${entry.model.config.id}`,
         options,
       );
-      if (!isLoaded) return;
+      if (controlAction === "load") return;
       continue;
     }
 
@@ -2176,6 +2175,33 @@ async function handleModelControl(
     options.lifecycle.cancel(target.server, target.modelId);
   }
 
+  // Sleep and wake are synchronous POSTs that can take seconds; show
+  // transient feedback while they are in flight and always clear it.
+  const label = `"${target.server.name}/${target.modelId}"`;
+  const statusText = action === "sleep"
+    ? `Sleeping ${label}…`
+    : action === "wake"
+      ? `Waking ${label}…`
+      : undefined;
+  const statusKey = `basalt:control:${JSON.stringify([
+    target.server.name,
+    target.server.baseUrl,
+    action,
+    target.modelId,
+  ])}`;
+  const hasStatusLine = typeof ctx.ui.setStatus === "function";
+  if (statusText !== undefined) {
+    if (hasStatusLine) {
+      try {
+        ctx.ui.setStatus!(statusKey, statusText);
+      } catch {
+        // A throwing host status line must never fail the control.
+      }
+    } else {
+      notify(ctx, statusText, "info");
+    }
+  }
+
   try {
     const requestOptions = {
       env: options.env,
@@ -2202,6 +2228,14 @@ async function handleModelControl(
       "error",
     );
     return;
+  } finally {
+    if (statusText !== undefined && hasStatusLine) {
+      try {
+        ctx.ui.setStatus!(statusKey, undefined);
+      } catch {
+        // A throwing host status line must never fail the control.
+      }
+    }
   }
 
   await refreshAfterModelControl(pi, state, ctx, action, target, options);
