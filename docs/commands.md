@@ -63,14 +63,14 @@ Show the server URL, latency and protocol. Use `/basalt status HOLODECK` to fetc
 
 #### `/basalt ping`
 
-Probe `/health` on all enabled servers in parallel. Each result includes latency and the reported state or model name. Errors appear as short labels such as `timeout`, `HTTP 401`, `network error` or `aborted`.
+Probe `/health` on all enabled servers in parallel. Each result includes latency and the reported state or model name. Optional `/health` details are shown when present: `paused`, active `swapping`, loaded models (a single model name or a count such as `2 loaded`), and a short `starting`/`loading` detail from `startup` progress (`checking 1/3`, failed count) or the server `message`. Errors appear as short labels such as `timeout`, `HTTP 401`, `network error` or `aborted`.
 
 #### `/basalt doctor`
 
-Run read-only checks. Look for ✓ (OK), · (absent), ◐ (starting or loading) and ✕ (failure).
+Run read-only checks. Look for ✓ (OK), · (absent), ◐ (starting, loading, paused or swapping) and ✕ (failure).
 
 - **Config** covers global and project files and the `BASALT_URL` fallback.
-- **Servers** shows each server's origin, credential type, health, discovery results and provider registration. Literal keys stay hidden, environment references show whether they resolve, and `!command` references are never executed. Remote HTTP with credentials triggers a warning.
+- **Servers** shows each server's origin, credential type, health, discovery results and provider registration. The **Health** row also notes `paused`, active `swapping`, and a short sanitized `starting`/`loading` detail from `startup` progress or `message` when reported. Literal keys stay hidden, environment references show whether they resolve, and `!command` references are never executed. Remote HTTP with credentials triggers a warning.
 - **Runtime** checks Node.js against the minimum version of 22.18.
 
 A successful health probe can coexist with a discovery failure. Check the **Models** row for a brief reason or `unknown error`. Failed discovery raises a warning. Disabled servers show `skipped (disabled)` for both health and models.

@@ -2579,6 +2579,105 @@ describe("/basalt ping", () => {
     assert.equal(hasLoneSurrogate(msg), false);
   });
 
+  it("surfaces paused, active swap, loaded_models and startup/message details", async () => {
+    const paths = createTempPaths();
+    const servers = [
+      { name: "busy", baseUrl: "http://busy.example:8080" },
+      { name: "multi", baseUrl: "http://multi.example:8080" },
+      { name: "single", baseUrl: "http://single.example:8080" },
+      { name: "starting", baseUrl: "http://starting.example:8080" },
+      { name: "loading", baseUrl: "http://loading.example:8080" },
+    ];
+    fs.writeFileSync(paths.globalPath, JSON.stringify({ servers }));
+
+    const fetchImpl: typeof fetch = async (input) => {
+      const host = new URL(String(input)).hostname;
+      switch (host) {
+        case "busy.example":
+          return jsonResponse({
+            status: "ok",
+            paused: true,
+            swap: { from: "old", to: "new", phase: "loading", elapsed_s: 1.2, waiting: 0 },
+          });
+        case "multi.example":
+          return jsonResponse({ status: "ok", loaded_models: ["alpha", "beta"], loaded: true });
+        case "single.example":
+          return jsonResponse({ status: "ok", loaded_models: [{ id: "one" }] });
+        case "starting.example":
+          return jsonResponse({
+            status: "starting",
+            startup: {
+              state: "starting",
+              total: 3,
+              checked: 1,
+              failed: [{ model: "bad", error: "boom" }],
+            },
+          });
+        default:
+          return jsonResponse({
+            status: "loading",
+            progress: 0.3,
+            message: "loading the model's\nweights",
+          }, 503);
+      }
+    };
+
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, createRuntimeState(), { ...paths, env: {}, fetchImpl });
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx();
+    await mock.commandHandler("ping", ctx.ctx);
+
+    assert.equal(ctx.notifications[0]?.level, "info");
+    const msg = ctx.notifications[0]?.msg ?? "";
+    assert.match(msg, /busy: ok · \d+ms · paused · swapping/);
+    assert.match(msg, /multi: ok · \d+ms · 2 loaded/);
+    assert.match(msg, /single: ok · \d+ms · model one/);
+    assert.match(msg, /starting: starting · \d+ms · checking 1\/3 · 1 failed/);
+    assert.match(msg, /loading: loading · \d+ms · loading the model's weights/);
+  });
+
+  it("ignores idle swap values and sanitizes malformed health details", async () => {
+    const paths = createTempPaths();
+    fs.writeFileSync(paths.globalPath, JSON.stringify({
+      servers: [
+        { name: "idle", baseUrl: "http://idle.example:8080" },
+        { name: "junk", baseUrl: "http://junk.example:8080" },
+      ],
+    }));
+
+    const fetchImpl: typeof fetch = async (input) => {
+      const host = new URL(String(input)).hostname;
+      if (host === "idle.example") {
+        return jsonResponse({
+          status: "ok",
+          paused: "true",
+          swap: { from: null, to: null, phase: "idle" },
+          loaded_models: "not-an-array",
+          startup: 42,
+        });
+      }
+      return jsonResponse({
+        status: "ok",
+        loaded_models: ["\u0000", 42, { id: "valid\nname" }, { name: "\u0000" }],
+        swap: { phase: "static" },
+      });
+    };
+
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, createRuntimeState(), { ...paths, env: {}, fetchImpl });
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx();
+    await mock.commandHandler("ping", ctx.ctx);
+
+    const msg = ctx.notifications[0]?.msg ?? "";
+    assert.match(msg, /idle: ok · \d+ms$/m);
+    assert.match(msg, /junk: ok · \d+ms · model valid name$/m);
+    assert.equal(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/.test(msg), false);
+  });
+
   it("bounds probe concurrency to 4", async () => {
     const paths = createTempPaths();
     const servers = ["s1", "s2", "s3", "s4", "s5", "s6", "s7"].map((name) => ({
@@ -3079,6 +3178,92 @@ describe("/basalt doctor", () => {
       "Warning row follows Models in the server block",
     );
     assert.equal(msg.includes(secret), false);
+  });
+
+  it("shows paused, swapping and starting/loading details in health rows", async () => {
+    const paths = createTempPaths();
+    fs.writeFileSync(paths.globalPath, JSON.stringify({
+      servers: [
+        { name: "paused", baseUrl: "http://paused.example:8080" },
+        { name: "swapping", baseUrl: "http://swapping.example:8080" },
+        { name: "starting", baseUrl: "http://starting.example:8080" },
+        { name: "loading", baseUrl: "http://loading.example:8080" },
+      ],
+    }));
+
+    const fetchImpl: typeof fetch = async (input) => {
+      const host = new URL(String(input)).hostname;
+      switch (host) {
+        case "paused.example":
+          return jsonResponse({ status: "ok", paused: true });
+        case "swapping.example":
+          return jsonResponse({
+            status: "ok",
+            swap: { from: "old", to: "new", phase: "unloading", elapsed_s: 0.4, waiting: 1 },
+          });
+        case "starting.example":
+          return jsonResponse({
+            status: "starting",
+            startup: { state: "starting", total: 4, checked: 2, failed: [] },
+          }, 503);
+        default:
+          return jsonResponse({ status: "loading", message: "waking\nmodel" }, 503);
+      }
+    };
+
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, createRuntimeState(), { ...paths, env: {}, fetchImpl });
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx();
+    await mock.commandHandler("doctor", ctx.ctx);
+
+    assert.equal(ctx.notifications[0]?.level, "info");
+    const msg = ctx.notifications[0]?.msg ?? "";
+    assert.match(msg, /Health\s+◐ ok · \d+ms · paused/);
+    assert.match(msg, /Health\s+◐ ok · \d+ms · swapping/);
+    assert.match(msg, /Health\s+◐ starting · \d+ms · checking 2\/4/);
+    assert.match(msg, /Health\s+◐ loading · \d+ms · waking model/);
+  });
+
+  it("ignores idle swap values and sanitizes malformed doctor health details", async () => {
+    const paths = createTempPaths();
+    fs.writeFileSync(paths.globalPath, JSON.stringify({
+      servers: [
+        { name: "idle", baseUrl: "http://idle.example:8080" },
+        { name: "weird", baseUrl: "http://weird.example:8080" },
+      ],
+    }));
+
+    const fetchImpl: typeof fetch = async (input) => {
+      const host = new URL(String(input)).hostname;
+      if (host === "idle.example") {
+        return jsonResponse({
+          status: "ok",
+          paused: false,
+          swap: { phase: "idle" },
+          startup: { checked: "1", total: null, failed: "no" },
+        });
+      }
+      return jsonResponse({
+        status: "starting",
+        message: "loading\u0000\nweights\u009b" + "x".repeat(200),
+        startup: { checked: 1, total: 2 },
+      });
+    };
+
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, createRuntimeState(), { ...paths, env: {}, fetchImpl });
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx();
+    await mock.commandHandler("doctor", ctx.ctx);
+
+    const msg = ctx.notifications[0]?.msg ?? "";
+    assert.match(msg, /Health\s+✓ ok · \d+ms$/m);
+    assert.match(msg, /Health\s+◐ starting · \d+ms · loading weights x+/);
+    assert.equal(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/.test(msg), false);
+    assert.equal(msg.includes("x".repeat(100)), false, "health detail capped");
   });
 
   it("warns about credentials over plain HTTP on a separate webUrl", async () => {

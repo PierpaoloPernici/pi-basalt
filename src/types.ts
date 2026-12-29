@@ -55,6 +55,14 @@ export interface BasaltHealthResponse {
   percent?: number | null;
   progress?: number | null;
   message?: string | null;
+  /** True while the server is paused (POST /pause). */
+  paused?: boolean;
+  /** Loaded model names when the server allows several loaded models at once. */
+  loaded_models?: unknown;
+  /** Start-up registration progress: { state, total, checked, failed }. */
+  startup?: unknown;
+  /** Active swap description while one is in progress, absent or null otherwise. */
+  swap?: unknown;
 }
 
 export interface BasaltMetricsResponse {

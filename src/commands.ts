@@ -377,23 +377,160 @@ function formatProbeErrorText(err: unknown): string {
  */
 const ECHO_MAX_LENGTH = 80;
 
-function formatPingLine(server: BasaltServerConfig, probe: HealthProbeResult): string {
-  // Malformed /health bodies must never throw: anything non-object is empty.
-  const health: BasaltHealthResponse =
-    typeof probe.health === "object" && probe.health !== null ? probe.health : {};
+/**
+ * Tolerant view of a /health body: malformed or non-object payloads become
+ * an empty object so callers can read optional fields without throwing.
+ */
+function asHealthResponse(value: unknown): BasaltHealthResponse {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? value as BasaltHealthResponse
+    : {};
+}
+
+/**
+ * Extracts loaded model names from `loaded_models`: accepts plain strings and
+ * objects with a non-empty string `id` or `name`. Invalid entries are
+ * skipped, sanitized values are capped at ECHO_MAX_LENGTH.
+ */
+function healthLoadedModelNames(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const names: string[] = [];
+  for (const entry of value) {
+    let raw: unknown;
+    if (typeof entry === "string") {
+      raw = entry;
+    } else if (typeof entry === "object" && entry !== null && !Array.isArray(entry)) {
+      const record = entry as Record<string, unknown>;
+      raw = typeof record.id === "string" && record.id.trim().length > 0
+        ? record.id
+        : typeof record.name === "string" && record.name.trim().length > 0
+          ? record.name
+          : undefined;
+    }
+    const name = sanitizeText(raw, ECHO_MAX_LENGTH);
+    if (name.length > 0) names.push(name);
+  }
+  return names;
+}
+
+/**
+ * Compact start-up detail from the Basalt `startup` payload
+ * ({ state, total, checked, failed }) or a plain string, sanitized and capped.
+ */
+function healthStartupDetail(value: unknown, status: string): string {
+  if (typeof value === "string") {
+    return sanitizeText(value, ECHO_MAX_LENGTH);
+  }
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return "";
+  }
+  const record = value as Record<string, unknown>;
   const parts: string[] = [];
+  const checked = typeof record.checked === "number" && Number.isFinite(record.checked)
+    ? Math.trunc(record.checked)
+    : undefined;
+  const total = typeof record.total === "number" && Number.isFinite(record.total)
+    ? Math.trunc(record.total)
+    : undefined;
+  if (total !== undefined && total > 0 && checked !== undefined && checked >= 0) {
+    parts.push(`checking ${Math.min(checked, total)}/${total}`);
+  }
+  if (Array.isArray(record.failed) && record.failed.length > 0) {
+    parts.push(`${record.failed.length} failed`);
+  }
+  if (parts.length > 0) {
+    return sanitizeText(parts.join(" · "), ECHO_MAX_LENGTH);
+  }
+  const state = sanitizeText(record.state, ECHO_MAX_LENGTH);
+  return state.length > 0 && state !== status ? state : "";
+}
+
+/**
+ * Short detail for a starting/loading health state: the server's `message`
+ * when present, otherwise a compact summary of `startup`.
+ */
+function healthActivityDetail(health: BasaltHealthResponse, status: string): string {
+  if (status !== "starting" && status !== "loading") return "";
+  const message = sanitizeText(health.message, ECHO_MAX_LENGTH);
+  if (message.length > 0) return message;
+  return healthStartupDetail(health.startup, status);
+}
+
+/**
+ * True only while the /health `swap` field describes an in-progress swap
+ * (Basalt reports { from, to, phase, elapsed_s, waiting }, with phase
+ * "unloading" or "loading"); null, false and idle/static values are ignored.
+ */
+function healthSwapInProgress(value: unknown): boolean {
+  if (value === true) return true;
+  const idlePhases = new Set(["idle", "none", "done", "complete", "ready", "static", "false", "0"]);
+  if (typeof value === "string") {
+    const phase = value.trim().toLowerCase();
+    return phase.length > 0 && !idlePhases.has(phase);
+  }
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const record = value as Record<string, unknown>;
+  if (record.active === false) return false;
+  if (record.active === true) return true;
+  const phase = typeof record.phase === "string" ? record.phase.trim().toLowerCase() : "";
+  if (phase.length > 0) return !idlePhases.has(phase);
+  return typeof record.to === "string" && record.to.trim().length > 0;
+}
+
+interface HealthSummary {
+  status: string;
+  loadedModels: string[];
+  paused: boolean;
+  swapping: boolean;
+  detail: string;
+}
+
+/** Derives the optional /health details once for ping and doctor. */
+function summarizeHealth(health: BasaltHealthResponse): HealthSummary {
   const status = sanitizeText(health.status, ECHO_MAX_LENGTH);
+  return {
+    status,
+    loadedModels: healthLoadedModelNames(health.loaded_models),
+    paused: health.paused === true,
+    swapping: healthSwapInProgress(health.swap),
+    detail: healthActivityDetail(health, status),
+  };
+}
+
+function formatPingLine(server: BasaltServerConfig, probe: HealthProbeResult): string {
+  const health = asHealthResponse(probe.health);
+  const summary = summarizeHealth(health);
+  const parts: string[] = [];
   // A successful probe is "ok" unless the server reports a different status.
-  parts.push(status.length > 0 ? status : "ok");
+  parts.push(summary.status.length > 0 ? summary.status : "ok");
   parts.push(`${probe.latencyMs}ms`);
-  const model = sanitizeText(health.model, ECHO_MAX_LENGTH);
+  const healthModel = sanitizeText(health.model, ECHO_MAX_LENGTH);
+  // A single loaded_models entry names the served model directly; fall back
+  // to health.model when loaded_models is absent or has several entries.
+  const model = summary.loadedModels.length === 1
+    ? summary.loadedModels[0]
+    : healthModel;
   if (model.length > 0) {
     parts.push(`model ${model}`);
   }
-  if (health.loaded === true) {
+  if (summary.loadedModels.length > 1) {
+    parts.push(`${summary.loadedModels.length} loaded`);
+  } else if (health.loaded === true) {
     parts.push("loaded");
-  } else if (health.loading === true) {
+  }
+  if (health.loading === true) {
     parts.push("loading");
+  }
+  if (summary.paused) {
+    parts.push("paused");
+  }
+  if (summary.swapping) {
+    parts.push("swapping");
+  }
+  if (summary.detail.length > 0) {
+    parts.push(summary.detail);
   }
   return `${server.name}: ${parts.join(" · ")}`;
 }
@@ -666,22 +803,22 @@ async function handleDoctor(
           failed = true;
           serverLines.push(doctorServerRow("Health", `✕ ${formatProbeErrorText(probe.error)}`));
         } else {
-          const status = sanitizeText(
-            typeof probe.health === "object" && probe.health !== null
-              ? probe.health.status
-              : undefined,
-            ECHO_MAX_LENGTH,
-          );
+          const health = asHealthResponse(probe.health);
+          const summary = summarizeHealth(health);
           // ok/loading/starting are healthy states; anything else fails.
-          const healthy = status.length === 0 || ["ok", "loading", "starting"].includes(status);
+          const healthy = summary.status.length === 0 ||
+            ["ok", "loading", "starting"].includes(summary.status);
           if (!healthy) failed = true;
-          const symbol = healthy
-            ? (status === "loading" || status === "starting" ? "◐" : "✓")
-            : "✕";
-          serverLines.push(doctorServerRow(
-            "Health",
-            `${symbol} ${status.length > 0 ? status : "ok"} · ${probe.latencyMs}ms`,
-          ));
+          const active = summary.status === "loading" ||
+            summary.status === "starting" || summary.paused || summary.swapping;
+          const symbol = healthy ? (active ? "◐" : "✓") : "✕";
+          const healthParts = [
+            `${symbol} ${summary.status.length > 0 ? summary.status : "ok"} · ${probe.latencyMs}ms`,
+          ];
+          if (summary.paused) healthParts.push("paused");
+          if (summary.swapping) healthParts.push("swapping");
+          if (summary.detail.length > 0) healthParts.push(summary.detail);
+          serverLines.push(doctorServerRow("Health", healthParts.join(" · ")));
         }
       }
       // An aborted signal omits the health row entirely: cancelled work is
