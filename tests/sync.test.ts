@@ -801,6 +801,29 @@ describe("provider registration signatures", () => {
     assert.equal(mock.registerCalls.length, 3);
   });
 
+  it("updates thinking levels when only the advertised efforts change", async () => {
+    const mock = createMockPi();
+    const state = createRuntimeState();
+    const gpu: BasaltServerConfig = { name: "gpu", baseUrl: "http://gpu:8080" };
+    let efforts = ["max", "high", "low"];
+    const fetchImpl = async () => jsonResponse({
+      data: [{ id: "m1", reasoning: { supported_efforts: efforts } }],
+    });
+    const getThinkingLevels = () => mock.registered.get("gpu")?.models?.[0]?.thinkingLevelMap;
+
+    assert.equal((await syncServer(mock.pi, gpu, state, { fetchImpl })).ok, true);
+    assert.deepEqual(getThinkingLevels(), {
+      off: null, minimal: null, low: "low", medium: null, high: "high", xhigh: null, max: "max",
+    });
+
+    efforts = ["xhigh", "medium", "low", "none"];
+    assert.equal((await syncServer(mock.pi, gpu, state, { fetchImpl })).ok, true);
+    assert.equal(mock.registerCalls.length, 2);
+    assert.deepEqual(getThinkingLevels(), {
+      off: "none", minimal: null, low: "low", medium: "medium", high: null, xhigh: "xhigh", max: null,
+    });
+  });
+
   it("stores only a digest of the provider config, never credentials", async () => {
     const mock = createMockPi();
     const state = createRuntimeState();

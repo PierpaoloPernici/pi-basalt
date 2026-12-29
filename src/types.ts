@@ -154,7 +154,7 @@ export interface BasaltConfigFile {
   servers: BasaltServerConfig[];
 }
 
-export type PiThinkingLevel = "minimal" | "low" | "medium" | "high" | "xhigh";
+export type PiThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 
 export type PiModelInputModality = "text" | "image" | "video";
 
@@ -176,7 +176,7 @@ export interface PiProviderChatModelConfig {
   maxTokens: number;
   headers?: Record<string, string>;
   compat?: Record<string, unknown>;
-  thinkingLevelMap?: Partial<Record<PiThinkingLevel, string>>;
+  thinkingLevelMap?: Partial<Record<PiThinkingLevel, string | null>>;
 }
 
 export interface PiProviderConfigInput {

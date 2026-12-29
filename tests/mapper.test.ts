@@ -52,43 +52,52 @@ describe("buildThinkingLevelMap", () => {
     assert.equal(buildThinkingLevelMap(["  NONE  ", ""]), undefined);
   });
 
-  it("maps binary effort ['high', 'none'] to high across all tiers", () => {
-    assert.deepEqual(buildThinkingLevelMap(["high", "none"]), {
-      minimal: "high",
-      low: "high",
-      medium: "high",
+  it("preserves max and hides unsupported levels for Mistral", () => {
+    assert.deepEqual(buildThinkingLevelMap([" Max ", "high", "low", "low"]), {
+      off: null,
+      minimal: null,
+      low: "low",
+      medium: null,
       high: "high",
-      xhigh: "high",
+      xhigh: null,
+      max: "max",
     });
   });
 
-  it("maps multi-tier ['xhigh', 'high', 'medium', 'low', 'none']", () => {
-    assert.deepEqual(buildThinkingLevelMap(["xhigh", "high", "medium", "low", "none"]), {
-      minimal: "low",
+  it("maps off to none and hides unsupported levels for Qwen", () => {
+    assert.deepEqual(buildThinkingLevelMap(["xhigh", "medium", "low", "none"]), {
+      off: "none",
+      minimal: null,
       low: "low",
       medium: "medium",
-      high: "high",
+      high: null,
       xhigh: "xhigh",
+      max: null,
     });
   });
 
-  it("prefers higher tier on equidistant ties for ['low', 'high', 'none']", () => {
-    assert.deepEqual(buildThinkingLevelMap(["low", "high", "none"]), {
-      minimal: "low",
-      low: "low",
-      medium: "high",
-      high: "high",
-      xhigh: "high",
+  it("maps a literal off and minimal effort when advertised", () => {
+    assert.equal(buildThinkingLevelMap(["off"]), undefined);
+    assert.deepEqual(buildThinkingLevelMap(["off", "minimal"]), {
+      off: "off",
+      minimal: "minimal",
+      low: null,
+      medium: null,
+      high: null,
+      xhigh: null,
+      max: null,
     });
   });
 
-  it("falls back to first available effort for unknown custom names", () => {
+  it("exposes the first custom effort as high when no standard level matches", () => {
     assert.deepEqual(buildThinkingLevelMap(["none", "Deep", "Turbo"]), {
-      minimal: "deep",
-      low: "deep",
-      medium: "deep",
+      off: "none",
+      minimal: null,
+      low: null,
+      medium: null,
       high: "deep",
-      xhigh: "deep",
+      xhigh: null,
+      max: null,
     });
   });
 });
@@ -269,11 +278,13 @@ describe("mapBasaltModel", () => {
     assert.equal(multi.config.reasoning, true);
     assert.equal(multi.defaultEffort, "medium");
     assert.deepEqual(multi.config.thinkingLevelMap, {
-      minimal: "low",
+      off: "none",
+      minimal: null,
       low: "low",
       medium: "medium",
       high: "high",
       xhigh: "xhigh",
+      max: null,
     });
 
     const noneRow: BasaltModelRow = {
