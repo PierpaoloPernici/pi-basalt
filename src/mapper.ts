@@ -1,5 +1,5 @@
 import { normalizeBaseUrl } from "./config.ts";
-import { normalizeSecrets, redactSecrets } from "./sanitize.ts";
+import { normalizeSecrets, redactSecrets, sanitizeText } from "./sanitize.ts";
 import type {
   BasaltApiProtocol,
   BasaltModelRow,
@@ -46,6 +46,22 @@ export function formatModelDisplayName(params: {
   status: string;
   asleep: boolean;
 }): string {
+  const status = sanitizeText(params.status);
+  let statePrefix: string;
+  if (params.asleep || status === "asleep") {
+    statePrefix = "☾ asleep";
+  } else if (status.length === 0 || status === "loaded") {
+    statePrefix = "●";
+  } else {
+    const icon = status === "unloaded"
+      ? "○"
+      : status === "loading" || status === "starting"
+        ? "◐"
+        : status === "failed"
+          ? "✕"
+          : "?";
+    statePrefix = `${icon} ${status}`;
+  }
   const parts = ["Basalt", formatContextLabel(params.contextWindow)];
   if (params.hasImage) {
     parts.push("img");
@@ -56,12 +72,10 @@ export function formatModelDisplayName(params: {
   if (params.reasoning) {
     parts.push("think");
   }
-  if (params.asleep) {
-    parts.push("asleep");
-  } else if (params.status !== "loaded") {
-    parts.push(params.status);
-  }
-  return parts.join(" · ");
+  // The loaded icon sits directly before the name; labelled states keep the
+  // middle-dot separator so the icon and label read as one prefix.
+  const separator = statePrefix === "●" ? " " : " · ";
+  return `${statePrefix}${separator}${parts.join(" · ")}`;
 }
 
 const THINKING_LEVEL_SCALE: readonly PiThinkingLevel[] = [
@@ -452,6 +466,22 @@ export function mapBasaltModels(
   return { mapped, skippedFailed, hasStarting };
 }
 
+/** Provider model-list order: ready models first, then transitional, asleep, unloaded. */
+function providerModelStateRank(model: MappedBasaltModel): number {
+  if (model.asleep || model.status === "asleep") return 2;
+  switch (model.status) {
+    case "loaded":
+      return 0;
+    case "loading":
+    case "starting":
+      return 1;
+    case "unloaded":
+      return 3;
+    default:
+      return 4;
+  }
+}
+
 export function buildProviderConfig(
   server: BasaltServerConfig,
   mapped: MappedBasaltModel[],
@@ -460,6 +490,14 @@ export function buildProviderConfig(
   const api = server.api ?? DEFAULT_API_PROTOCOL;
   const baseUrl = api === "anthropic-messages" ? base : `${base}/v1`;
   const hasApiKey = Boolean(server.apiKey?.trim());
+  // Keep the server's order within each state while surfacing ready models
+  // first in Pi's /model selector.
+  const orderedModels = mapped
+    .map((model, index) => ({ model, index }))
+    .sort((a, b) =>
+      providerModelStateRank(a.model) - providerModelStateRank(b.model) ||
+      a.index - b.index)
+    .map(({ model }) => model.config);
 
   return {
     name: formatProviderId(server.name),
@@ -468,6 +506,6 @@ export function buildProviderConfig(
     api,
     headers: server.headers,
     authHeader: hasApiKey,
-    models: mapped.map((m) => m.config),
+    models: orderedModels,
   };
 }

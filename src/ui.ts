@@ -767,6 +767,8 @@ function formatListModalities(model: MappedBasaltModel): string {
 
 interface ListCell {
   text: string;
+  /** Optional per-segment coloring; concatenated text must equal `text`. */
+  segments?: Array<{ text: string; color?: string }>;
   padTo?: number;
   color?: string;
 }
@@ -795,9 +797,48 @@ function renderCells(cells: ListCell[], colors: boolean, prefix = "  "): string 
     const padding = cell.padTo !== undefined
       ? " ".repeat(Math.max(0, cell.padTo - displayWidth(cell.text)))
       : "";
+    if (colors && cell.segments) {
+      const painted = cell.segments
+        .map((segment) => paint(segment.text, segment.color, true))
+        .join("");
+      return `${painted}${padding}`;
+    }
     return `${paint(cell.text, cell.color, colors)}${padding}`;
   });
   return (prefix + rendered.join("  ")).replace(/\s+$/, "");
+}
+
+/** True for sleeping or unloaded models that should recede visually. */
+function isInactiveModel(model: MappedBasaltModel): boolean {
+  return model.asleep || model.status === "asleep" || model.status === "unloaded";
+}
+
+/** Dim color for an inactive row's text, or undefined for active states. */
+function rowDimColor(model: MappedBasaltModel): string | undefined {
+  if (!isInactiveModel(model)) return undefined;
+  return model.asleep || model.status === "asleep" ? COLOR_DIM : COLOR_GRAY;
+}
+
+/** Icon color: the asleep crescent stays distinct even on a dimmed row. */
+function rowIconColor(model: MappedBasaltModel): string {
+  if (model.asleep || model.status === "asleep") return COLOR_CYAN;
+  return modelStateColor(model);
+}
+
+/** Icon + id cell, splitting the asleep icon from its dimmed id text. */
+function buildIconIdCell(row: ListRow, idText: string, padTo: number): ListCell {
+  const text = idText.length > 0 ? `${row.icon} ${idText}` : row.icon;
+  const dim = rowDimColor(row.model);
+  if (dim === COLOR_DIM) {
+    const segments = idText.length > 0
+      ? [
+          { text: row.icon, color: rowIconColor(row.model) },
+          { text: ` ${idText}`, color: dim },
+        ]
+      : [{ text: row.icon, color: rowIconColor(row.model) }];
+    return { text, padTo, segments };
+  }
+  return { text, padTo, color: dim ?? modelStateColor(row.model) };
 }
 
 function modelExtras(model: MappedBasaltModel): string[] {
@@ -841,22 +882,19 @@ function clampPlain(line: string, width?: number): string {
 
 function buildModelCells(row: ListRow, widths: ColumnWidths): ListCell[] {
   const stateColor = modelStateColor(row.model);
+  const dim = rowDimColor(row.model);
   const idText = truncateToWidth(row.id, widths.id);
   const cells: ListCell[] = [
-    {
-      // Trim the separator when the id is empty so no space hides inside the
-      // colored cell and the trailing-space trim still applies.
-      text: idText.length > 0 ? `${row.icon} ${idText}` : row.icon,
-      padTo: widths.id + 2,
-      color: stateColor,
-    },
-    { text: row.size, padTo: widths.size },
-    { text: row.status, padTo: widths.status, color: stateColor },
-    { text: row.modalities, padTo: widths.modalities },
-    { text: row.reasoning, padTo: widths.reasoning },
+    // Trim the separator when the id is empty so no space hides inside the
+    // colored cell and the trailing-space trim still applies.
+    buildIconIdCell(row, idText, widths.id + 2),
+    { text: row.size, padTo: widths.size, color: dim },
+    { text: row.status, padTo: widths.status, color: dim ?? stateColor },
+    { text: row.modalities, padTo: widths.modalities, color: dim },
+    { text: row.reasoning, padTo: widths.reasoning, color: dim },
   ];
   if (row.extras.length > 0) {
-    cells.push({ text: row.extras.join("  "), color: COLOR_DIM });
+    cells.push({ text: row.extras.join("  "), color: dim ?? COLOR_DIM });
   }
   return cells;
 }
@@ -907,22 +945,19 @@ function renderTwoLineRow(
   width?: number,
 ): string[] {
   const stateColor = modelStateColor(row.model);
+  const dim = rowDimColor(row.model);
   const prefix = active ? ACTIVE_MARKER : "  ";
   const idText = truncateToWidth(row.id, plan.idWidth);
   const cells: ListCell[] = [
-    {
-      text: idText.length > 0 ? `${row.icon} ${idText}` : row.icon,
-      padTo: plan.idWidth + 2,
-      color: stateColor,
-    },
+    buildIconIdCell(row, idText, plan.idWidth + 2),
   ];
   for (const key of plan.inline) {
     if (key === "size") {
-      cells.push({ text: row.size, padTo: widths.size });
+      cells.push({ text: row.size, padTo: widths.size, color: dim });
     } else if (key === "status") {
-      cells.push({ text: row.status, padTo: widths.status, color: stateColor });
+      cells.push({ text: row.status, padTo: widths.status, color: dim ?? stateColor });
     } else {
-      cells.push({ text: row.modalities, padTo: widths.modalities });
+      cells.push({ text: row.modalities, padTo: widths.modalities, color: dim });
     }
   }
   const plainLine1 = renderCells(cells, false, prefix);
@@ -951,14 +986,14 @@ function renderTwoLineRow(
     } else {
       const coloredParts = leftover.map((key) =>
         key === "status"
-          ? paint(row.status, stateColor, colors)
-          : valueOf(key)
+          ? paint(row.status, dim ?? stateColor, colors)
+          : paint(valueOf(key), dim, colors)
       );
       if (row.reasoning !== "no-reasoning") {
-        coloredParts.push(row.reasoning);
+        coloredParts.push(paint(row.reasoning, dim, colors));
       }
       if (extrasText.length > 0) {
-        coloredParts.push(paint(extrasText, COLOR_DIM, colors));
+        coloredParts.push(paint(extrasText, dim ?? COLOR_DIM, colors));
       }
       out.push(`    ${coloredParts.join("  ")}`.replace(/\s+$/, ""));
     }
@@ -1178,8 +1213,15 @@ export function formatModelCatalog(
       if (width !== undefined && displayWidth(plainLine) > width) {
         lines.push(truncateToWidth(plainLine, width));
       } else {
-        const icon = paint(row.icon, modelStateColor(row.model), colors);
-        lines.push(`${prefix}${icon} ${id}  ${size}  ${row.modalities}`.replace(/\s+$/, ""));
+        const icon = paint(row.icon, rowIconColor(row.model), colors);
+        const dim = rowDimColor(row.model);
+        if (dim !== undefined && colors) {
+          lines.push(
+            `${prefix}${icon} ${paint(id, dim, colors)}  ${paint(size, dim, colors)}  ${paint(row.modalities, dim, colors)}`.replace(/\s+$/, ""),
+          );
+        } else {
+          lines.push(`${prefix}${icon} ${id}  ${size}  ${row.modalities}`.replace(/\s+$/, ""));
+        }
       }
     }
 

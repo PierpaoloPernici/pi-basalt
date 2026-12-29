@@ -9,7 +9,7 @@ Project conventions and release rules for `pi-basalt`.
   - Always include `.ts` extensions in relative imports (e.g. `import { foo } from "./types.ts"`).
   - Always use `import type` / `export type` for type-only imports and exports.
   - Never use TypeScript-only runtime syntax (`enum`, `namespace`, constructor parameter properties).
-- **Provider & model naming**: use the server's configured `name` directly as the Pi provider ID (no `basalt-` prefix). Show the compact capability summary in the model display name (e.g. `Basalt · 256K · img · think`).
+- **Provider & model naming**: use the server's configured `name` directly as the Pi provider ID (no `basalt-` prefix). Show the compact capability summary in the model display name, prefixed by the state icon/label (e.g. `● Basalt · 256K · img · think`, `☾ asleep · Basalt · 256K · img · think`).
 - **Package manifest**: keep host packages (`@earendil-works/pi-coding-agent`, `@earendil-works/pi-ai`) in `peerDependencies`, never in `dependencies`. Keep `"pi-package"` in `keywords` so `pi.dev/packages` indexes the package automatically.
 
 ## Documentation & Repository Hygiene

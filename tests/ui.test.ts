@@ -689,18 +689,25 @@ describe("formatServerList colors", () => {
     ]);
   }
 
-  it("emits distinct ANSI colors per state only when enabled", () => {
+  it("emits distinct ANSI colors only when enabled and dims inactive rows", () => {
     const plain = formatServerList(colorState());
     assert.equal(plain.includes("\x1b["), false);
 
     const colored = formatServerList(colorState(), undefined, { colors: true });
-    // loaded green, unloaded gray, starting yellow, asleep cyan, failed red.
+    // loaded green, unloaded gray, starting yellow, asleep cyan icon + dim row, failed red.
     assert.match(colored, /\x1b\[32m● hot\x1b\[0m/);
     assert.match(colored, /\x1b\[32mloaded\x1b\[0m/);
     assert.match(colored, /\x1b\[90m○ cold\x1b\[0m/);
+    assert.match(colored, /\x1b\[90m32K\/16K\x1b\[0m/);
+    assert.match(colored, /\x1b\[90munloaded\x1b\[0m/);
+    assert.match(colored, /\x1b\[90mtext\x1b\[0m/);
     assert.match(colored, /\x1b\[33m◐ warm\x1b\[0m/);
-    assert.match(colored, /\x1b\[36m☾ sleepy\x1b\[0m/);
+    assert.match(colored, /\x1b\[36m☾\x1b\[0m\x1b\[2m sleepy\x1b\[0m/);
+    assert.match(colored, /\x1b\[2m32K\/16K\x1b\[0m/);
+    assert.match(colored, /\x1b\[2masleep\x1b\[0m/);
     assert.match(colored, /\x1b\[31m✕\x1b\[0m broken/);
+    // Stripping ANSI sequences restores the exact plain output.
+    assert.equal(colored.replace(/\x1b\[[0-9;]*m/g, ""), plain);
   });
 
   it("aligns columns using visible width, not escape sequences", () => {
@@ -906,6 +913,20 @@ describe("narrow terminal layout", () => {
           `line exceeds ${width}: ${displayWidth(line)} cols: ${line}`,
         );
       }
+    }
+  });
+
+  it("keeps colored narrow rows aligned and dimmed for inactive models", () => {
+    const state = wideState();
+    for (const width of [20, 40, 78]) {
+      const plain = formatServerList(state, undefined, { width });
+      const colored = formatServerList(state, undefined, { width, colors: true });
+      assert.equal(colored.replace(/\x1b\[[0-9;]*m/g, ""), plain);
+      for (const line of colored.split("\n")) {
+        const stripped = line.replace(/\x1b\[[0-9;]*m/g, "");
+        assert.ok(displayWidth(stripped) <= width, `line exceeds ${width}: ${stripped}`);
+      }
+      assert.match(colored, /\x1b\[90m○ Inkling/);
     }
   });
 
@@ -1338,13 +1359,33 @@ describe("formatModelCatalog", () => {
     assert.equal(formatModelCatalog(state).split("\n")[0], "[gpu] · 1 model");
   });
 
-  it("colors only the icons and server label, keeping plain alignment", () => {
+  it("colors the server label/icons and dims inactive catalog rows, keeping plain alignment", () => {
     const plain = formatModelCatalog(catalogState());
     const colored = formatModelCatalog(catalogState(), { colors: true });
     assert.equal(colored.replace(/\x1b\[[0-9;]*m/g, ""), plain);
     assert.match(colored, /^\x1b\[1m\[gpu\]\x1b\[0m · 3 models/);
     assert.match(colored, /\n  \x1b\[32m●\x1b\[0m Qwen4/);
-    assert.match(colored, /\n  \x1b\[90m○\x1b\[0m Inkling 2 Mini/);
+    assert.match(colored, /\n  \x1b\[90m○\x1b\[0m \x1b\[90mInkling 2 Mini/);
+    assert.match(colored, /\x1b\[90mtext,img\x1b\[0m/);
+  });
+
+  it("keeps the asleep icon cyan while dimming the rest of the catalog row", () => {
+    const state = makeState([{
+      server: makeServer({ name: "gpu" }),
+      ok: true,
+      latencyMs: 3,
+      models: [makeModel({ status: "loaded", asleep: true, raw: { id: "sleepy" } })],
+      skippedFailed: [],
+      hasStarting: false,
+      registeredCount: 1,
+      syncedAt: Date.now(),
+    }]);
+    const plain = formatModelCatalog(state);
+    const colored = formatModelCatalog(state, { colors: true });
+    assert.equal(colored.replace(/\x1b\[[0-9;]*m/g, ""), plain);
+    assert.match(colored, /\x1b\[36m☾\x1b\[0m \x1b\[2msleepy\x1b\[0m/);
+    assert.match(colored, /\x1b\[2m32K\/16K\x1b\[0m/);
+    assert.match(colored, /\x1b\[2mtext\x1b\[0m/);
   });
 
   it("truncates long ids so rows never exceed the available width", () => {

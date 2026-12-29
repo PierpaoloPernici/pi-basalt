@@ -4,7 +4,7 @@
 
 ## Selecting and loading models
 
-In the Pi TUI, select an unloaded or sleeping model with `/model` or `/basalt use`. The default prompt offers **Load now** and **Load on first message**. Press Esc to keep the selection and defer loading. Cycling through models with Ctrl+P and restoring a session skip the prompt and do not initiate a load.
+In the Pi TUI, select an unloaded or sleeping model with `/model` or `/basalt use`. Pi's `/model` list shows the state before each model name (`●` loaded, `◐ loading`/`starting`, `☾ asleep`, `○ unloaded`) and orders ready models first, then loading/starting, asleep and unloaded. The default prompt offers **Load now** and **Load on first message**. Press Esc to keep the selection and defer loading. Cycling through models with Ctrl+P and restoring a session skip the prompt and do not initiate a load.
 
 Set `loadOnSelect` per server in `basalt.json`:
 
@@ -43,7 +43,7 @@ Open the interactive menu to see the last known ready count, browse models, load
 
 #### `/basalt list`
 
-Read the last discovery results without making network requests. Each server has a heading such as `[HOLODECK] · 7 models`. The rows show the status icon, model ID, context/output limits and modalities (`text`, `img`, `vid`). Long IDs are shortened to fit. For failed models, use `status` or `info`.
+Read the last discovery results without making network requests. Each server has a heading such as `[HOLODECK] · 7 models`. The rows show the status icon, model ID, context/output limits and modalities (`text`, `img`, `vid`). In color terminals, unloaded and asleep rows are dimmed (with the asleep `☾` icon kept distinct) so loaded models stand out; plain output is unchanged. Long IDs are shortened to fit. For failed models, use `status` or `info`.
 
 #### `/basalt refresh [server]`
 
@@ -60,7 +60,7 @@ Inspect a model by unique ID or `server/model` without opening a picker. If the 
 Show the server URL, latency and protocol. Use `/basalt status HOLODECK` to fetch metrics for that server alone. Disabled servers are identified without a refresh prompt.
 
 - **GPU** — The `/metrics` response supplies a color-coded 10-cell VRAM bar, used/total GiB, reserve, temperature and utilization. When the console hardware snapshot reports host RAM, a compact `RAM used/total GiB` line follows. A failed request shows `VRAM unavailable` with the reason.
-- **Models** — Rows include status, modalities, reasoning levels such as `efforts=[xh·h·l·off]`, adapter parent, running and queued requests, and parked state. Failed models appear separately.
+- **Models** — Rows include status, modalities, reasoning levels such as `efforts=[xh·h·l·off]`, adapter parent, running and queued requests, and parked state. In color terminals, unloaded and asleep rows are dimmed for contrast; failed models appear separately.
 - **Narrow terminals** — Pi shortens IDs and moves reasoning and extra fields to an indented second line, omitting `no-reasoning`. Width calculations allow for the notification prefix, a small margin and double-width CJK characters and emoji.
 
 #### `/basalt ping`

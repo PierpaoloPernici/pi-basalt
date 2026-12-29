@@ -112,7 +112,7 @@ describe("format helpers", () => {
     assert.equal(formatContextLabel(20000), "20K");
   });
 
-  it("formatModelDisplayName includes Basalt tag, context, modalities, reasoning, and non-loaded status", () => {
+  it("formatModelDisplayName puts the state icon and label first", () => {
     assert.equal(
       formatModelDisplayName({
         contextWindow: 32768,
@@ -122,7 +122,18 @@ describe("format helpers", () => {
         status: "loaded",
         asleep: false,
       }),
-      "Basalt · 32K",
+      "● Basalt · 32K",
+    );
+    assert.equal(
+      formatModelDisplayName({
+        contextWindow: 1048576,
+        hasImage: true,
+        hasVideo: false,
+        reasoning: true,
+        status: "loaded",
+        asleep: false,
+      }),
+      "● Basalt · 1M · img · think",
     );
     assert.equal(
       formatModelDisplayName({
@@ -133,7 +144,7 @@ describe("format helpers", () => {
         status: "loaded",
         asleep: false,
       }),
-      "Basalt · 256K · img · vid · think",
+      "● Basalt · 256K · img · vid · think",
     );
     assert.equal(
       formatModelDisplayName({
@@ -144,19 +155,51 @@ describe("format helpers", () => {
         status: "unloaded",
         asleep: false,
       }),
-      "Basalt · 64K · unloaded",
+      "○ unloaded · Basalt · 64K",
     );
     assert.equal(
       formatModelDisplayName({
-        contextWindow: 65536,
+        contextWindow: 262144,
         hasImage: true,
         hasVideo: false,
-        reasoning: false,
+        reasoning: true,
         status: "loaded",
         asleep: true,
       }),
-      "Basalt · 64K · img · asleep",
+      "☾ asleep · Basalt · 256K · img · think",
     );
+    assert.equal(
+      formatModelDisplayName({
+        contextWindow: 32768,
+        hasImage: false,
+        hasVideo: false,
+        reasoning: false,
+        status: "starting",
+        asleep: false,
+      }),
+      "◐ starting · Basalt · 32K",
+    );
+    assert.equal(
+      formatModelDisplayName({
+        contextWindow: 32768,
+        hasImage: false,
+        hasVideo: false,
+        reasoning: false,
+        status: "asleep",
+        asleep: false,
+      }),
+      "☾ asleep · Basalt · 32K",
+    );
+    const weird = formatModelDisplayName({
+      contextWindow: 32768,
+      hasImage: false,
+      hasVideo: false,
+      reasoning: false,
+      status: "unloaded\u001b[31m",
+      asleep: false,
+    });
+    assert.equal(weird.includes("\u001b"), false, "no ANSI escapes in the display name");
+    assert.equal(weird, "? unloaded [31m · Basalt · 32K");
   });
 });
 
@@ -170,7 +213,7 @@ describe("mapBasaltModel", () => {
     assert.equal(mapped.hasVideo, false);
     assert.equal(mapped.asleep, false);
     assert.equal(mapped.config.id, "qwen-text");
-    assert.equal(mapped.config.name, "Basalt · 32K");
+    assert.equal(mapped.config.name, "● Basalt · 32K");
     assert.equal(mapped.config.type, "chat");
     assert.equal(mapped.config.api, DEFAULT_API_PROTOCOL);
     assert.equal(mapped.config.reasoning, false);
@@ -668,6 +711,25 @@ describe("defensive model row mapping", () => {
 });
 
 describe("buildProviderConfig", () => {
+  it("orders provider models by state while preserving server order within a state", () => {
+    const mapped = mapBasaltModels([
+      { id: "cold", status: { value: "unloaded" } },
+      { id: "sleeping", status: { value: "loaded" }, asleep: true },
+      { id: "starting", status: { value: "starting" } },
+      { id: "ready-a", status: { value: "loaded" } },
+      { id: "loading", status: { value: "loading" } },
+      { id: "ready-b", status: { value: "loaded" } },
+    ], baseServer).mapped;
+    // Mapping itself keeps the server's order for pi-basalt views.
+    assert.deepEqual(mapped.map((m) => m.config.id), [
+      "cold", "sleeping", "starting", "ready-a", "loading", "ready-b",
+    ]);
+    const config = buildProviderConfig(baseServer, mapped);
+    assert.deepEqual(config.models?.map((m) => m.id), [
+      "ready-a", "ready-b", "starting", "loading", "sleeping", "cold",
+    ]);
+  });
+
   it("builds URLs for all 3 API protocols and sets authHeader correctly", () => {
     const mapped = mapBasaltModels([{ id: "m1" }], baseServer).mapped;
 
