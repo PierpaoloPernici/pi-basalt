@@ -6,8 +6,8 @@ Security fixes are applied to the latest released version of `pi-basalt`.
 
 | Version | Supported |
 | --- | --- |
-| 0.5.x | Yes |
-| < 0.5 | No |
+| 0.6.x | Yes |
+| < 0.6 | No |
 
 ## Reporting a vulnerability
 
@@ -29,7 +29,7 @@ Pi. It ships with **zero runtime dependencies** (Node.js built-ins only).
 - Credentials (`apiKey` and `headers` values) are read from `~/.pi/agent/basalt.json`, which is
   written atomically with `0600` permissions.
 - Project-level `.pi/basalt.json` files cannot set `apiKey` or `headers` and cannot change the
-  base URL of a global server that has credentials.
+  base or web URL of a global server that has credentials.
 - Secrets may be environment references (`$ENV_VAR`, `${ENV_VAR}`), command references
   (`!command`) or literals. Resolved values stay in memory, `!command` output is briefly cached
   per environment, and neither resolved nor literal secrets are printed by `/basalt list`,
