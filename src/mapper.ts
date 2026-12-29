@@ -466,8 +466,11 @@ export function mapBasaltModels(
   return { mapped, skippedFailed, hasStarting };
 }
 
-/** Provider model-list order: ready models first, then transitional, asleep, unloaded. */
-function providerModelStateRank(model: MappedBasaltModel): number {
+/**
+ * Display order shared by Pi's /model selector and pi-basalt list/status
+ * views: ready models first, then transitional, asleep, unloaded.
+ */
+export function modelStateRank(model: Pick<MappedBasaltModel, "status" | "asleep">): number {
   if (model.asleep || model.status === "asleep") return 2;
   switch (model.status) {
     case "loaded":
@@ -482,6 +485,14 @@ function providerModelStateRank(model: MappedBasaltModel): number {
   }
 }
 
+/** Stable comparator: equal states keep the server's original order. */
+export function compareModelsByState(
+  a: Pick<MappedBasaltModel, "status" | "asleep">,
+  b: Pick<MappedBasaltModel, "status" | "asleep">,
+): number {
+  return modelStateRank(a) - modelStateRank(b);
+}
+
 export function buildProviderConfig(
   server: BasaltServerConfig,
   mapped: MappedBasaltModel[],
@@ -492,12 +503,9 @@ export function buildProviderConfig(
   const hasApiKey = Boolean(server.apiKey?.trim());
   // Keep the server's order within each state while surfacing ready models
   // first in Pi's /model selector.
-  const orderedModels = mapped
-    .map((model, index) => ({ model, index }))
-    .sort((a, b) =>
-      providerModelStateRank(a.model) - providerModelStateRank(b.model) ||
-      a.index - b.index)
-    .map(({ model }) => model.config);
+  const orderedModels = [...mapped]
+    .sort(compareModelsByState)
+    .map((model) => model.config);
 
   return {
     name: formatProviderId(server.name),

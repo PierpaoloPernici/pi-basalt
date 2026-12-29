@@ -623,9 +623,9 @@ describe("formatServerList", () => {
       [
         "[gpu] http://gpu.local:8080 — ok (12ms, api=openai-responses)",
         "  ● lora-1   64K/16K  loaded    text,img,vid (off)  efforts=[l·h]  parent=base-qwen  run=1 queue=3",
+        "  ◐ booting  32K/16K  starting  text                no-reasoning",
         "  ☾ sleepy   32K/16K  asleep    text                no-reasoning",
         "  ○ cold     32K/16K  unloaded  text                no-reasoning",
-        "  ◐ booting  32K/16K  starting  text                no-reasoning",
         "  skipped (failed):",
         "  ✕ broken-1 (OOM)",
         "  ✕ broken-2",
@@ -666,6 +666,34 @@ describe("formatServerList", () => {
     assert.equal(textIndex[0], textIndex[1]);
     assert.equal(reasoningIndex[0], reasoningIndex[1]);
   });
+
+  it("orders rows by state while preserving server order within a state", () => {
+    const state = makeState([{
+      server: makeServer({ name: "gpu" }),
+      ok: true,
+      latencyMs: 3,
+      models: [
+        makeModel({ status: "unloaded", raw: { id: "cold-1" } }),
+        makeModel({ status: "loaded", asleep: true, raw: { id: "nap" } }),
+        makeModel({ status: "starting", raw: { id: "start" } }),
+        makeModel({ status: "loaded", raw: { id: "hot-1" } }),
+        makeModel({ status: "loading", raw: { id: "load" } }),
+        makeModel({ status: "loaded", raw: { id: "hot-2" } }),
+        makeModel({ status: "unloaded", raw: { id: "cold-2" } }),
+      ],
+      skippedFailed: [],
+      hasStarting: true,
+      registeredCount: 7,
+      syncedAt: Date.now(),
+    }]);
+    const rows = formatServerList(state)
+      .split("\n")
+      .filter((row) => /^  [●○◐☾?] /.test(row));
+    const ids = rows.map((row) => row.match(/^\s*[●○◐☾?]\s+(\S+)/)?.[1]);
+    assert.deepEqual(ids, [
+      "hot-1", "hot-2", "start", "load", "nap", "cold-1", "cold-2",
+    ]);
+  });
 });
 
 describe("formatServerList colors", () => {
@@ -694,14 +722,16 @@ describe("formatServerList colors", () => {
     assert.equal(plain.includes("\x1b["), false);
 
     const colored = formatServerList(colorState(), undefined, { colors: true });
-    // loaded green, unloaded gray, starting yellow, asleep cyan icon + dim row, failed red.
-    assert.match(colored, /\x1b\[32m● hot\x1b\[0m/);
+    // Active rows color only the status icon; inactive rows dim/gray the row.
+    assert.match(colored, /\x1b\[32m●\x1b\[0m hot/);
+    assert.equal(colored.includes("\x1b[32m● hot"), false, "model id stays neutral on active rows");
     assert.match(colored, /\x1b\[32mloaded\x1b\[0m/);
     assert.match(colored, /\x1b\[90m○ cold\x1b\[0m/);
     assert.match(colored, /\x1b\[90m32K\/16K\x1b\[0m/);
     assert.match(colored, /\x1b\[90munloaded\x1b\[0m/);
     assert.match(colored, /\x1b\[90mtext\x1b\[0m/);
-    assert.match(colored, /\x1b\[33m◐ warm\x1b\[0m/);
+    assert.match(colored, /\x1b\[33m◐\x1b\[0m warm/);
+    assert.match(colored, /\x1b\[33mstarting\x1b\[0m/);
     assert.match(colored, /\x1b\[36m☾\x1b\[0m\x1b\[2m sleepy\x1b\[0m/);
     assert.match(colored, /\x1b\[2m32K\/16K\x1b\[0m/);
     assert.match(colored, /\x1b\[2masleep\x1b\[0m/);
@@ -781,7 +811,7 @@ describe("VRAM usage bar", () => {
     assert.match(overColored.split("\n")[1], /\x1b\[31m/);
   });
 
-  it("shows a compact RAM line from hardware metrics when present", () => {
+  it("shows an aligned RAM line with percentage, dim color and width clamping", () => {
     const extras = new Map<string, ServerStatusExtras>();
     extras.set("gpu", {
       metrics: {
@@ -793,8 +823,16 @@ describe("VRAM usage bar", () => {
     });
     const output = formatServerList(stateWithNoModels(), extras);
     const lines = output.split("\n");
-    assert.equal(lines[1], "  RAM 4.0/16.0 GiB");
+    assert.equal(lines[1], "  RAM  4.0/16.0 GiB (25%)");
     assert.equal(formatServerList(stateWithNoModels()).split("\n").length, 1);
+
+    const colored = formatServerList(stateWithNoModels(), extras, { colors: true });
+    assert.equal(colored.replace(/\x1b\[[0-9;]*m/g, ""), output);
+    assert.equal(colored.split("\n")[1], "\x1b[2m  RAM  4.0/16.0 GiB (25%)\x1b[0m");
+
+    const narrow = formatServerList(stateWithNoModels(), extras, { width: 18 });
+    assert.equal(narrow.split("\n")[1], "  RAM  4.0/16.0 G…");
+    assert.ok(displayWidth(narrow.split("\n")[1]) <= 18);
   });
 
   it("picks the color from the unrounded percentage at the 60% boundary", () => {
@@ -894,7 +932,9 @@ describe("narrow terminal layout", () => {
       assert.ok(displayWidth(line) <= 78, `line exceeds 78: ${displayWidth(line)} cols: ${line}`);
     }
     // Long id truncated with an ellipsis, core columns stay aligned.
-    assert.match(lines[1], /Inkling 2 Mini/);
+    const inklingLine = lines.find((line) => line.includes("Inkling"));
+    assert.ok(inklingLine);
+    assert.match(inklingLine, /Inkling 2 Mini/);
     const museLine = lines.find((line) => line.includes("Muse Glimmer"));
     assert.ok(museLine);
     assert.match(museLine, /…/);
@@ -1235,9 +1275,9 @@ describe("formatServerList with metrics extras", () => {
     ]);
     const output = formatServerList(state);
     const lines = output.split("\n");
-    assert.equal(lines[1], "  ○ cold-model   32K/16K  unloaded  text  no-reasoning  parked=2048MiB");
-    assert.equal(lines[2], "  ● hot-model    32K/16K  loaded    text  no-reasoning  run=1 queue=0");
-    assert.equal(lines[3], "  ● plain-model  32K/16K  loaded    text  no-reasoning");
+    assert.equal(lines[1], "  ● hot-model    32K/16K  loaded    text  no-reasoning  run=1 queue=0");
+    assert.equal(lines[2], "  ● plain-model  32K/16K  loaded    text  no-reasoning");
+    assert.equal(lines[3], "  ○ cold-model   32K/16K  unloaded  text  no-reasoning  parked=2048MiB");
   });
 
   it("omits parked=0MiB from model extras", () => {
@@ -1315,6 +1355,34 @@ describe("formatModelCatalog", () => {
         "  ○ cold            32K/16K  text",
       ].join("\n"),
     );
+  });
+
+  it("orders catalog rows by state while preserving server order within a state", () => {
+    const state = makeState([{
+      server: makeServer({ name: "gpu" }),
+      ok: true,
+      latencyMs: 3,
+      models: [
+        makeModel({ status: "unloaded", raw: { id: "cold-1" } }),
+        makeModel({ status: "loaded", asleep: true, raw: { id: "nap" } }),
+        makeModel({ status: "starting", raw: { id: "start" } }),
+        makeModel({ status: "loaded", raw: { id: "hot-1" } }),
+        makeModel({ status: "loading", raw: { id: "load" } }),
+        makeModel({ status: "loaded", raw: { id: "hot-2" } }),
+        makeModel({ status: "unloaded", raw: { id: "cold-2" } }),
+      ],
+      skippedFailed: [],
+      hasStarting: true,
+      registeredCount: 7,
+      syncedAt: Date.now(),
+    }]);
+    const ids = formatModelCatalog(state)
+      .split("\n")
+      .slice(1)
+      .map((row) => row.match(/^\s*[●○◐☾?]\s+(\S+)/)?.[1]);
+    assert.deepEqual(ids, [
+      "hot-1", "hot-2", "start", "load", "nap", "cold-1", "cold-2",
+    ]);
   });
 
   it("omits latency, URL, protocol, status labels, reasoning, extras and skipped models", () => {

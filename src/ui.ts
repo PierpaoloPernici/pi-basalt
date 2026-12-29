@@ -1,6 +1,7 @@
 import { formatSafeBaseUrl } from "./config.ts";
 import {
   DEFAULT_API_PROTOCOL,
+  compareModelsByState,
   formatContextLabel,
   formatProviderId,
 } from "./mapper.ts";
@@ -556,6 +557,7 @@ function formatVramBar(pct: number, colors: boolean): string {
  */
 function formatRamLine(
   extras: ServerStatusExtras,
+  colors = false,
   width?: number,
 ): string | undefined {
   if (extras.metrics === undefined) return undefined;
@@ -566,10 +568,12 @@ function formatRamLine(
     if (used === undefined || used < 0 || total === undefined || total <= 0) {
       return undefined;
     }
-    return clampPlain(
-      `  RAM ${formatBytesGib(used)}/${formatBytesGib(total)} GiB`,
+    const shownPct = Math.max(0, Math.round((used / total) * 100));
+    const line = clampPlain(
+      `  RAM  ${formatBytesGib(used)}/${formatBytesGib(total)} GiB (${shownPct}%)`,
       width,
     );
+    return paint(line, COLOR_DIM, colors);
   } catch {
     return undefined;
   }
@@ -825,7 +829,11 @@ function rowIconColor(model: MappedBasaltModel): string {
   return modelStateColor(model);
 }
 
-/** Icon + id cell, splitting the asleep icon from its dimmed id text. */
+/**
+ * Icon + id cell: active rows color only the status icon and keep the model
+ * id neutral; asleep rows keep the cyan icon over dimmed id text; unloaded
+ * rows stay gray. Plain `text` always matches the segments' concatenation.
+ */
 function buildIconIdCell(row: ListRow, idText: string, padTo: number): ListCell {
   const text = idText.length > 0 ? `${row.icon} ${idText}` : row.icon;
   const dim = rowDimColor(row.model);
@@ -838,7 +846,16 @@ function buildIconIdCell(row: ListRow, idText: string, padTo: number): ListCell 
       : [{ text: row.icon, color: rowIconColor(row.model) }];
     return { text, padTo, segments };
   }
-  return { text, padTo, color: dim ?? modelStateColor(row.model) };
+  if (dim === COLOR_GRAY) {
+    return { text, padTo, color: dim };
+  }
+  const segments = idText.length > 0
+    ? [
+        { text: row.icon, color: rowIconColor(row.model) },
+        { text: ` ${idText}` },
+      ]
+    : [{ text: row.icon, color: rowIconColor(row.model) }];
+  return { text, padTo, segments };
 }
 
 function modelExtras(model: MappedBasaltModel): string[] {
@@ -1049,15 +1066,16 @@ export function formatServerList(
       if (vramLine !== undefined) {
         lines.push(vramLine);
       }
-      const ramLine = formatRamLine(serverExtras, width);
+      const ramLine = formatRamLine(serverExtras, colors, width);
       if (ramLine !== undefined) {
         lines.push(ramLine);
       }
     }
 
     // Precompute aligned column widths from plain display widths so ANSI
-    // colors and wide characters never affect padding.
-    const rows = result.models.map(toListRow);
+    // colors and wide characters never affect padding. State ordering matches
+    // Pi's /model selector while preserving server order within a state.
+    const rows = [...result.models].sort(compareModelsByState).map(toListRow);
     const widths: ColumnWidths = {
       id: widthOf(rows.map((row) => row.id)),
       size: widthOf(rows.map((row) => row.size)),
@@ -1186,7 +1204,7 @@ export function formatModelCatalog(
         : `${paint(idLabel, COLOR_BOLD, colors)} · ${paint(summary, result.ok ? undefined : COLOR_RED, colors)}`,
     ];
 
-    const rows = result.models.map((model) => ({
+    const rows = [...result.models].sort(compareModelsByState).map((model) => ({
       model,
       icon: formatStatusIcon(model),
       id: sanitizeText(model.config.id),
