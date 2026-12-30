@@ -778,6 +778,14 @@ describe("readConfigFile validation", () => {
       for (const enabled of ["yes", 1, null]) {
         assert.throws(() => read({ enabled }), /enabled must be a boolean/);
       }
+      for (const field of ["includeUnloaded", "includeVideoModality"] as const) {
+        for (const value of ["false", 1, null]) {
+          assert.throws(
+            () => read({ [field]: value }),
+            new RegExp(`${field} must be a boolean`),
+          );
+        }
+      }
       for (const modelOverrides of [
         "nope",
         ["x"],

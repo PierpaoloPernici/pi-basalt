@@ -474,6 +474,13 @@ export function readConfigFile(
         `Invalid Basalt config file (${filePath}): servers[${i}].enabled must be a boolean`,
       );
     }
+    for (const field of ["includeUnloaded", "includeVideoModality"] as const) {
+      if (server[field] !== undefined && typeof server[field] !== "boolean") {
+        throw new Error(
+          `Invalid Basalt config file (${filePath}): servers[${i}].${field} must be a boolean`,
+        );
+      }
+    }
     if (Object.hasOwn(server, "modelOverrides")) {
       const overrides: unknown = server.modelOverrides;
       if (typeof overrides !== "object" || overrides === null || Array.isArray(overrides)) {
