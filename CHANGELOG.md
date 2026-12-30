@@ -11,6 +11,7 @@
 - Pass the resolved environment to `!command` secret execution so custom `env` callers and the per-env command cache use the same variables.
 - Cancel active load monitors when a server is removed, disabled, repointed to another URL or pruned by a full refresh (`/basalt remove`, `/basalt edit`, `/basalt refresh` and mid-control configuration changes), so progress status cannot linger for a server that is gone.
 - Validate `includeUnloaded` and `includeVideoModality` as booleans when reading Basalt config files, rejecting mistyped values instead of silently ignoring them.
+- Redact literal `headers` values in addition to the API key when reporting model control and post-control refresh errors.
 
 ## [0.6.0] - 2026-12-29
 

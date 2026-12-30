@@ -19,7 +19,7 @@ import {
   upsertServer,
 } from "./config.ts";
 import { formatProviderId, mapBasaltModelForDetails } from "./mapper.ts";
-import { redactSecrets, sanitizeText } from "./sanitize.ts";
+import { collectSecrets, redactSecrets, sanitizeText } from "./sanitize.ts";
 import {
   forgetServerState,
   recordSyncFailure,
@@ -152,6 +152,15 @@ function scrubSecret(message: string, secret: string | undefined): string {
     return message;
   }
   return redactSecrets(message, [trimmed]);
+}
+
+function scrubServerSecrets(
+  message: string,
+  server: Pick<BasaltServerConfig, "apiKey" | "headers">,
+): string {
+  const secrets = collectSecrets(server.apiKey, server.headers)
+    .filter((secret) => !isSecretReference(secret));
+  return secrets.length > 0 ? redactSecrets(message, secrets) : message;
 }
 
 function errorMessage(err: unknown): string {
@@ -2188,9 +2197,9 @@ async function refreshAfterModelControl(
   }
 
   if (!refreshed.ok) {
-    const safeError = scrubSecret(
+    const safeError = scrubServerSecrets(
       refreshed.error ?? "unknown error",
-      target.server.apiKey,
+      target.server,
     );
     notify(ctx,
       `${past} ${controlTarget}, but refresh failed: ${safeError}`,
@@ -2263,9 +2272,9 @@ async function handleModelControl(
       await wakeModel(target.server, target.modelId, requestOptions);
     }
   } catch (err) {
-    const baseError = scrubSecret(errorMessage(err), target.server.apiKey);
+    const baseError = scrubServerSecrets(errorMessage(err), target.server);
     const detail = err instanceof BasaltClientError && err.detail
-      ? scrubSecret(err.detail, target.server.apiKey)
+      ? scrubServerSecrets(err.detail, target.server)
       : undefined;
     const safeError = detail ? `${baseError}: ${detail}` : baseError;
     notify(ctx,
