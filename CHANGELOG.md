@@ -4,8 +4,8 @@
 
 ### Fixed
 
-- Offer only the thinking levels advertised by Basalt instead of filling unsupported levels with duplicates. Preserve `max` and map Pi's `off` to Basalt's `none` when advertised.
-- When `/basalt refresh` removes the active session's thinking level, let Pi select a supported level without changing the global default.
+- Offer only the thinking levels advertised by Basalt instead of filling unsupported levels with duplicates. Preserve `max` and map Pi's `off` to Basalt's `none` when advertised. (thanks to @carabila)
+- When `/basalt refresh` removes the active session's thinking level, let Pi select a supported level without changing the global default. (thanks to @carabila)
 - Read the active thinking level through `pi.getThinkingLevel()` during refresh reconciliation, falling back to `ctx.thinkingLevel`, so hosts that only populate the API method keep the session level in sync.
 - Show forced reasoning (`modelOverrides.<id>.reasoning: true`) without advertised effort levels as `enabled` in `/basalt info` and `reasoning` in compact lists/`/basalt status` instead of `no-reasoning`.
 - Pass the resolved environment to `!command` secret execution so custom `env` callers and the per-env command cache use the same variables.

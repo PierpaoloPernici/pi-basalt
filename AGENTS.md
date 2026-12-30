@@ -15,7 +15,7 @@ Project conventions and release rules for `pi-basalt`.
 ## Documentation & Repository Hygiene
 
 - Write all documentation (`README.md`, `AGENTS.md`), code comments, commit messages, and UI strings in **English**.
-- Record user-facing changes under `## [Unreleased]` in the root `CHANGELOG.md` as you work. Keep releases newest first and use Pi-compatible headings such as `## [1.2.0] - 2026-01-01`.
+- Record user-facing changes under `## [Unreleased]` in the root `CHANGELOG.md` as you work. Keep releases newest first and use Pi-compatible headings such as `## [1.2.0] - 2026-01-01`. When an entry comes from a merged PR authored by someone other than the maintainer, credit the PR author in the entry as `(thanks to @github-handle)`.
 - License is **MIT + NO CLAUDE License (MITNC-1.0)** (`LICENSE`, `LicenseRef-MITNC-1.0`).
 - Keep `PLAN.md` ignored (`.gitignore`) and untracked.
 - Keep all 3 brand assets in `assets/` (`pi-basalt-banner.png`, `pi-basalt-banner.svg`, `pi-basalt-logo.svg`). `README.md` and the npm package (`package.json` `files`) use `assets/pi-basalt-banner.png`.
