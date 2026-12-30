@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Extend the passive readiness idle grace period to 30 seconds before warning, and keep passive observation active while Basalt reports `loading` or `starting` (#2).
+
 ## [0.6.1] - 2026-12-30
 
 ### Fixed

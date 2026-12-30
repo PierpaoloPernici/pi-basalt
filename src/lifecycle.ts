@@ -27,10 +27,16 @@ interface LifecycleOptions {
    * unset; progress is throttled to at most one notification every 5s.
    */
   progressThrottleMs?: number;
+  /**
+   * Internal/test tuning only: maximum time in milliseconds a passive watch
+   * stays in the idle (unloaded/asleep) state before stopping and warning.
+   * Production callers should leave this unset (defaults to 30s).
+   */
+  passiveIdleTimeoutMs?: number;
 }
 
-/** Passive watch jobs stop after this many consecutive idle polls. */
-const MAX_IDLE_POLLS = 5;
+/** Passive watch jobs stop after this long in an idle (unloaded/asleep) state. */
+const DEFAULT_PASSIVE_IDLE_TIMEOUT_MS = 30_000;
 
 /** Readiness poll backoff cap: 500ms -> 1s -> 2s, never beyond this. */
 const MAX_POLL_INTERVAL_MS = 2000;
@@ -69,7 +75,7 @@ function healthProgressPercent(health: BasaltHealthResponse): number | null {
   return null;
 }
 
-type LoadPhase = "loading" | "ready" | "failed" | "unknown";
+type LoadPhase = "idle" | "loading" | "ready" | "failed" | "unknown";
 
 /**
  * Sanitizes a server-supplied reason so it can never fake extra lines or
@@ -103,7 +109,10 @@ function statusOf(
   if (!row) return { phase: "unknown" };
   if (row.status?.value === "failed") return { phase: "failed", error: row.status.error };
   if (!row.asleep && (row.status?.value ?? "loaded") === "loaded") return { phase: "ready" };
-  return { phase: "loading" };
+  if (row.status?.value === "loading" || row.status?.value === "starting") {
+    return { phase: "loading" };
+  }
+  return { phase: "idle" };
 }
 
 export function createLifecycle(
@@ -234,7 +243,8 @@ export function createLifecycle(
       // Adaptive readiness polling: start short, back off toward the 2s cap,
       // always clamped to the remaining loadTimeoutMs budget.
       let pollDelay = options.pollIntervalMs ?? 500;
-      let idlePolls = 0;
+      const passiveIdleTimeoutMs = options.passiveIdleTimeoutMs ?? DEFAULT_PASSIVE_IDLE_TIMEOUT_MS;
+      let idleSince: number | null = explicit ? null : started;
       while (active() && !expired()) {
         if (refresh) {
           const latest = state.results.get(name)?.server ?? server;
@@ -272,23 +282,41 @@ export function createLifecycle(
           refresh = false;
           continue;
         }
+        const waitRemaining = timeoutMs - elapsed();
+        let waitMs = Math.min(pollDelay, waitRemaining);
+        let finalIdlePoll = false;
+        if (!explicit && idleSince !== null) {
+          const idleRemaining = passiveIdleTimeoutMs - (performance.now() - idleSince);
+          if (idleRemaining <= 0) break;
+          if (idleRemaining <= pollDelay) {
+            waitMs = Math.min(waitMs, idleRemaining);
+            finalIdlePoll = true;
+          }
+        }
         // Keep the readiness wait referenced: an awaited load must not let a
         // headless process exit while its poll timer is still pending.
-        await delay(Math.min(pollDelay, timeoutMs - elapsed()), undefined, { signal: requestSignal });
+        await delay(Math.max(0, waitMs), undefined, { signal: requestSignal });
         if (!active() || expired()) break;
         const { models } = await fetchModels(server, request);
         const phase = statusOf(models, base, id).phase;
-        if (phase !== "loading") {
+        if (phase === "ready" || phase === "failed" || phase === "unknown") {
           // Transition seen: refresh the server state on the next pass.
-          idlePolls = 0;
+          idleSince = null;
           refresh = true;
         } else if (!explicit) {
-          // Passive observation must not burn the whole readiness deadline on
-          // a model that never wakes up: stop after a bounded run of idle
-          // polls and warn once below. Explicit loads keep polling until
-          // ready, failed or the deadline.
-          idlePolls += 1;
-          if (idlePolls >= MAX_IDLE_POLLS) break;
+          if (phase === "loading") {
+            // The server reports active loading or starting: keep passive
+            // observation alive without probing /health until ready, failed,
+            // or loadTimeoutMs expires.
+            idleSince = null;
+          } else {
+            // Passive observation must not burn the whole readiness deadline on
+            // a model that never wakes up: stop after the idle grace period and
+            // warn once below. Explicit loads keep polling until ready, failed
+            // or the deadline.
+            idleSince ??= performance.now();
+            if (finalIdlePoll || performance.now() - idleSince >= passiveIdleTimeoutMs) break;
+          }
         } else {
           // Explicit loads report weight-loading progress from /health while
           // the model is still loading. The probe is fire-and-forget: readiness

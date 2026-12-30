@@ -14,6 +14,7 @@ async function setup(
   options: {
     pollIntervalMs?: number;
     progressThrottleMs?: number;
+    passiveIdleTimeoutMs?: number;
     server?: Partial<BasaltServerConfig>;
     /** Provide a recording ui.setStatus so in-place progress can be asserted. */
     withStatus?: boolean;
@@ -53,6 +54,7 @@ async function setup(
     fetchImpl,
     pollIntervalMs: options.pollIntervalMs,
     progressThrottleMs: options.progressThrottleMs,
+    passiveIdleTimeoutMs: options.passiveIdleTimeoutMs,
   });
   return { lifecycle, state, server, ctx, notices, statusUpdates };
 }
@@ -637,7 +639,7 @@ describe("model lifecycle", () => {
     assert.equal(notices.some((n) => n.includes("%")), false, "no progress after Ready");
   });
 
-  it("stops passive observation after bounded idle polls and warns once", async () => {
+  it("stops passive observation after the idle grace period and warns once", async () => {
     let polls = 0;
     const pollTimes: number[] = [];
     const { lifecycle, server, ctx, notices } = await setup(async (_, init) => {
@@ -645,17 +647,19 @@ describe("model lifecycle", () => {
       polls += 1;
       pollTimes.push(performance.now());
       return models("unloaded");
-    }, { pollIntervalMs: 5 });
+    }, { pollIntervalMs: 5, passiveIdleTimeoutMs: 90 });
+    const started = performance.now();
     lifecycle.watch(server, "base", ctx);
-    for (let i = 0; i < 100 && polls < 5; i++) await delay(10);
-    // Give the bounded run of idle polls time to finish and warn.
-    for (let i = 0; i < 50 && notices.length < 2; i++) await delay(10);
-    assert.equal(polls, 5);
-    // Passive polls are one GET per iteration: delays back off 5 -> 10 -> 20
-    // -> 40ms before the idle cap stops the job.
+    for (let i = 0; i < 100 && notices.length < 2; i++) await delay(10);
+    const elapsedMs = performance.now() - started;
+    assert.ok(polls >= 3, `expected at least 3 polls before idle timeout, got ${polls}`);
+    assert.ok(elapsedMs < 500, `expected passive watch to stop promptly, took ${elapsedMs.toFixed(0)}ms`);
+    // Passive polls are one GET per iteration: unclamped delays back off
+    // monotonically (5 -> 10 -> 20 -> ...) before the idle timeout clamps the
+    // final wait and stops the job.
     const intervals = pollTimes.slice(1).map((t, i) => t - pollTimes[i]);
-    assert.ok(intervals.length === 4, `expected 4 poll intervals, got ${intervals.length}`);
-    for (let i = 1; i < intervals.length; i++) {
+    assert.ok(intervals.length >= 3, `expected at least 3 poll intervals, got ${intervals.length}`);
+    for (let i = 1; i < intervals.length - 1; i++) {
       assert.ok(intervals[i] >= intervals[i - 1] - 4,
         `poll delays must not shrink: ${intervals.map((n) => n.toFixed(1)).join(", ")}`);
     }
@@ -665,15 +669,42 @@ describe("model lifecycle", () => {
     assert.equal(lifecycle.isRunning(server, "base"), false);
   });
 
+  it("keeps passive observation active past the idle timeout while loading or starting", async () => {
+    let polls = 0;
+    let healthRequests = 0;
+    let startedAt = 0;
+    const { lifecycle, server, ctx, notices } = await setup(async (url, init) => {
+      if (init?.method === "POST") throw new Error("passive watch must not POST");
+      if (String(url).includes("/health")) {
+        healthRequests += 1;
+        return Response.json({ percent: 50 });
+      }
+      polls += 1;
+      if (polls === 1) return models("starting");
+      if (polls < 5 || performance.now() - startedAt < 80) return models("loading");
+      return models("loaded");
+    }, { pollIntervalMs: 5, passiveIdleTimeoutMs: 40 });
+    startedAt = performance.now();
+    lifecycle.watch(server, "base", ctx);
+    for (let i = 0; i < 100 && notices.length < 2; i++) await delay(10);
+    assert.equal(healthRequests, 0);
+    assert.ok(polls >= 5, `expected polling past idle timeout, got ${polls} polls`);
+    assert.equal(notices.length, 2);
+    assert.match(notices[0], /Loading/);
+    assert.match(notices[1], /Ready in \d+\.\ds/);
+    assert.equal(notices.some((n) => n.includes("Could not confirm readiness")), false);
+    assert.equal(lifecycle.isRunning(server, "base"), false);
+  });
+
   it("keeps polling explicit loads past the passive idle limit until the deadline", async () => {
     let polls = 0;
     const { lifecycle, server, ctx, notices } = await setup(async (_, init) => {
       if (init?.method === "POST") return Response.json({ status: "loaded" });
       polls += 1;
       return models("unloaded");
-    }, { pollIntervalMs: 5, server: { timeoutMs: 5000, loadTimeoutMs: 400 } });
+    }, { pollIntervalMs: 5, passiveIdleTimeoutMs: 40, server: { timeoutMs: 5000, loadTimeoutMs: 250 } });
     await lifecycle.load(server, "base", ctx);
-    // More polls than the passive idle cap: explicit loads only stop at the
+    // More polls than the passive idle timeout: explicit loads only stop at the
     // readiness deadline (one POST + initial refresh + repeated polls).
     assert.ok(polls >= 6, `expected explicit load to keep polling, got ${polls}`);
     assert.equal(notices.length, 2);
