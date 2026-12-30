@@ -34,7 +34,7 @@ Pi. It ships with **zero runtime dependencies** (Node.js built-ins only).
   (`!command`) or literals. Resolved values stay in memory, `!command` output is briefly cached
   per environment, and neither resolved nor literal secrets are printed by `/basalt list`,
   prompts, notifications or error messages.
-- Discovery errors and load failure details redact API keys and header values resolved for the request.
+- Discovery, model control and load failure details redact API keys and header values resolved for the request.
 
 ### Network
 
@@ -50,8 +50,9 @@ Pi. It ships with **zero runtime dependencies** (Node.js built-ins only).
 ### Configuration
 
 - Config files are validated on load: server names (no control characters), `baseUrl`, `webUrl`, `api`,
-  credential types, numeric limits, `loadTimeoutMs`, `loadOnSelect`, `enabled` and
-  `modelOverrides`. Unknown top-level keys are preserved and unknown server fields are kept.
+  credential types, numeric limits, `loadTimeoutMs`, `loadOnSelect`, `enabled`,
+  `includeUnloaded`, `includeVideoModality` and `modelOverrides`. Unknown top-level keys are
+  preserved and unknown server fields are kept.
 - Registered-provider signatures in runtime state store only a salted scrypt digest of the last
   registered provider configuration, so no extra copy of resolved credentials is kept there.
   Discovered server results still hold the configured server entry (including any configured

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-30
+
 ### Fixed
 
 - Offer only the thinking levels advertised by Basalt instead of filling unsupported levels with duplicates. Preserve `max` and map Pi's `off` to Basalt's `none` when advertised. (thanks to @carabila)
@@ -189,7 +191,8 @@
 - Pi discovers Basalt models automatically and shows their capabilities in `/model`.
 - Use `/basalt` to manage servers, browse models, switch models, and load or unload them.
 
-[Unreleased]: https://github.com/PierpaoloPernici/pi-basalt/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/PierpaoloPernici/pi-basalt/compare/v0.6.1...HEAD
+[0.6.1]: https://github.com/PierpaoloPernici/pi-basalt/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/PierpaoloPernici/pi-basalt/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/PierpaoloPernici/pi-basalt/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/PierpaoloPernici/pi-basalt/compare/v0.4.2...v0.5.0
