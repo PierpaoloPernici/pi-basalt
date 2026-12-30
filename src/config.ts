@@ -200,6 +200,8 @@ export function resolveSecretValue(
     return undefined;
   }
 
+  const sourceEnv = env ?? process.env;
+
   if (trimmed.startsWith("!")) {
     const command = trimmed.slice(1).trim();
     if (!command) {
@@ -211,6 +213,7 @@ export function resolveSecretValue(
         encoding: "utf8",
         timeout: SECRET_COMMAND_TIMEOUT_MS,
         stdio: ["ignore", "pipe", "pipe"],
+        env: sourceEnv,
       });
       const resolved = output.trim();
       return resolved.length > 0 ? resolved : undefined;
@@ -219,7 +222,7 @@ export function resolveSecretValue(
     }
   }
 
-  return resolveSecretLiteral(trimmed, env ?? process.env);
+  return resolveSecretLiteral(trimmed, sourceEnv);
 }
 
 const SECRET_COMMAND_TIMEOUT_MS = 5000;
@@ -272,13 +275,17 @@ function cacheSecretCommandValue(
   }
 }
 
-function execSecretCommand(command: string): Promise<string> {
+function execSecretCommand(
+  command: string,
+  env: NodeJS.ProcessEnv,
+): Promise<string> {
   return new Promise<string>((resolve, reject) => {
     exec(
       command,
       {
         encoding: "utf8",
         timeout: SECRET_COMMAND_TIMEOUT_MS,
+        env,
       },
       (err: Error | null, stdout: string) => {
         if (err) {
@@ -328,7 +335,7 @@ export async function resolveSecretValueAsync(
 
   let output: string;
   try {
-    output = await execSecretCommand(command);
+    output = await execSecretCommand(command, sourceEnv);
   } catch {
     throw new Error("Failed to resolve secret from command");
   }

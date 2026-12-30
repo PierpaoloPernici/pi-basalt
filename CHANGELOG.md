@@ -8,6 +8,7 @@
 - When `/basalt refresh` removes the active session's thinking level, let Pi select a supported level without changing the global default.
 - Read the active thinking level through `pi.getThinkingLevel()` during refresh reconciliation, falling back to `ctx.thinkingLevel`, so hosts that only populate the API method keep the session level in sync.
 - Show forced reasoning (`modelOverrides.<id>.reasoning: true`) without advertised effort levels as `enabled` in `/basalt info` and `reasoning` in compact lists/`/basalt status` instead of `no-reasoning`.
+- Pass the resolved environment to `!command` secret execution so custom `env` callers and the per-env command cache use the same variables.
 
 ## [0.6.0] - 2026-12-29
 

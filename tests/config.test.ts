@@ -226,6 +226,17 @@ describe("resolveSecretValue", () => {
     assert.equal(empty, undefined);
   });
 
+  it("passes the provided env object to !command execution", () => {
+    assert.equal(
+      resolveSecretValue("!printf %s \"$BASALT_CMD_KEY\"", { BASALT_CMD_KEY: "sync-env" }),
+      "sync-env",
+    );
+    assert.equal(
+      resolveSecretValue("!printf %s \"${BASALT_CMD_KEY:-missing}\"", {}),
+      "missing",
+    );
+  });
+
   it("throws a clean error without leaking secrets when !command fails", () => {
     const secret = "super-secret-token-value";
     assert.throws(
@@ -272,6 +283,23 @@ describe("resolveSecretValueAsync", () => {
     } finally {
       clearInterval(timer);
     }
+  });
+
+  it("passes the provided env object to !command execution and caches per env", async () => {
+    const envA = { BASALT_CMD_KEY: "async-env-a" };
+    const envB = { BASALT_CMD_KEY: "async-env-b" };
+    assert.equal(
+      await resolveSecretValueAsync("!printf %s \"$BASALT_CMD_KEY\"", envA),
+      "async-env-a",
+    );
+    assert.equal(
+      await resolveSecretValueAsync("!printf %s \"$BASALT_CMD_KEY\"", envB),
+      "async-env-b",
+    );
+    assert.equal(
+      await resolveSecretValueAsync("!printf %s \"${BASALT_CMD_KEY:-missing}\"", {}),
+      "missing",
+    );
   });
 
   it("throws secret-free errors for empty or failing commands", async () => {
