@@ -53,6 +53,9 @@ Pi. It ships with **zero runtime dependencies** (Node.js built-ins only).
   credential types, numeric limits, `loadTimeoutMs`, `loadOnSelect`, `enabled`,
   `includeUnloaded`, `includeVideoModality` and `modelOverrides`. Unknown top-level keys are
   preserved and unknown server fields are kept.
+- Model cache files in `~/.pi/agent/basalt-cache/` use mode `0600` and contain model metadata
+  and a configuration digest. Entries older than 24 hours are ignored. Credential references
+  are compared by their configured text, without resolving them during cache lookup.
 - Registered-provider signatures in runtime state store only a salted scrypt digest of the last
   registered provider configuration, so no extra copy of resolved credentials is kept there.
   Discovered server results still hold the configured server entry (including any configured

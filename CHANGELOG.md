@@ -2,8 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Restore model catalogs from a private local cache for up to 24 hours, label provisional models as `? cached` and refresh them in the background. `/basalt remove` also deletes the server’s cached catalog.
+- Add top-level `startupBudgetMs` setting in `basalt.json` (and `schema/basalt.schema.json`) to configure how long Pi waits for servers without cached models, overridable via `PI_BASALT_STARTUP_MS` (including `full`/`infinite` to wait for completion).
+
 ### Changed
 
+- Skip the network wait for cached servers and limit the default startup wait for all other servers to `300` ms.
 - Extend the passive readiness idle grace period to 30 seconds before warning, and keep passive observation active while Basalt reports `loading` or `starting` (#2).
 
 ## [0.6.1] - 2026-12-30

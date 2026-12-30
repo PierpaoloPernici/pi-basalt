@@ -1,3 +1,6 @@
+import { readModelCache, removeModelCache, writeModelCache } from "./src/cache.ts";
+import { buildProviderConfig, formatProviderId, mapBasaltModels } from "./src/mapper.ts";
+import { loadConfig, resolveStartupBudgetMs } from "./src/config.ts";
 import { formatSyncFailure, notify } from "./src/ui.ts";
 import { registerBasaltCommand } from "./src/register.ts";
 import { createLifecycle } from "./src/lifecycle.ts";
@@ -25,7 +28,57 @@ export default async function basaltExtension(
   });
 
   let startupError: string | undefined;
-  const discovery = syncAllServers(pi, state, { signal: shutdown.signal }).catch((err) => {
+  state.saveModels = writeModelCache;
+  state.removeModels = removeModelCache;
+  let config;
+  try {
+    config = loadConfig();
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    pi.on("session_start", (_, ctx) => {
+      notify(ctx, `Startup sync failed: ${message}. Run /basalt refresh to retry.`, "warning");
+    });
+    return;
+  }
+
+  const budgetMs = resolveStartupBudgetMs(process.env.PI_BASALT_STARTUP_MS, config.startupBudgetMs);
+  const pending = new Set<string>();
+  for (const server of config.servers) {
+    if (server.enabled === false || budgetMs === null) continue;
+    pending.add(server.name);
+    const rows = readModelCache(server);
+    if (!rows?.length) continue;
+    // Keep provisional models out of live status and lifecycle decisions.
+    const { mapped } = mapBasaltModels(rows.map(row => ({
+      ...row, status: { value: "cached" },
+    })), server);
+    if (!mapped.length) continue;
+    for (const model of mapped) {
+      if (server.modelOverrides?.[model.config.id]?.name) {
+        model.config.name = `? cached · ${model.config.name}`;
+      }
+    }
+    const id = formatProviderId(server.name);
+    try {
+      pi.registerProvider(id, buildProviderConfig(server, mapped));
+      state.registeredProviders.add(id);
+      pending.delete(server.name);
+    } catch {
+      // Retry with fresh metadata during discovery.
+    }
+  }
+
+  // Give uncached servers the first available discovery slots.
+  config.servers.sort((a, b) => Number(pending.has(b.name)) - Number(pending.has(a.name)));
+  let ready!: () => void;
+  const coldServersDone = new Promise<void>((resolve) => { ready = resolve; });
+  const discovery = syncAllServers(pi, state, {
+    config,
+    signal: shutdown.signal,
+    onSettled(name) {
+      if (pending.delete(name) && !pending.size) ready();
+    },
+  }).catch((err) => {
     startupError = err instanceof Error ? err.message : String(err);
   });
 
@@ -48,17 +101,15 @@ export default async function basaltExtension(
     });
   });
 
-  // By default Pi needs all providers before resolving the requested model.
-  const budget = process.env.PI_BASALT_STARTUP_MS?.trim();
-  if (!budget || !/^\d+$/.test(budget) || Number(budget) > 2_147_483_647) {
+  if (budgetMs === null) {
     await discovery;
-  } else if (Number(budget) > 0) {
+  } else if (pending.size && budgetMs > 0) {
     let timer: NodeJS.Timeout | undefined;
     const deadline = new Promise<void>((resolve) => {
-      timer = setTimeout(resolve, Number(budget));
+      timer = setTimeout(resolve, budgetMs);
     });
     try {
-      await Promise.race([discovery, deadline]);
+      await Promise.race([discovery, coldServersDone, deadline]);
     } finally {
       clearTimeout(timer);
     }

@@ -19,15 +19,28 @@ test("startup discovery", async (t) => {
   process.env = { ...env, HOME: dir, USERPROFILE: dir };
   t.mock.method(os, "homedir", () => dir);
   mkdirSync(".pi/agent", { recursive: true });
-  writeFileSync(".pi/agent/basalt.json", JSON.stringify({
-    servers: [{ name: "test", baseUrl: "http://localhost:9000" }],
-  }));
+  const configPath = ".pi/agent/basalt.json";
+  const writeConfig = (extra?: Record<string, unknown>) => {
+    rmSync(".pi/agent/basalt-cache", { recursive: true, force: true });
+    writeFileSync(configPath, JSON.stringify({
+      ...extra,
+      servers: [{ name: "test", baseUrl: "http://localhost:9000" }],
+    }));
+  };
+  writeConfig();
   const { default: extension } = await import("../index.ts");
 
-  for (const budget of [undefined, "0", "10", "invalid"]) {
-    await t.test(`budget ${budget}`, async (sub) => {
-      if (budget === undefined) delete process.env.PI_BASALT_STARTUP_MS;
-      else process.env.PI_BASALT_STARTUP_MS = budget;
+  for (const scenario of [
+    { name: "default (300ms budget)", budget: undefined, expectImmediate: false, expectBounded: true },
+    { name: "budget 0", budget: "0", expectImmediate: true, expectBounded: true },
+    { name: "budget 10", budget: "10", expectImmediate: true, expectBounded: true },
+    { name: "budget full", budget: "full", expectImmediate: false, expectBounded: false },
+    { name: "budget invalid falls back to default", budget: "invalid", expectImmediate: false, expectBounded: true },
+  ]) {
+    await t.test(scenario.name, async (sub) => {
+      writeConfig();
+      if (scenario.budget === undefined) delete process.env.PI_BASALT_STARTUP_MS;
+      else process.env.PI_BASALT_STARTUP_MS = scenario.budget;
       let resolve!: (value: Response) => void;
       const response = new Promise<Response>((done) => { resolve = done; });
       sub.mock.method(globalThis, "fetch", () => response);
@@ -39,10 +52,20 @@ test("startup discovery", async (t) => {
         on() {},
       };
       let ready = false;
+      const startedAt = Date.now();
       const startup = extension(pi).then(() => { ready = true; });
       await setImmediate();
-      if (budget === "0" || budget === "10") await startup;
-      assert.equal(ready, budget === "0" || budget === "10");
+      if (scenario.expectImmediate) {
+        await startup;
+        assert.equal(ready, true);
+      } else if (scenario.expectBounded) {
+        assert.equal(ready, false);
+        await startup;
+        assert.equal(ready, true);
+        assert.ok(Date.now() - startedAt < 2000, "startup should unblock at the default budget");
+      } else {
+        assert.equal(ready, false);
+      }
       assert.deepEqual(providers, []);
       resolve(Response.json({ data: [{ id: "demo" }] }));
       await startup;
@@ -51,7 +74,137 @@ test("startup discovery", async (t) => {
     });
   }
 
+  for (const configBudget of [0, 10]) {
+    await t.test(`config startupBudgetMs ${configBudget}`, async (sub) => {
+      writeConfig({ startupBudgetMs: configBudget });
+      delete process.env.PI_BASALT_STARTUP_MS;
+      let resolve!: (value: Response) => void;
+      const response = new Promise<Response>((done) => { resolve = done; });
+      sub.mock.method(globalThis, "fetch", () => response);
+      const providers: string[] = [];
+      const pi: PiExtensionAPI = {
+        registerProvider(name) { providers.push(name); },
+        unregisterProvider() {},
+        registerCommand() {},
+        on() {},
+      };
+      const startup = extension(pi);
+      await startup;
+      assert.deepEqual(providers, []);
+      resolve(Response.json({ data: [{ id: "demo" }] }));
+      await setImmediate();
+      await setImmediate();
+      assert.deepEqual(providers, ["test"]);
+    });
+  }
+
+  await t.test("PI_BASALT_STARTUP_MS overrides config startupBudgetMs", async (sub) => {
+    writeConfig({ startupBudgetMs: 0 });
+    process.env.PI_BASALT_STARTUP_MS = "full";
+    let resolve!: (value: Response) => void;
+    const response = new Promise<Response>((done) => { resolve = done; });
+    sub.mock.method(globalThis, "fetch", () => response);
+    const providers: string[] = [];
+    let ready = false;
+    const startup = extension({
+      registerProvider(name) { providers.push(name); },
+      unregisterProvider() {},
+      registerCommand() {},
+      on() {},
+    }).then(() => { ready = true; });
+    await setImmediate();
+    assert.equal(ready, false);
+    resolve(Response.json({ data: [{ id: "demo" }] }));
+    await startup;
+    assert.equal(ready, true);
+    assert.deepEqual(providers, ["test"]);
+  });
+
+  await t.test("warm startup restores models before fetch and replaces them on success", async (sub) => {
+    writeConfig();
+    process.env.PI_BASALT_STARTUP_MS = "full";
+    const seen: string[] = [];
+    const pi: PiExtensionAPI = {
+      registerProvider(_, config) {
+        const model = config.models![0]!;
+        seen.push(model.id + " " + model.name);
+      },
+      unregisterProvider() {},
+      registerCommand() {},
+      on() {},
+    };
+    let respond!: (response: Response) => void;
+    const pending = new Promise<Response>(resolve => { respond = resolve; });
+    sub.mock.method(globalThis, "fetch", () => seen.length
+      ? pending
+      : Response.json({ data: [{ id: "original" }] }));
+    await extension(pi);
+    delete process.env.PI_BASALT_STARTUP_MS;
+    let ready = false;
+    const startup = extension(pi).then(() => { ready = true; });
+    await setImmediate();
+    assert.equal(ready, true);
+    assert.match(seen[1]!, /^original .*cached/);
+    respond(Response.json({ data: [{ id: "updated" }] }));
+    await startup;
+    await setImmediate();
+    assert.match(seen[2]!, /^updated ●/);
+  });
+
+  await t.test("a slow cached server does not hold up an uncached server", async (sub) => {
+    writeConfig();
+    delete process.env.PI_BASALT_STARTUP_MS;
+    const providers: string[] = [];
+    const pi: PiExtensionAPI = {
+      registerProvider(name) { providers.push(name); },
+      unregisterProvider() {},
+      registerCommand() {},
+      on() {},
+    };
+    let respond!: (value: Response) => void;
+    const slow = new Promise<Response>(resolve => { respond = resolve; });
+    const catalog = () => Response.json({ data: [{ id: "demo" }] });
+    sub.mock.method(globalThis, "fetch", async (url: string) =>
+      providers.length && String(url).includes(":9000") ? slow : catalog());
+    await extension(pi);
+    writeFileSync(configPath, JSON.stringify({ servers: [
+      { name: "test", baseUrl: "http://localhost:9000" },
+      { name: "other", baseUrl: "http://localhost:9001" },
+    ] }));
+    let ready = false;
+    const startup = extension(pi).then(() => { ready = true; });
+    await setImmediate();
+    assert.equal(ready, true);
+    assert.deepEqual(providers, ["test", "test", "other"]);
+    respond(catalog());
+    await startup;
+    await setImmediate();
+    assert.equal(providers.length, 4);
+  });
+
+  await t.test("offline discovery removes the provisional provider", async (sub) => {
+    writeConfig();
+    process.env.PI_BASALT_STARTUP_MS = "full";
+    const events: string[] = [];
+    const pi: PiExtensionAPI = {
+      registerProvider(name) { events.push(name); },
+      unregisterProvider(name) { events.push("-" + name); },
+      registerCommand() {},
+      on() {},
+    };
+    sub.mock.method(globalThis, "fetch", async () => {
+      if (events.length) throw new Error("offline");
+      return Response.json({ data: [{ id: "demo" }] });
+    });
+    await extension(pi);
+    delete process.env.PI_BASALT_STARTUP_MS;
+    await extension(pi);
+    await setImmediate();
+    assert.deepEqual(events, ["test", "test", "-test"]);
+  });
+
   await t.test("shutdown cancels background discovery", async (sub) => {
+    writeConfig();
     process.env.PI_BASALT_STARTUP_MS = "0";
     let signal: AbortSignal | undefined;
     sub.mock.method(globalThis, "fetch", (_url: string, init: RequestInit) => {

@@ -52,6 +52,15 @@ Example global configuration with a local and a remote server:
 
 ## Configuration reference
 
+Top-level fields in `basalt.json`:
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `servers` | `array` | required | List of configured Basalt servers. |
+| `startupBudgetMs` | `integer` | `300` | Maximum wait in milliseconds (`0`–`2147483647`) for servers without a usable cache. Set to `0` to skip the network wait. Overridden by `PI_BASALT_STARTUP_MS`. |
+
+Per-server fields inside `servers[]`:
+
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
 | `name` | `string` | required | Server name, also used as the Pi provider ID (trimmed). Must be unique within a file. |
@@ -111,12 +120,32 @@ Omit `webUrl` when a single port serves everything; model controls then use `bas
 
 ## Startup discovery
 
-By default, pi-basalt queries up to four enabled servers at a time and waits for discovery to finish. It registers models from each server that responds successfully. A slow server can delay startup until its discovery timeout expires (`timeoutMs`, 5000 ms by default).
+Pi registers models from the local cache immediately and checks up to four enabled servers at a time in the background. Models marked `? cached` can be selected before the server responds. Their availability and capabilities may have changed. A successful response replaces the provisional models. If discovery fails, Pi removes the provisional provider for this session and reports the error. Run `/basalt refresh` to retry.
 
-Set `PI_BASALT_STARTUP_MS` to limit how long Pi waits for initial discovery:
+For servers without a usable cache, startup waits up to **300 ms** total. Requests continue in the background with their normal timeouts. Models discovered later may miss default model selection, session restore, `--model`, or `--list-models`.
 
-```bash
-PI_BASALT_STARTUP_MS=300 pi
+Successful discovery saves model IDs and capabilities under `~/.pi/agent/basalt-cache/` with file mode `0600`. Entries expire after 24 hours and are ignored when the server endpoint, credential configuration or model settings change. Changing the value behind an unchanged credential reference does not invalidate the cache. You can delete this directory to clear all entries.
+
+To customize this per machine, set the top-level `startupBudgetMs` field in `~/.pi/agent/basalt.json` (or `.pi/basalt.json`):
+
+```json
+{
+  "startupBudgetMs": 0,
+  "servers": [
+    {
+      "name": "basalt",
+      "baseUrl": "http://127.0.0.1:8080"
+    }
+  ]
+}
 ```
 
-Use `0` to start discovery entirely in the background. Requests keep their normal timeouts, and providers appear as servers respond. Leave the variable unset if a Basalt model must be available at launch. Late providers may miss default model selection, session restore, `--model`, or `--list-models`.
+You can also override `startupBudgetMs` per invocation with `PI_BASALT_STARTUP_MS`:
+
+```bash
+PI_BASALT_STARTUP_MS=100 pi     # wait up to 100 ms
+PI_BASALT_STARTUP_MS=0 pi       # skip the network wait
+PI_BASALT_STARTUP_MS=full pi    # wait for full discovery ("infinite" also accepted)
+```
+
+Use `PI_BASALT_STARTUP_MS=full` to bypass cached models and wait for fresh results from every server. Invalid `PI_BASALT_STARTUP_MS` values are ignored and fall back to `startupBudgetMs` or the `300` ms default.

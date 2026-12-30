@@ -3,6 +3,7 @@ import { BasaltClientError, fetchModels } from "./client.ts";
 import { loadConfig, removeServer } from "./config.ts";
 import { buildProviderConfig, formatProviderId, mapBasaltModels } from "./mapper.ts";
 import type {
+  BasaltConfigFile,
   BasaltRuntimeState,
   BasaltServerConfig,
   PiExtensionAPI,
@@ -138,6 +139,7 @@ export async function syncServer(
       syncedAt: Date.now(),
     };
     state.results.set(server.name, result);
+    state.saveModels?.(server, mapped, secrets);
     return result;
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -182,9 +184,11 @@ export async function syncAllServers(
     env?: NodeJS.ProcessEnv;
     fetchImpl?: typeof fetch;
     signal?: AbortSignal;
+    config?: BasaltConfigFile;
+    onSettled?: (name: string) => void;
   },
 ): Promise<ServerSyncResult[]> {
-  const config = loadConfig({
+  const config = options?.config ?? loadConfig({
     globalPath: options?.globalPath,
     projectPath: options?.projectPath,
     env: options?.env,
@@ -246,6 +250,7 @@ export async function syncAllServers(
           signal: options?.signal,
           syncToken: preassignedTokens[index]!,
         });
+        options?.onSettled?.(enabledServers[index]!.name);
       }
     }),
   );
@@ -300,6 +305,7 @@ export function removeAndUnregisterServer(
   globalPath?: string,
 ): boolean {
   const { removed } = removeServer(name, globalPath);
+  if (removed) state.removeModels?.(name);
   forgetServerState(pi, state, name);
   return removed;
 }

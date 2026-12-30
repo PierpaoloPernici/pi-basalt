@@ -14,6 +14,7 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import {
   DEFAULT_GLOBAL_CONFIG_PATH,
+  DEFAULT_STARTUP_BUDGET_MS,
   formatSafeBaseUrl,
   getProjectConfigPath,
   isInsecureRemoteBaseUrl,
@@ -23,6 +24,7 @@ import {
   removeServer,
   resolveSecretValue,
   resolveSecretValueAsync,
+  resolveStartupBudgetMs,
   saveGlobalConfig,
   upsertServer,
   VALID_API_PROTOCOLS,
@@ -1189,5 +1191,92 @@ describe("basalt config JSON Schema", () => {
         assert.ok(serverFields.includes(key), `README example uses undocumented field ${key}`);
       }
     }
+  });
+});
+
+describe("startupBudgetMs config and resolveStartupBudgetMs", () => {
+  it("resolves precedence between env, config and default", () => {
+    assert.equal(DEFAULT_STARTUP_BUDGET_MS, 300);
+    assert.equal(resolveStartupBudgetMs(undefined, undefined), 300);
+    assert.equal(resolveStartupBudgetMs("", 500), 500);
+    assert.equal(resolveStartupBudgetMs("  ", 0), 0);
+    assert.equal(resolveStartupBudgetMs("0", 500), 0);
+    assert.equal(resolveStartupBudgetMs("150", 500), 150);
+    assert.equal(resolveStartupBudgetMs("2147483647", 500), 2_147_483_647);
+    assert.equal(resolveStartupBudgetMs("full", 0), null);
+    assert.equal(resolveStartupBudgetMs("FULL", 500), null);
+    assert.equal(resolveStartupBudgetMs("infinite", 300), null);
+    assert.equal(resolveStartupBudgetMs("invalid", 120), 120);
+    assert.equal(resolveStartupBudgetMs("invalid", undefined), 300);
+    assert.equal(resolveStartupBudgetMs("2147483648", 120), 120);
+    assert.equal(resolveStartupBudgetMs("-5", 120), 120);
+    assert.equal(resolveStartupBudgetMs(undefined, -1), 300);
+    assert.equal(resolveStartupBudgetMs(undefined, 1.5), 300);
+    assert.equal(resolveStartupBudgetMs(undefined, 2_147_483_648), 300);
+  });
+
+  it("validates startupBudgetMs in config files", () => {
+    withTempDir((dir) => {
+      const globalPath = path.join(dir, "global.json");
+      for (const valid of [0, 300, 2_147_483_647]) {
+        writeFileSync(globalPath, JSON.stringify({
+          startupBudgetMs: valid,
+          servers: [{ name: "a", baseUrl: "http://localhost:8080" }],
+        }));
+        assert.equal(readConfigFile(globalPath)?.startupBudgetMs, valid);
+      }
+      for (const invalid of [-1, 1.5, "300", 2_147_483_648, null, true]) {
+        writeFileSync(globalPath, JSON.stringify({
+          startupBudgetMs: invalid,
+          servers: [{ name: "a", baseUrl: "http://localhost:8080" }],
+        }));
+        assert.throws(
+          () => readConfigFile(globalPath),
+          /startupBudgetMs must be an integer between 0 and 2147483647/,
+        );
+      }
+    });
+  });
+
+  it("merges global and project startupBudgetMs with project precedence", () => {
+    withTempDir((dir) => {
+      const globalPath = path.join(dir, "global.json");
+      const projectPath = path.join(dir, "project.json");
+      writeFileSync(globalPath, JSON.stringify({
+        startupBudgetMs: 150,
+        servers: [{ name: "a", baseUrl: "http://localhost:8080" }],
+      }));
+      assert.equal(loadConfig({ globalPath, projectPath }).startupBudgetMs, 150);
+
+      writeFileSync(projectPath, JSON.stringify({
+        startupBudgetMs: 0,
+        servers: [],
+      }));
+      assert.equal(loadConfig({ globalPath, projectPath }).startupBudgetMs, 0);
+    });
+  });
+
+  it("preserves startupBudgetMs across upsertServer/removeServer and updates on saveGlobalConfig", () => {
+    withTempDir((dir) => {
+      const globalPath = path.join(dir, "basalt.json");
+      saveGlobalConfig({
+        startupBudgetMs: 120,
+        servers: [{ name: "a", baseUrl: "http://localhost:8080" }],
+      }, globalPath);
+
+      const upserted = upsertServer({ name: "b", baseUrl: "http://localhost:8081" }, globalPath);
+      assert.equal(upserted.startupBudgetMs, 120);
+      assert.equal(JSON.parse(readFileSync(globalPath, "utf8")).startupBudgetMs, 120);
+
+      const removed = removeServer("a", globalPath);
+      assert.equal(removed.config.startupBudgetMs, 120);
+      assert.equal(JSON.parse(readFileSync(globalPath, "utf8")).startupBudgetMs, 120);
+
+      saveGlobalConfig({
+        startupBudgetMs: 0,
+        servers: [{ name: "b", baseUrl: "http://localhost:8081" }],
+      }, globalPath);
+      assert.equal(JSON.parse(readFileSync(globalPath, "utf8")).startupBudgetMs, 0);
+    });
   });
 });

@@ -38,7 +38,7 @@ A server with `"enabled": false` is deliberately skipped during discovery, healt
 
 ## Startup waits and model loading
 
-If startup is slow, check server connectivity first. You can [limit the initial discovery wait](configuration.md#startup-discovery) with `PI_BASALT_STARTUP_MS`. Leave it unset when you need a Basalt model for session restore or `--model`.
+Pi registers cached models immediately and waits up to `300` ms total for servers without a usable cache. The `? cached` label means discovery is still pending. You can tune this with `startupBudgetMs` in `basalt.json` (set `0` for non-blocking startup) or override it per run with [`PI_BASALT_STARTUP_MS`](configuration.md#startup-discovery) (`0`, milliseconds, or `full` when a slow remote model must be ready for session restore or `--model`).
 
 Model loading has a separate overall `loadTimeoutMs` deadline (default five minutes). A client timeout can occur while the server continues loading. After a load timeout, check `/basalt status` and `/basalt refresh` before retrying. Avoid starting repeated loads while the server is still working.
 

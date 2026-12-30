@@ -20,6 +20,47 @@ import type {
   BasaltServerConfig,
 } from "./types.ts";
 
+export const DEFAULT_STARTUP_BUDGET_MS = 300;
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
+/**
+ * Resolves how long Pi startup should wait for initial discovery before
+ * continuing in the background. Returns `null` to wait for full discovery.
+ *
+ * Precedence:
+ * 1. `envValue` (`PI_BASALT_STARTUP_MS`): `"full"` / `"infinite"` (case-insensitive)
+ *    returns `null`; an integer in `[0, 2147483647]` returns that value; invalid
+ *    values are ignored and fall through.
+ * 2. `configBudgetMs` (`startupBudgetMs` from `basalt.json`) if valid.
+ * 3. `DEFAULT_STARTUP_BUDGET_MS` (300 ms).
+ */
+export function resolveStartupBudgetMs(
+  envValue?: string,
+  configBudgetMs?: number,
+): number | null {
+  const trimmed = envValue?.trim();
+  if (trimmed) {
+    if (/^(?:full|infinite)$/i.test(trimmed)) {
+      return null;
+    }
+    if (/^\d+$/.test(trimmed)) {
+      const parsed = Number(trimmed);
+      if (parsed <= MAX_TIMEOUT_MS) {
+        return parsed;
+      }
+    }
+  }
+  if (
+    typeof configBudgetMs === "number" &&
+    Number.isInteger(configBudgetMs) &&
+    configBudgetMs >= 0 &&
+    configBudgetMs <= MAX_TIMEOUT_MS
+  ) {
+    return configBudgetMs;
+  }
+  return DEFAULT_STARTUP_BUDGET_MS;
+}
+
 export const DEFAULT_GLOBAL_CONFIG_PATH = path.join(
   os.homedir(),
   ".pi",
@@ -380,6 +421,22 @@ export function readConfigFile(
     );
   }
 
+  let startupBudgetMs: number | undefined;
+  if (Object.hasOwn(record, "startupBudgetMs") && record.startupBudgetMs !== undefined) {
+    const value = record.startupBudgetMs;
+    if (
+      typeof value !== "number" ||
+      !Number.isInteger(value) ||
+      value < 0 ||
+      value > MAX_TIMEOUT_MS
+    ) {
+      throw new Error(
+        `Invalid Basalt config file (${filePath}): startupBudgetMs must be an integer between 0 and 2147483647`,
+      );
+    }
+    startupBudgetMs = value;
+  }
+
   const servers: BasaltServerConfig[] = [];
   // Provider IDs are trimmed, so names that differ only by surrounding
   // whitespace would collapse onto the same provider ID within one file.
@@ -546,7 +603,7 @@ export function readConfigFile(
     servers.push(server);
   }
 
-  return { servers };
+  return startupBudgetMs !== undefined ? { servers, startupBudgetMs } : { servers };
 }
 
 export function loadConfig(options?: {
@@ -640,7 +697,8 @@ export function loadConfig(options?: {
     }
   }
 
-  return { servers };
+  const startupBudgetMs = projectConfig?.startupBudgetMs ?? globalConfig?.startupBudgetMs;
+  return startupBudgetMs !== undefined ? { servers, startupBudgetMs } : { servers };
 }
 
 export function saveGlobalConfig(
@@ -661,7 +719,7 @@ export function saveGlobalConfig(
   // "servers" always comes from the argument. Spreading config preserves any
   // toJSON/serialization behaviour the caller relies on.
   const preserved = readUnknownTopLevelKeys(target);
-  const payload = { ...config, ...preserved, servers: config.servers };
+  const payload = { ...preserved, ...config, servers: config.servers };
   let created = false;
   try {
     const fd = openSync(tmpPath, "wx", 0o600);
@@ -725,7 +783,12 @@ export function upsertServer(
     nextServers.push(server);
   }
 
-  const updated: BasaltConfigFile = { servers: nextServers };
+  const updated: BasaltConfigFile = {
+    servers: nextServers,
+    ...(current.startupBudgetMs !== undefined
+      ? { startupBudgetMs: current.startupBudgetMs }
+      : {}),
+  };
   saveGlobalConfig(updated, target);
   return updated;
 }
@@ -739,7 +802,12 @@ export function removeServer(
 
   const nextServers = current.servers.filter((entry) => entry.name !== name);
   const removed = nextServers.length !== current.servers.length;
-  const config: BasaltConfigFile = { servers: nextServers };
+  const config: BasaltConfigFile = {
+    servers: nextServers,
+    ...(current.startupBudgetMs !== undefined
+      ? { startupBudgetMs: current.startupBudgetMs }
+      : {}),
+  };
 
   if (removed) {
     saveGlobalConfig(config, target);

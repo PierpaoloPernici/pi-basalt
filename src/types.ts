@@ -152,6 +152,12 @@ export interface BasaltServerConfig {
 
 export interface BasaltConfigFile {
   servers: BasaltServerConfig[];
+  /**
+   * Maximum time in milliseconds to wait for uncached servers at startup
+   * (default 300). Set to 0 to skip the network wait. Overridden
+   * by PI_BASALT_STARTUP_MS.
+   */
+  startupBudgetMs?: number;
 }
 
 export type PiThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
@@ -272,6 +278,8 @@ export interface ServerSyncResult {
 }
 
 export interface BasaltRuntimeState {
+  removeModels?: (name: string) => void;
+  saveModels?: (server: BasaltServerConfig, models: MappedBasaltModel[], secrets: string[]) => void;
   syncTokens?: Map<string, symbol>;
   /** Base URL each pending sync token belongs to; an entry missing here means stale/unowned. */
   syncTokenBaseUrls?: Map<string, string>;

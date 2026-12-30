@@ -14,6 +14,12 @@
       "type": "array",
       "description": "Configured Basalt servers. Names must be unique within a file, also after trimming whitespace.",
       "items": { "$ref": "#/$defs/server" }
+    },
+    "startupBudgetMs": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 2147483647,
+      "description": "Maximum time in milliseconds to wait for servers without a usable model cache at startup (default 300). Set to 0 to skip the network wait. Overridden by PI_BASALT_STARTUP_MS."
     }
   },
   "additionalProperties": true,

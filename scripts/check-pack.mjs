@@ -9,6 +9,7 @@ const REQUIRED = [
   "CHANGELOG.md",
   "LICENSE",
   "assets/pi-basalt-banner.png",
+  "src/cache.ts",
   "src/client.ts",
   "src/commands.ts",
   "src/completions.ts",
