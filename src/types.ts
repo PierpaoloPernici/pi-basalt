@@ -224,6 +224,7 @@ export interface PiExtensionAPI {
   registerProvider(name: string, config: PiProviderConfigInput): void;
   unregisterProvider(name: string): void;
   setModel?(model: unknown): Promise<boolean>;
+  getThinkingLevel?(): PiThinkingLevel;
   setThinkingLevel?(level: PiThinkingLevel): void;
   registerCommand(
     name: string,

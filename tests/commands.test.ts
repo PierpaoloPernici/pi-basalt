@@ -4334,6 +4334,26 @@ describe("/basalt refresh with a server argument", () => {
     });
   }
 
+  it("reads the live session level from pi.getThinkingLevel when ctx omits it", async () => {
+    const mock = createMockPi();
+    const { ctx } = createMockCtx({ model: { provider: "local", id: "m" } });
+    registerBasaltCommand(mock.api, createRuntimeState(), {
+      ...twoServerConfig(),
+      env: {},
+      fetchImpl: async () => jsonResponse({
+        data: [{ id: "m", reasoning: { supported_efforts: ["low", "high"] } }],
+      }),
+    });
+    assert.equal(ctx.thinkingLevel, undefined);
+    const reapplied: string[] = [];
+    mock.api.getThinkingLevel = () => "high";
+    mock.api.setThinkingLevel = (requested) => {
+      reapplied.push(requested);
+    };
+    await mock.commandHandler!("refresh local", ctx);
+    assert.deepEqual(reapplied, ["high"]);
+  });
+
   it("refreshes only the target server and updates its state", async () => {
     const paths = twoServerConfig();
     const fetchedHosts: string[] = [];

@@ -235,7 +235,7 @@ function reconcileRefreshedSession(
   if (!result.models.some((m) => m.config.id === active.id)) return;
   // Pi clamps against the effective registered model. Its session setter is a
   // no-op for a supported level and does not change the global preference.
-  const level = ctx.thinkingLevel;
+  const level = pi.getThinkingLevel?.() ?? ctx.thinkingLevel;
   if (level !== undefined) pi.setThinkingLevel(level);
 }
 

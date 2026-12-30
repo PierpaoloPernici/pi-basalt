@@ -6,6 +6,7 @@
 
 - Offer only the thinking levels advertised by Basalt instead of filling unsupported levels with duplicates. Preserve `max` and map Pi's `off` to Basalt's `none` when advertised.
 - When `/basalt refresh` removes the active session's thinking level, let Pi select a supported level without changing the global default.
+- Read the active thinking level through `pi.getThinkingLevel()` during refresh reconciliation, falling back to `ctx.thinkingLevel`, so hosts that only populate the API method keep the session level in sync.
 
 ## [0.6.0] - 2026-12-29
 
