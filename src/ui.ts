@@ -125,9 +125,11 @@ function sanitizedEfforts(model: MappedBasaltModel): string[] {
     .filter((effort) => effort.length > 0);
 }
 
-function formatReasoningSummary(efforts: string[]): string {
+function formatReasoningSummary(efforts: string[], reasoning: boolean): string {
   // Effort tokens are server-supplied: sanitized and joined only when present.
-  return efforts.length > 0 ? efforts.join(" · ") : "no-reasoning";
+  if (efforts.length > 0) return efforts.join(" · ");
+  // Reasoning forced on by a model override may advertise no effort levels.
+  return reasoning ? "enabled" : "no-reasoning";
 }
 
 /** Indented detail row: label padded to 10 columns plus two spaces. */
@@ -334,7 +336,7 @@ export function formatModelDetails(
   extras?: ModelDetailsExtras,
 ): string {
   const efforts = model.config.reasoning ? sanitizedEfforts(model) : [];
-  const reasoningBase = formatReasoningSummary(efforts);
+  const reasoningBase = formatReasoningSummary(efforts, model.config.reasoning === true);
   const defaultEffort = sanitizeText(model.defaultEffort);
   const reasoningLine = efforts.length > 0 && defaultEffort
     ? `${reasoningBase} (default: ${defaultEffort})`
@@ -894,14 +896,13 @@ const EFFORT_TOKENS: Record<string, string> = {
  * `efforts=[xh·h·l·off]`, so the column stays narrow. Details keep full names.
  */
 export function formatEffortsCompact(model: MappedBasaltModel): string {
-  if (model.config.reasoning && model.supportedEfforts.length > 0) {
-    const tokens = model.supportedEfforts.map((effort) => {
-      const key = effort.trim().toLowerCase();
-      return EFFORT_TOKENS[key] ?? key;
-    });
-    return `efforts=[${tokens.join("·")}]`;
-  }
-  return "no-reasoning";
+  if (!model.config.reasoning) return "no-reasoning";
+  if (model.supportedEfforts.length === 0) return "reasoning";
+  const tokens = model.supportedEfforts.map((effort) => {
+    const key = effort.trim().toLowerCase();
+    return EFFORT_TOKENS[key] ?? key;
+  });
+  return `efforts=[${tokens.join("·")}]`;
 }
 
 /** Modality tags for the aligned list: same tags as formatModalities, short off note. */

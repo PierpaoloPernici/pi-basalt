@@ -504,12 +504,12 @@ describe("formatModelDetails", () => {
         defaultEffort: "medium",
       }),
     );
-    assert.match(noEfforts, /  Reasoning\s+no-reasoning$/m);
+    assert.match(noEfforts, /  Reasoning\s+enabled$/m);
     assert.equal(noEfforts.includes("(default:"), false);
     assert.equal(noEfforts.includes("·"), true, "row separator still comes from Provider");
     assert.equal(
       noEfforts.split("\n").find((l) => l.startsWith("  Reasoning")),
-      "  Reasoning   no-reasoning",
+      "  Reasoning   enabled",
     );
 
     const mixed = formatModelDetails(
@@ -1152,6 +1152,22 @@ describe("formatEffortsCompact", () => {
     assert.equal(
       formatEffortsCompact(makeModel({ supportedEfforts: ["low", "high"] })),
       "no-reasoning",
+    );
+    assert.equal(
+      formatEffortsCompact(makeModel({
+        config: {
+          id: "m",
+          name: "Basalt · 32K",
+          type: "chat",
+          api: "openai-completions",
+          reasoning: true,
+          input: ["text"],
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          contextWindow: 32768,
+          maxTokens: 16384,
+        },
+      })),
+      "reasoning",
     );
   });
 });
