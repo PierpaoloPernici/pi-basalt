@@ -315,17 +315,8 @@ async function handleRefresh(
     fetchImpl: options?.fetchImpl,
     signal: options?.signal,
   });
-  const refreshedConfig = loadConfig({
-    globalPath: options?.globalPath,
-    projectPath: options?.projectPath,
-    env: options?.env,
-  });
   options?.lifecycle?.cancelServersExcept(
-    new Set(
-      refreshedConfig.servers
-        .filter((s) => s.enabled !== false)
-        .map((s) => s.name),
-    ),
+    new Set(results.map((result) => result.server.name)),
   );
   reconcileRefreshedSession(pi, state, ctx, results);
   options?.onRefresh?.();
