@@ -6,8 +6,8 @@ Security fixes are applied to the latest released version of `pi-basalt`.
 
 | Version | Supported |
 | --- | --- |
-| 0.6.x | Yes |
-| < 0.6 | No |
+| 0.7.x | Yes |
+| < 0.7 | No |
 
 ## Reporting a vulnerability
 
