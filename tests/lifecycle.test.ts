@@ -281,6 +281,84 @@ describe("model lifecycle", () => {
     assert.equal(statusUpdates[statusUpdates.length - 1]?.text, undefined);
   });
 
+  it("cancels every active job for a server by name", async () => {
+    const signals = new Map<string, AbortSignal>();
+    const { lifecycle, server, ctx, notices, statusUpdates } = await setup(
+      async (url, init) => {
+        const host = new URL(String(url)).host;
+        if (init?.method === "POST") {
+          if (init.signal) signals.set(host, init.signal);
+          await delay(5000, undefined, { signal: init.signal ?? undefined });
+          return Response.json({ status: "loading" });
+        }
+        return models("unloaded");
+      },
+      { pollIntervalMs: 10, withStatus: true },
+    );
+    const remoteServer: BasaltServerConfig = {
+      ...server,
+      name: "remote",
+      baseUrl: "http://remote.localhost",
+    };
+    const localPending = lifecycle.load(server, "base", ctx);
+    const remotePending = lifecycle.load(remoteServer, "base", ctx);
+    for (let i = 0; i < 200 && signals.size < 2; i++) await delay(5);
+    assert.equal(signals.size, 2);
+    lifecycle.cancelServer(server.name);
+    await localPending;
+    assert.equal(signals.get("localhost")?.aborted, true);
+    assert.equal(signals.get("remote.localhost")?.aborted, false);
+    assert.equal(lifecycle.isRunning(server, "base"), false);
+    assert.equal(lifecycle.isRunning(remoteServer, "base"), true);
+    // The local job's status was cleared, the remote job's was not.
+    assert.ok(statusUpdates.some((u) => u.text === undefined &&
+      u.key.includes('"local"')));
+    assert.equal(
+      statusUpdates.some((u) => u.text === undefined && u.key.includes('"remote"')),
+      false,
+    );
+    // Cancelling an unknown server or repeating the call is a no-op.
+    lifecycle.cancelServer("missing");
+    lifecycle.cancelServer(server.name);
+    lifecycle.cancelServer(remoteServer.name);
+    await remotePending;
+    assert.equal(notices.length, 2, "both cancelled loads stay silent after Loading");
+  });
+
+  it("cancels only jobs whose server is no longer active", async () => {
+    const signals = new Map<string, AbortSignal>();
+    const { lifecycle, server, ctx, notices } = await setup(
+      async (url, init) => {
+        const host = new URL(String(url)).host;
+        if (init?.method === "POST") {
+          if (init.signal) signals.set(host, init.signal);
+          await delay(5000, undefined, { signal: init.signal ?? undefined });
+          return Response.json({ status: "loading" });
+        }
+        return models("unloaded");
+      },
+      { pollIntervalMs: 10 },
+    );
+    const remoteServer: BasaltServerConfig = {
+      ...server,
+      name: "remote",
+      baseUrl: "http://remote.localhost",
+    };
+    const localPending = lifecycle.load(server, "base", ctx);
+    const remotePending = lifecycle.load(remoteServer, "base", ctx);
+    for (let i = 0; i < 200 && signals.size < 2; i++) await delay(5);
+    assert.equal(signals.size, 2);
+    lifecycle.cancelServersExcept(new Set([server.name]));
+    await remotePending;
+    assert.equal(signals.get("remote.localhost")?.aborted, true);
+    assert.equal(signals.get("localhost")?.aborted, false);
+    assert.equal(lifecycle.isRunning(server, "base"), true);
+    assert.equal(lifecycle.isRunning(remoteServer, "base"), false);
+    lifecycle.stop();
+    await localPending;
+    assert.equal(notices.length, 2);
+  });
+
   it("starts a new load after cancel while the old job is still settling", async () => {
     let postCount = 0;
     const { lifecycle, server, ctx, notices } = await setup(async (_, init) => {

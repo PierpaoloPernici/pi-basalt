@@ -260,6 +260,7 @@ async function handleRefresh(
       // Gone from the fresh config (removed or never configured): drop any
       // stale runtime state so a removed server cannot keep a provider,
       // result or pending sync token alive. No network calls.
+      options?.lifecycle?.cancelServer(target);
       const cleaned = forgetServerState(pi, state, target);
       notify(ctx,
         cleaned
@@ -273,6 +274,7 @@ async function handleRefresh(
     if (server.enabled === false) {
       // Disabled servers are never refreshed; clean their stale state too
       // so an unregister/disable does not leave a live provider behind.
+      options?.lifecycle?.cancelServer(target);
       const cleaned = forgetServerState(pi, state, target);
       notify(ctx,
         cleaned
@@ -304,6 +306,18 @@ async function handleRefresh(
     fetchImpl: options?.fetchImpl,
     signal: options?.signal,
   });
+  const refreshedConfig = loadConfig({
+    globalPath: options?.globalPath,
+    projectPath: options?.projectPath,
+    env: options?.env,
+  });
+  options?.lifecycle?.cancelServersExcept(
+    new Set(
+      refreshedConfig.servers
+        .filter((s) => s.enabled !== false)
+        .map((s) => s.name),
+    ),
+  );
   reconcileRefreshedSession(pi, state, ctx, results);
   options?.onRefresh?.();
   const summary = summarizeRefresh(results, previous);
@@ -1475,6 +1489,7 @@ async function handleEdit(
   }
 
   if (effectiveServer.enabled === false) {
+    options?.lifecycle?.cancelServer(name);
     upsertServer(updatedGlobal, options?.globalPath);
     state.syncTokens?.delete(name);
     state.syncTokenBaseUrls?.delete(name);
@@ -1540,7 +1555,14 @@ async function handleEdit(
     }
   }
 
+  const endpointChanged =
+    !sameNormalizedBaseUrl(baseForEdit.baseUrl, effectiveServer.baseUrl) ||
+    !sameNormalizedBaseUrl(
+      baseForEdit.webUrl ?? baseForEdit.baseUrl,
+      effectiveServer.webUrl ?? effectiveServer.baseUrl,
+    );
   upsertServer(updatedGlobal, options?.globalPath);
+  if (endpointChanged) options?.lifecycle?.cancelServer(name);
   if (!result.ok) recordSyncFailure(pi, state, result);
   options?.onRefresh?.();
 
@@ -1650,6 +1672,7 @@ async function handleRemove(
     return;
   }
 
+  options?.lifecycle?.cancelServer(name);
   const removed = removeAndUnregisterServer(
     pi,
     name,
@@ -2102,6 +2125,7 @@ async function refreshAfterModelControl(
   if (!freshServer || freshServer.enabled === false) {
     // Removed or disabled mid-control: drop the stale state instead of
     // syncing it back into the runtime and Pi providers.
+    options.lifecycle.cancelServer(target.server.name);
     const cleaned = forgetServerState(pi, state, target.server.name);
     if (cleaned) options.onRefresh?.();
     notify(ctx,
@@ -2133,6 +2157,7 @@ async function refreshAfterModelControl(
       target.server.name,
       freshBaseUrl,
     );
+    options.lifecycle.cancelServer(target.server.name);
     const cleaned = forgetServerState(pi, state, target.server.name, {
       preserveSyncToken,
     });

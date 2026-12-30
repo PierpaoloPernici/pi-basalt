@@ -38,6 +38,8 @@ const MAX_POLL_INTERVAL_MS = 2000;
 interface Job {
   controller: AbortController;
   explicit: boolean;
+  /** Server name, so jobs can be cancelled when that server goes away. */
+  serverName: string;
   done: Promise<void>;
   /** Context the job reports progress through (used to clear its status). */
   ctx: PiCommandContext;
@@ -141,6 +143,7 @@ export function createLifecycle(
     const job: Job = {
       controller: new AbortController(),
       explicit,
+      serverName: name,
       done: Promise.resolve(),
       ctx,
       statusKey,
@@ -346,6 +349,16 @@ export function createLifecycle(
     return job.done;
   }
 
+  /** Aborts and clears every job whose server name matches the predicate. */
+  function cancelWhere(predicate: (serverName: string) => boolean): void {
+    for (const [key, job] of Array.from(jobs)) {
+      if (!predicate(job.serverName)) continue;
+      jobs.delete(key);
+      clearStatus(job.ctx, job.statusKey);
+      job.controller.abort();
+    }
+  }
+
   return {
     isRunning(server: BasaltServerConfig, base: string) {
       return jobs.has(JSON.stringify([server.name, server.baseUrl, base]));
@@ -366,6 +379,12 @@ export function createLifecycle(
       jobs.delete(key);
       clearStatus(job.ctx, job.statusKey);
       job.controller.abort();
+    },
+    cancelServer(name: string): void {
+      cancelWhere((jobName) => jobName === name);
+    },
+    cancelServersExcept(activeNames: ReadonlySet<string>): void {
+      cancelWhere((jobName) => !activeNames.has(jobName));
     },
     stop() {
       for (const job of jobs.values()) {

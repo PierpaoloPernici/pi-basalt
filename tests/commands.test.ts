@@ -1590,6 +1590,8 @@ describe("registerBasaltCommand", () => {
       cancel: (server: BasaltServerConfig, id: string) => {
         events.push(`cancel ${server.name}/${id}`);
       },
+      cancelServer: () => {},
+      cancelServersExcept: () => {},
       stop: () => {},
     };
     const requests: { method: string; url: string; body: string }[] = [];
@@ -5137,6 +5139,8 @@ describe("/basalt remove and unload guards", () => {
       cancel: (server: BasaltServerConfig, id: string) => {
         events.push(`cancel ${server.name}/${id}`);
       },
+      cancelServer: () => {},
+      cancelServersExcept: () => {},
       stop: () => {},
     };
     const fetchImpl: typeof fetch = async (input, init) => {
@@ -5521,5 +5525,146 @@ describe("/basalt remove and unload guards", () => {
     assert.equal(ctx.notifications[0]?.level, "warning");
     assert.match(ctx.notifications[0]?.msg ?? "", /Unloaded "demo\/one"/);
     assert.match(ctx.notifications[0]?.msg ?? "", /configuration could not be loaded/);
+  });
+});
+
+describe("/basalt cancels load monitors when servers leave the configuration", () => {
+  function recordingLifecycle() {
+    const events: string[] = [];
+    const lifecycle = {
+      isRunning: () => false,
+      load: () => Promise.resolve(),
+      watch: () => {},
+      cancel: () => {},
+      cancelServer: (name: string) => {
+        events.push(`cancelServer:${name}`);
+      },
+      cancelServersExcept: (names: ReadonlySet<string>) => {
+        events.push(`except:${[...names].sort().join(",")}`);
+      },
+      stop: () => {},
+    };
+    return { lifecycle, events };
+  }
+
+  it("cancels server jobs on remove only after confirmation", async () => {
+    const { globalPath, projectPath } = createTempPaths();
+    fs.writeFileSync(globalPath, JSON.stringify({
+      servers: [{ name: "gpu", baseUrl: "https://gpu.example.com" }],
+    }));
+    const { lifecycle, events } = recordingLifecycle();
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, createRuntimeState(), {
+      globalPath,
+      projectPath,
+      env: {},
+      lifecycle,
+    });
+    assert.ok(mock.commandHandler);
+
+    const cancelCtx = createMockCtx({ confirms: [false] });
+    await mock.commandHandler("remove gpu", cancelCtx.ctx);
+    assert.deepEqual(events, [], "a canceled removal leaves jobs running");
+
+    const confirmCtx = createMockCtx({ confirms: [true] });
+    await mock.commandHandler("remove gpu", confirmCtx.ctx);
+    assert.deepEqual(events, ["cancelServer:gpu"]);
+  });
+
+  it("cancels server jobs when edit disables the server", async () => {
+    const { globalPath, projectPath } = createTempPaths();
+    fs.writeFileSync(globalPath, JSON.stringify({
+      servers: [{
+        name: "off",
+        baseUrl: "https://old.example.com",
+        api: "openai-completions",
+        enabled: false,
+      }],
+    }));
+    const { lifecycle, events } = recordingLifecycle();
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, createRuntimeState(), {
+      globalPath,
+      projectPath,
+      env: {},
+      fetchImpl: async () => jsonResponse({ data: [] }),
+      lifecycle,
+    });
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx({
+      mode: "tui",
+      inputs: ["https://new.example.com", "", "65536"],
+      selects: ["openai-responses", "No", "Yes"],
+    });
+    await mock.commandHandler("edit off", ctx.ctx);
+    assert.deepEqual(events, ["cancelServer:off"]);
+  });
+
+  it("cancels server jobs when edit repoints the server URL, not when it keeps it", async () => {
+    const { globalPath, projectPath } = createTempPaths();
+    fs.writeFileSync(globalPath, JSON.stringify({
+      servers: [{ name: "gpu", baseUrl: "https://old.example.com" }],
+    }));
+    const { lifecycle, events } = recordingLifecycle();
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, createRuntimeState(), {
+      globalPath,
+      projectPath,
+      env: {},
+      fetchImpl: async () => jsonResponse({
+        data: [{ id: "qwen", status: { value: "loaded" }, context_length: 32768 }],
+      }),
+      lifecycle,
+    });
+    assert.ok(mock.commandHandler);
+
+    const repointCtx = createMockCtx({
+      mode: "tui",
+      inputs: ["https://new.example.com", "", "65536"],
+      selects: ["openai-completions", "Yes", "No"],
+    });
+    await mock.commandHandler("edit gpu", repointCtx.ctx);
+    assert.deepEqual(events, ["cancelServer:gpu"]);
+
+    const keepCtx = createMockCtx({
+      mode: "tui",
+      inputs: ["", "", "32768"],
+      selects: ["openai-completions", "Yes", "No"],
+    });
+    await mock.commandHandler("edit gpu", keepCtx.ctx);
+    assert.deepEqual(events, ["cancelServer:gpu"], "an unchanged URL keeps running jobs");
+  });
+
+  it("cancels jobs for missing, disabled and pruned servers on refresh", async () => {
+    const { globalPath, projectPath } = createTempPaths();
+    fs.writeFileSync(globalPath, JSON.stringify({
+      servers: [
+        { name: "active", baseUrl: "https://active.example.com" },
+        { name: "off", baseUrl: "https://off.example.com", enabled: false },
+      ],
+    }));
+    const { lifecycle, events } = recordingLifecycle();
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, createRuntimeState(), {
+      globalPath,
+      projectPath,
+      env: {},
+      fetchImpl: async () => jsonResponse({
+        data: [{ id: "qwen", status: { value: "loaded" }, context_length: 32768 }],
+      }),
+      lifecycle,
+    });
+    assert.ok(mock.commandHandler);
+
+    const ctx = createMockCtx();
+    await mock.commandHandler("refresh ghost", ctx.ctx);
+    await mock.commandHandler("refresh off", ctx.ctx);
+    await mock.commandHandler("refresh", ctx.ctx);
+    assert.deepEqual(events, [
+      "cancelServer:ghost",
+      "cancelServer:off",
+      "except:active",
+    ]);
   });
 });
