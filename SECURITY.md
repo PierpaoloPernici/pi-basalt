@@ -26,7 +26,8 @@ Pi. It ships with **zero runtime dependencies** (Node.js built-ins only).
 
 ### Credentials
 
-- Credentials (`apiKey` and `headers` values) are read from `~/.pi/agent/basalt.json`, which is
+- Credentials (`apiKey` and `headers` values) are read from the global `basalt.json`
+  (`~/.pi/agent/basalt.json`, or `$PI_CODING_AGENT_DIR/basalt.json` when set), which is
   written atomically with `0600` permissions.
 - Project-level `.pi/basalt.json` files cannot set `apiKey` or `headers` and cannot change the
   base or web URL of a global server that has credentials.
@@ -53,7 +54,8 @@ Pi. It ships with **zero runtime dependencies** (Node.js built-ins only).
   credential types, numeric limits, `loadTimeoutMs`, `loadOnSelect`, `enabled`,
   `includeUnloaded`, `includeVideoModality` and `modelOverrides`. Unknown top-level keys are
   preserved and unknown server fields are kept.
-- Model cache files in `~/.pi/agent/basalt-cache/` use mode `0600` and contain model metadata
+- Model cache files in the agent cache directory (`~/.pi/agent/basalt-cache/`, or
+  `$PI_CODING_AGENT_DIR/basalt-cache/` when set) use mode `0600` and contain model metadata
   and a configuration digest. Entries older than 24 hours are ignored. Credential references
   are compared by their configured text, without resolving them during cache lookup.
 - Registered-provider signatures in runtime state store only a salted scrypt digest of the last

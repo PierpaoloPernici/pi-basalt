@@ -61,12 +61,23 @@ export function resolveStartupBudgetMs(
   return DEFAULT_STARTUP_BUDGET_MS;
 }
 
-export const DEFAULT_GLOBAL_CONFIG_PATH = path.join(
-  os.homedir(),
-  ".pi",
-  "agent",
-  "basalt.json",
-);
+export function getAgentDir(env: NodeJS.ProcessEnv = process.env): string {
+  const override = env.PI_CODING_AGENT_DIR?.trim();
+  if (override) {
+    if (override === "~") {
+      return os.homedir();
+    }
+    if (override.startsWith("~/") || override.startsWith("~\\")) {
+      return path.join(os.homedir(), override.slice(2));
+    }
+    return path.resolve(override);
+  }
+  return path.join(os.homedir(), ".pi", "agent");
+}
+
+export function getGlobalConfigPath(env: NodeJS.ProcessEnv = process.env): string {
+  return path.join(getAgentDir(env), "basalt.json");
+}
 
 export function getProjectConfigPath(cwd?: string): string {
   return path.join(cwd ?? process.cwd(), ".pi", "basalt.json");
@@ -612,7 +623,7 @@ export function loadConfig(options?: {
   env?: NodeJS.ProcessEnv;
 }): BasaltConfigFile {
   const env = options?.env ?? process.env;
-  const globalPath = options?.globalPath ?? DEFAULT_GLOBAL_CONFIG_PATH;
+  const globalPath = options?.globalPath ?? getGlobalConfigPath(env);
   const projectPath = options?.projectPath ?? getProjectConfigPath();
 
   const globalConfig = readConfigFile(globalPath, { requireBaseUrl: true });
@@ -632,7 +643,7 @@ export function loadConfig(options?: {
     // Both discovery and Pi consume these fields and may resolve secret references.
     if (Object.hasOwn(server, "apiKey") || Object.hasOwn(server, "headers")) {
       throw new Error(
-        "Project Basalt config cannot set apiKey or headers. Set credentials in ~/.pi/agent/basalt.json.",
+        `Project Basalt config cannot set apiKey or headers. Set credentials in ${globalPath}.`,
       );
     }
     const existing = merged.get(server.name);
@@ -644,7 +655,7 @@ export function loadConfig(options?: {
         normalizeBaseUrl(server.baseUrl) !== normalizeBaseUrl(existing.baseUrl))
     ) {
       throw new Error(
-        "Project Basalt config cannot change the URL of an authenticated server. Update ~/.pi/agent/basalt.json.",
+        `Project Basalt config cannot change the URL of an authenticated server. Update ${globalPath}.`,
       );
     }
     if (
@@ -656,7 +667,7 @@ export function loadConfig(options?: {
           normalizeBaseUrl(existing.webUrl ?? existing.baseUrl))
     ) {
       throw new Error(
-        "Project Basalt config cannot change the URL of an authenticated server. Update ~/.pi/agent/basalt.json.",
+        `Project Basalt config cannot change the URL of an authenticated server. Update ${globalPath}.`,
       );
     }
     merged.set(
@@ -704,8 +715,9 @@ export function loadConfig(options?: {
 export function saveGlobalConfig(
   config: BasaltConfigFile,
   globalPath?: string,
+  env?: NodeJS.ProcessEnv,
 ): void {
-  const target = globalPath ?? DEFAULT_GLOBAL_CONFIG_PATH;
+  const target = globalPath ?? getGlobalConfigPath(env);
   const dir = path.dirname(target);
   mkdirSync(dir, { recursive: true });
 
@@ -771,8 +783,9 @@ function readUnknownTopLevelKeys(filePath: string): Record<string, unknown> {
 export function upsertServer(
   server: BasaltServerConfig,
   globalPath?: string,
+  env?: NodeJS.ProcessEnv,
 ): BasaltConfigFile {
-  const target = globalPath ?? DEFAULT_GLOBAL_CONFIG_PATH;
+  const target = globalPath ?? getGlobalConfigPath(env);
   const current = readConfigFile(target) ?? { servers: [] };
 
   const nextServers = [...current.servers];
@@ -796,8 +809,9 @@ export function upsertServer(
 export function removeServer(
   name: string,
   globalPath?: string,
+  env?: NodeJS.ProcessEnv,
 ): { removed: boolean; config: BasaltConfigFile } {
-  const target = globalPath ?? DEFAULT_GLOBAL_CONFIG_PATH;
+  const target = globalPath ?? getGlobalConfigPath(env);
   const current = readConfigFile(target) ?? { servers: [] };
 
   const nextServers = current.servers.filter((entry) => entry.name !== name);

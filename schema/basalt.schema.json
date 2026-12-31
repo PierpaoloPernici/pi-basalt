@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/PierpaoloPernici/pi-basalt/main/schema/basalt.schema.json",
   "title": "pi-basalt configuration",
-  "description": "Configuration file for pi-basalt (~/.pi/agent/basalt.json and optional project .pi/basalt.json). Keep in sync with readConfigFile in src/config.ts.",
+  "description": "Configuration file for pi-basalt (global ~/.pi/agent/basalt.json or $PI_CODING_AGENT_DIR/basalt.json, and optional project .pi/basalt.json). Keep in sync with readConfigFile in src/config.ts.",
   "type": "object",
   "required": ["servers"],
   "properties": {

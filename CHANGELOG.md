@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Respect `PI_CODING_AGENT_DIR` (with `~` expansion and `~/.pi/agent` fallback) when resolving the global `basalt.json` path and model cache directory. Error and guidance messages now display the resolved global config path.
+
+### Changed
+
+- Centralize TUI mode detection (`isTui` / `isNonTui`): interactive commands now also reject or bypass prompts when `ctx.hasUI === false` (including `/basalt remove <name>` before its confirmation dialog), UI mode falls back to `ctx.ui.mode` when `ctx.mode` is unset, and terminal color detection safely guards `process.stdout.getColorDepth`.
+
 ## [0.7.0] - 2026-12-30
 
 _Faster Startup & Background Model Discovery_

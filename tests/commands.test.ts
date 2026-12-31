@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
+import { readModelCache, removeModelCache, writeModelCache } from "../src/cache.ts";
 import { formatServerList, registerBasaltCommand } from "../src/commands.ts";
 import { loadConfig } from "../src/config.ts";
 import { createRuntimeState, syncServer } from "../src/sync.ts";
@@ -1256,9 +1257,11 @@ describe("registerBasaltCommand", () => {
     assert.equal(fetchCalls, 0);
     assert.equal(ctx.notifications.length, 1);
     assert.equal(ctx.notifications[0]?.level, "error");
-    assert.match(
-      ctx.notifications[0]?.msg ?? "",
-      /Project Basalt config cannot change the URL of an authenticated server\. Update ~\/\.pi\/agent\/basalt\.json\.$/,
+    assert.ok(
+      (ctx.notifications[0]?.msg ?? "").endsWith(
+        `Project Basalt config cannot change the URL of an authenticated server. Update ${globalPath}.`,
+      ),
+      `Unexpected notification: ${ctx.notifications[0]?.msg}`,
     );
 
     const saved = JSON.parse(fs.readFileSync(globalPath, "utf8")) as {
@@ -1308,9 +1311,11 @@ describe("registerBasaltCommand", () => {
     assert.equal(fetchCalls, 0);
     assert.equal(ctx.notifications.length, 1);
     assert.equal(ctx.notifications[0]?.level, "error");
-    assert.match(
-      ctx.notifications[0]?.msg ?? "",
-      /Project Basalt config cannot change the URL of an authenticated server\. Update ~\/\.pi\/agent\/basalt\.json\.$/,
+    assert.ok(
+      (ctx.notifications[0]?.msg ?? "").endsWith(
+        `Project Basalt config cannot change the URL of an authenticated server. Update ${globalPath}.`,
+      ),
+      `Unexpected notification: ${ctx.notifications[0]?.msg}`,
     );
 
     const saved = JSON.parse(fs.readFileSync(globalPath, "utf8")) as {
@@ -5125,6 +5130,45 @@ describe("/basalt remove and unload guards", () => {
     assert.equal(saved.servers.length, 1, "global config is untouched");
   });
 
+  it("refuses /basalt remove <name> without dialog-capable UI but still confirms in RPC mode", async () => {
+    const { globalPath, projectPath } = createTempPaths();
+    fs.writeFileSync(globalPath, JSON.stringify({
+      servers: [{ name: "gpu", baseUrl: "https://gpu.example.com" }],
+    }));
+
+    const mock = createMockPi();
+    const state = createRuntimeState();
+    state.registeredProviders.add("gpu");
+    mock.providers.set("gpu", { baseUrl: "https://gpu.example.com" });
+    registerBasaltCommand(mock.api, state, { globalPath, projectPath, env: {} });
+    assert.ok(mock.commandHandler);
+
+    const headlessCtx = createMockCtx({ mode: "print", confirms: [true] });
+    headlessCtx.ctx.hasUI = false;
+    await mock.commandHandler("remove gpu", headlessCtx.ctx);
+
+    assert.equal(headlessCtx.confirmPrompts.length, 0, "no confirmation prompt when hasUI is false");
+    assert.equal(headlessCtx.notifications.length, 1);
+    assert.equal(headlessCtx.notifications[0]?.level, "error");
+    assert.match(headlessCtx.notifications[0]?.msg ?? "", /requires an interactive confirmation/);
+    assert.ok(mock.providers.has("gpu"), "server is not removed without confirmation");
+    const untouched = JSON.parse(fs.readFileSync(globalPath, "utf8")) as {
+      servers: unknown[];
+    };
+    assert.equal(untouched.servers.length, 1, "global config is untouched");
+
+    // RPC mode has dialog-capable UI and keeps the confirmation flow.
+    const rpcCtx = createMockCtx({ mode: "rpc", confirms: [true] });
+    await mock.commandHandler("remove gpu", rpcCtx.ctx);
+
+    assert.equal(rpcCtx.confirmPrompts.length, 1);
+    assert.deepEqual(mock.unregistered, ["gpu"]);
+    const saved = JSON.parse(fs.readFileSync(globalPath, "utf8")) as {
+      servers: unknown[];
+    };
+    assert.equal(saved.servers.length, 0);
+  });
+
   it("cancels stale load monitors before unloading", async () => {
     const { globalPath, projectPath } = createTempPaths();
     // The server must stay configured so the unload takes the valid path.
@@ -5666,5 +5710,155 @@ describe("/basalt cancels load monitors when servers leave the configuration", (
       "cancelServer:off",
       "except:active",
     ]);
+  });
+});
+
+describe("PI_CODING_AGENT_DIR propagation in add, edit, and remove", () => {
+  it("uses PI_CODING_AGENT_DIR consistently for add (including duplicate detection with BASALT_URL), edit, and remove", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-basalt-agent-dir-"));
+    try {
+      const agentDir = path.join(dir, "custom-agent");
+      const customGlobalPath = path.join(agentDir, "basalt.json");
+      const customCacheDir = path.join(agentDir, "basalt-cache");
+      const projectPath = path.join(dir, ".pi", "basalt.json");
+      const injectedEnv = {
+        PI_CODING_AGENT_DIR: agentDir,
+        BASALT_URL: "https://env-fallback.example.com",
+      };
+      const mock = createMockPi();
+      const state = createRuntimeState();
+      state.saveModels = writeModelCache;
+      state.removeModels = removeModelCache;
+      registerBasaltCommand(mock.api, state, {
+        projectPath,
+        env: injectedEnv,
+        fetchImpl: async () => jsonResponse({
+          status: "ok",
+          api_key: false,
+          data: [{ id: "qwen", status: { value: "loaded" }, context_length: 32768 }],
+        }),
+      });
+      assert.ok(mock.commandHandler);
+
+      const addCtx = createMockCtx({
+        mode: "tui",
+        inputs: ["gpu", "https://first.example.com"],
+        selects: ["openai-completions"],
+      });
+      await mock.commandHandler("add", addCtx.ctx);
+      assert.ok(fs.existsSync(customGlobalPath));
+      let saved = JSON.parse(fs.readFileSync(customGlobalPath, "utf8"));
+      assert.equal(saved.servers.length, 1);
+      assert.equal(saved.servers[0].name, "gpu");
+      assert.equal(saved.servers[0].baseUrl, "https://first.example.com");
+      assert.ok(fs.existsSync(customCacheDir));
+      assert.equal(fs.readdirSync(customCacheDir).length, 1);
+      assert.ok(readModelCache(saved.servers[0], injectedEnv));
+
+      const dupCtx = createMockCtx({
+        mode: "tui",
+        inputs: ["gpu"],
+      });
+      await mock.commandHandler("add", dupCtx.ctx);
+      assert.ok(
+        dupCtx.notifications.some(
+          (n) => n.level === "error" && /Server "gpu" already exists\./.test(n.msg),
+        ),
+        `Expected duplicate-server error, got: ${JSON.stringify(dupCtx.notifications)}`,
+      );
+      saved = JSON.parse(fs.readFileSync(customGlobalPath, "utf8"));
+      assert.equal(saved.servers[0].baseUrl, "https://first.example.com");
+
+      const editCtx = createMockCtx({
+        mode: "tui",
+        inputs: ["https://edited.example.com", "", "32768"],
+        selects: ["openai-completions", "Yes", "No"],
+      });
+      await mock.commandHandler("edit gpu", editCtx.ctx);
+      saved = JSON.parse(fs.readFileSync(customGlobalPath, "utf8"));
+      assert.equal(saved.servers.length, 1);
+      assert.equal(saved.servers[0].baseUrl, "https://edited.example.com");
+
+      const removeCtx = createMockCtx({
+        mode: "tui",
+        confirms: [true],
+      });
+      await mock.commandHandler("remove gpu", removeCtx.ctx);
+      saved = JSON.parse(fs.readFileSync(customGlobalPath, "utf8"));
+      assert.deepEqual(saved.servers, []);
+      assert.equal(fs.readdirSync(customCacheDir).length, 0);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("reports the PI_CODING_AGENT_DIR global config path in /basalt doctor and project-only errors", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-basalt-doctor-dir-"));
+    try {
+      const agentDir = path.join(dir, "custom-agent");
+      const customGlobalPath = path.join(agentDir, "basalt.json");
+      const projectPath = path.join(dir, ".pi", "basalt.json");
+      fs.mkdirSync(agentDir, { recursive: true });
+      fs.mkdirSync(path.dirname(projectPath), { recursive: true });
+      fs.writeFileSync(
+        customGlobalPath,
+        JSON.stringify({ servers: [{ name: "gpu", baseUrl: "https://gpu.example.com" }] }),
+      );
+      fs.writeFileSync(
+        projectPath,
+        JSON.stringify({ servers: [{ name: "proj", baseUrl: "https://proj.example.com" }] }),
+      );
+      const mock = createMockPi();
+      registerBasaltCommand(mock.api, createRuntimeState(), {
+        projectPath,
+        env: { PI_CODING_AGENT_DIR: agentDir },
+        fetchImpl: async () => jsonResponse({
+          status: "ok",
+          data: [{ id: "qwen", status: { value: "loaded" }, context_length: 32768 }],
+        }),
+      });
+      assert.ok(mock.commandHandler);
+
+      const doctorCtx = createMockCtx({ mode: "rpc" });
+      await mock.commandHandler("doctor", doctorCtx.ctx);
+      assert.ok(
+        doctorCtx.notifications.some((n) => n.msg.includes(customGlobalPath) && n.msg.includes("found")),
+        `Expected doctor output to include found ${customGlobalPath}, got: ${JSON.stringify(doctorCtx.notifications)}`,
+      );
+
+      const editCtx = createMockCtx({ mode: "tui" });
+      await mock.commandHandler("edit proj", editCtx.ctx);
+      assert.ok(
+        editCtx.notifications.some((n) => n.level === "error" && n.msg.includes(`move it to ${customGlobalPath}.`)),
+        `Expected project-only error to mention ${customGlobalPath}, got: ${JSON.stringify(editCtx.notifications)}`,
+      );
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses interactive /basalt add and /basalt edit when hasUI is false", async () => {
+    const { globalPath, projectPath } = createTempPaths();
+    const mock = createMockPi();
+    registerBasaltCommand(mock.api, createRuntimeState(), {
+      globalPath,
+      projectPath,
+      env: {},
+    });
+    assert.ok(mock.commandHandler);
+
+    for (const mode of ["tui", undefined] as const) {
+      const addCtx = createMockCtx({ mode });
+      addCtx.ctx.hasUI = false;
+      await mock.commandHandler("add", addCtx.ctx);
+      assert.equal(addCtx.notifications[0]?.level, "error");
+      assert.match(addCtx.notifications[0]?.msg ?? "", /requires TUI mode/);
+
+      const editCtx = createMockCtx({ mode });
+      editCtx.ctx.hasUI = false;
+      await mock.commandHandler("edit gpu", editCtx.ctx);
+      assert.equal(editCtx.notifications[0]?.level, "error");
+      assert.match(editCtx.notifications[0]?.msg ?? "", /requires TUI mode/);
+    }
   });
 });

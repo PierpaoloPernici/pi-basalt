@@ -139,7 +139,7 @@ export async function syncServer(
       syncedAt: Date.now(),
     };
     state.results.set(server.name, result);
-    state.saveModels?.(server, mapped, secrets);
+    state.saveModels?.(server, mapped, secrets, options?.env);
     return result;
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -303,9 +303,10 @@ export function removeAndUnregisterServer(
   name: string,
   state: BasaltRuntimeState,
   globalPath?: string,
+  env?: NodeJS.ProcessEnv,
 ): boolean {
-  const { removed } = removeServer(name, globalPath);
-  if (removed) state.removeModels?.(name);
+  const { removed } = removeServer(name, globalPath, env);
+  if (removed) state.removeModels?.(name, env);
   forgetServerState(pi, state, name);
   return removed;
 }

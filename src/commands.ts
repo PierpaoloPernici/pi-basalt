@@ -7,8 +7,8 @@ import {
   wakeModel,
 } from "./client.ts";
 import {
-  DEFAULT_GLOBAL_CONFIG_PATH,
   formatSafeBaseUrl,
+  getGlobalConfigPath,
   getProjectConfigPath,
   isSecretReference,
   isInsecureRemoteBaseUrl,
@@ -41,6 +41,8 @@ import type {
 } from "./types.ts";
 import type { ModelEntry, ServerStatusExtras } from "./ui.ts";
 import {
+  isNonTui,
+  isTui,
   menuTitle,
   notify,
   formatColorsEnabled,
@@ -134,8 +136,9 @@ function notifyProjectOnlyServer(
   options?: BasaltCommandOptions,
 ): void {
   const projectPath = options?.projectPath ?? getProjectConfigPath();
+  const globalPath = options?.globalPath ?? getGlobalConfigPath(options?.env);
   notify(ctx,
-    `Server "${name}" is defined in the project config (${projectPath}). Edit that file or move it to ~/.pi/agent/basalt.json.`,
+    `Server "${name}" is defined in the project config (${projectPath}). Edit that file or move it to ${globalPath}.`,
     "error",
   );
 }
@@ -731,7 +734,7 @@ async function handleDoctor(
   options: CommandRuntime,
 ): Promise<void> {
   const env = options.env ?? process.env;
-  const globalPath = options.globalPath ?? DEFAULT_GLOBAL_CONFIG_PATH;
+  const globalPath = options.globalPath ?? getGlobalConfigPath(env);
   const projectPath = options.projectPath ?? getProjectConfigPath();
   let failed = false;
 
@@ -1105,7 +1108,7 @@ async function handleAdd(
   ctx: PiCommandContext,
   options?: BasaltCommandOptions,
 ): Promise<void> {
-  if (ctx.mode && ctx.mode !== "tui") {
+  if (isNonTui(ctx)) {
     notify(ctx,
       "Interactive /basalt add requires TUI mode.",
       "error",
@@ -1129,11 +1132,12 @@ async function handleAdd(
   }
 
   // Adding never overwrites: an existing server (global or project) must be
-  // edited explicitly instead of being replaced with a new entry. Pass an
-  // empty env so the in-memory BASALT_URL fallback does not shadow the name
-  // the user is about to save.
+  // edited explicitly instead of being replaced with a new entry. Resolve
+  // globalPath from options?.env first, then pass an empty env so the
+  // in-memory BASALT_URL fallback does not shadow the name being saved.
+  const globalPath = options?.globalPath ?? getGlobalConfigPath(options?.env);
   const existingConfig = loadConfig({
-    globalPath: options?.globalPath,
+    globalPath,
     projectPath: options?.projectPath,
     env: {},
   });
@@ -1238,7 +1242,7 @@ async function handleAdd(
     }
   }
 
-  upsertServer(server, options?.globalPath);
+  upsertServer(server, globalPath);
   if (!result.ok) recordSyncFailure(pi, state, result);
   options?.onRefresh?.();
 
@@ -1262,13 +1266,14 @@ async function handleEdit(
   rawName: string,
   options?: BasaltCommandOptions,
 ): Promise<void> {
-  if (ctx.mode && ctx.mode !== "tui") {
+  if (isNonTui(ctx)) {
     notify(ctx, "Interactive /basalt edit requires TUI mode.", "error");
     return;
   }
 
+  const globalPath = options?.globalPath ?? getGlobalConfigPath(options?.env);
   const config = loadConfig({
-    globalPath: options?.globalPath,
+    globalPath,
     projectPath: options?.projectPath,
     env: options?.env,
   });
@@ -1278,9 +1283,7 @@ async function handleEdit(
     // Same rules as the completions and the named form: a project-only server
     // cannot be edited here (the global write would not override it), so the
     // picker never offers one. State-only/env-fallback servers stay editable.
-    const globalFile = readConfigFile(
-      options?.globalPath ?? DEFAULT_GLOBAL_CONFIG_PATH,
-    );
+    const globalFile = readConfigFile(globalPath);
     const projectFile = readConfigFile(
       options?.projectPath ?? getProjectConfigPath(),
     );
@@ -1321,9 +1324,7 @@ async function handleEdit(
   // changed here: the project file would keep overriding the global entry.
   // Servers coming only from the BASALT_URL fallback stay editable and become
   // global entries.
-  const globalFile = readConfigFile(
-    options?.globalPath ?? DEFAULT_GLOBAL_CONFIG_PATH,
-  );
+  const globalFile = readConfigFile(globalPath);
   const globalEntry = globalFile?.servers.find((s) => s.name === name);
   const projectFile = readConfigFile(
     options?.projectPath ?? getProjectConfigPath(),
@@ -1481,7 +1482,7 @@ async function handleEdit(
         formatSafeBaseUrl(updatedGlobal.webUrl ?? updatedGlobal.baseUrl);
     if (changesBaseUrl || changesWebUrl) {
       notify(ctx,
-        "Project Basalt config cannot change the URL of an authenticated server. Update ~/.pi/agent/basalt.json.",
+        `Project Basalt config cannot change the URL of an authenticated server. Update ${globalPath}.`,
         "error",
       );
       return;
@@ -1490,7 +1491,7 @@ async function handleEdit(
 
   if (effectiveServer.enabled === false) {
     options?.lifecycle?.cancelServer(name);
-    upsertServer(updatedGlobal, options?.globalPath);
+    upsertServer(updatedGlobal, globalPath);
     state.syncTokens?.delete(name);
     state.syncTokenBaseUrls?.delete(name);
     state.results.delete(name);
@@ -1561,7 +1562,7 @@ async function handleEdit(
       baseForEdit.webUrl ?? baseForEdit.baseUrl,
       effectiveServer.webUrl ?? effectiveServer.baseUrl,
     );
-  upsertServer(updatedGlobal, options?.globalPath);
+  upsertServer(updatedGlobal, globalPath);
   if (endpointChanged) options?.lifecycle?.cancelServer(name);
   if (!result.ok) recordSyncFailure(pi, state, result);
   options?.onRefresh?.();
@@ -1586,10 +1587,11 @@ async function handleRemove(
   rawName: string,
   options?: BasaltCommandOptions,
 ): Promise<void> {
+  const globalPath = options?.globalPath ?? getGlobalConfigPath(options?.env);
   let name = rawName.trim();
 
   if (!name) {
-    if (ctx.mode && ctx.mode !== "tui") {
+    if (isNonTui(ctx)) {
       notify(ctx, "Usage: /basalt remove <name>", "error");
       return;
     }
@@ -1599,8 +1601,7 @@ async function handleRemove(
     let globalNames: string[] = [];
     try {
       globalNames = (
-        readConfigFile(options?.globalPath ?? DEFAULT_GLOBAL_CONFIG_PATH)
-          ?.servers ?? []
+        readConfigFile(globalPath)?.servers ?? []
       ).map((s) => s.name);
     } catch {
       // An unreadable global config offers nothing removable.
@@ -1608,7 +1609,7 @@ async function handleRemove(
     }
     if (globalNames.length === 0) {
       notify(ctx,
-        `No removable Basalt servers. /basalt remove only manages servers defined in the global config (${options?.globalPath ?? DEFAULT_GLOBAL_CONFIG_PATH}).`,
+        `No removable Basalt servers. /basalt remove only manages servers defined in the global config (${globalPath}).`,
         "info",
       );
       return;
@@ -1624,9 +1625,7 @@ async function handleRemove(
   // Removal only touches the global config. A project-only server would stay
   // defined after unregistration and be re-added by the next sync, so refuse
   // before asking for confirmation.
-  const globalFile = readConfigFile(
-    options?.globalPath ?? DEFAULT_GLOBAL_CONFIG_PATH,
-  );
+  const globalFile = readConfigFile(globalPath);
   const inGlobal = globalFile?.servers.some((s) => s.name === name) ?? false;
   if (!inGlobal) {
     if (isProjectServer(name, options)) {
@@ -1666,6 +1665,14 @@ async function handleRemove(
     return;
   }
 
+  if (ctx.hasUI === false) {
+    notify(ctx,
+      `/basalt remove "${name}" requires an interactive confirmation (TUI or RPC mode).`,
+      "error",
+    );
+    return;
+  }
+
   const confirmed = await ctx.ui.confirm(`Remove Basalt server "${name}"?`);
   if (!confirmed) {
     notify(ctx, `Removal of "${name}" canceled.`, "info");
@@ -1677,7 +1684,8 @@ async function handleRemove(
     pi,
     name,
     state,
-    options?.globalPath,
+    globalPath,
+    options?.env,
   );
   options?.onRefresh?.();
   if (removed) {
@@ -1772,7 +1780,7 @@ async function resolveModelTarget(
     }
 
     if (matches.length > 1) {
-      if (ctx.mode === "tui") {
+      if (isTui(ctx)) {
         const sorted = sortModelsForAction(matches, action);
         const choiceMap = new Map<string, ModelTarget>();
         const labels = sorted.map((entry) => {
@@ -1803,7 +1811,7 @@ async function resolveModelTarget(
     return undefined;
   }
 
-  if (ctx.mode && ctx.mode !== "tui") {
+  if (isNonTui(ctx)) {
     notify(ctx, `Usage: /basalt ${action} <server/model>`, "error");
     return undefined;
   }
@@ -1941,7 +1949,7 @@ async function handleBrowse(
   ctx: PiCommandContext,
   options: CommandRuntime,
 ): Promise<void> {
-  if (ctx.mode && ctx.mode !== "tui") {
+  if (isNonTui(ctx)) {
     notify(
       ctx,
       formatModelCatalog(state, {
@@ -2320,7 +2328,7 @@ export async function dispatchBasaltCommand(
   const rest =
     firstSpace === -1 ? "" : trimmed.slice(firstSpace + 1).trim();
 
-  if (!subcommand && ctx.mode === "tui") {
+  if (!subcommand && isTui(ctx)) {
     const action = await selectAction(ctx, state);
     if (!action) return;
     if (action === "browse") {

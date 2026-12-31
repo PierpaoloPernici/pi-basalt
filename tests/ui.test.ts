@@ -5,6 +5,7 @@ import type {
   BasaltRuntimeState,
   BasaltServerConfig,
   MappedBasaltModel,
+  PiCommandContext,
   ServerSyncResult,
 } from "../src/types.ts";
 import type { ModelEntry, ServerStatusExtras } from "../src/ui.ts";
@@ -14,6 +15,8 @@ import {
   formatModalities,
   formatModelCatalog,
   formatSyncFailure,
+  isNonTui,
+  isTui,
   menuTitle,
   notificationMarker,
   notify,
@@ -2216,4 +2219,42 @@ it("prefixes all Basalt notifications and preserves severity", () => {
     }, "Example", severity);
     assert.deepEqual(messages, [`${notificationMarker(process.env, 0)} Basalt: Example`]);
   }
+});
+
+describe("isTui / isNonTui", () => {
+  function ctx(overrides: { mode?: string; hasUI?: boolean; uiMode?: string } = {}): PiCommandContext {
+    return {
+      ...(overrides.mode !== undefined ? { mode: overrides.mode } : {}),
+      ...(overrides.hasUI !== undefined ? { hasUI: overrides.hasUI } : {}),
+      ui: {
+        ...(overrides.uiMode !== undefined ? { mode: overrides.uiMode } : {}),
+        notify() {},
+        async select() { return undefined; },
+        async input() { return undefined; },
+        async confirm() { return false; },
+      },
+    };
+  }
+
+  it("handles ctx.mode, ctx.ui.mode fallback, hasUI === false, rpc, and undefined", () => {
+    const tui = ctx({ mode: "tui" });
+    assert.equal(isTui(tui), true);
+    assert.equal(isNonTui(tui), false);
+
+    const uiFallback = ctx({ uiMode: "tui" });
+    assert.equal(isTui(uiFallback), true);
+    assert.equal(isNonTui(uiFallback), false);
+
+    const disabledUi = ctx({ mode: "tui", hasUI: false });
+    assert.equal(isTui(disabledUi), false);
+    assert.equal(isNonTui(disabledUi), true);
+
+    const rpc = ctx({ mode: "rpc" });
+    assert.equal(isTui(rpc), false);
+    assert.equal(isNonTui(rpc), true);
+
+    const unknown = ctx();
+    assert.equal(isTui(unknown), false);
+    assert.equal(isNonTui(unknown), false);
+  });
 });

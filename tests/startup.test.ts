@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import os, { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
@@ -227,5 +227,36 @@ test("startup discovery", async (t) => {
     shutdown.forEach((stop) => stop());
     assert.equal(signal?.aborted, true);
     await setImmediate();
+  });
+
+  await t.test("startup discovery and cache respect PI_CODING_AGENT_DIR", async (sub) => {
+    const customAgentDir = join(dir, "custom-agent-dir");
+    const customCacheDir = join(customAgentDir, "basalt-cache");
+    mkdirSync(customAgentDir, { recursive: true });
+    writeFileSync(
+      join(customAgentDir, "basalt.json"),
+      JSON.stringify({
+        servers: [{ name: "override", baseUrl: "http://localhost:9001" }],
+      }),
+    );
+    process.env.PI_CODING_AGENT_DIR = customAgentDir;
+    process.env.PI_BASALT_STARTUP_MS = "full";
+    sub.after(() => {
+      delete process.env.PI_CODING_AGENT_DIR;
+      delete process.env.PI_BASALT_STARTUP_MS;
+    });
+    sub.mock.method(globalThis, "fetch", async () =>
+      Response.json({ data: [{ id: "override-model" }] }),
+    );
+    const providers: string[] = [];
+    await extension({
+      registerProvider(name) { providers.push(name); },
+      unregisterProvider() {},
+      registerCommand() {},
+      on() {},
+    });
+    assert.deepEqual(providers, ["override"]);
+    assert.equal(existsSync(customCacheDir), true);
+    assert.equal(readdirSync(customCacheDir).length, 1);
   });
 });

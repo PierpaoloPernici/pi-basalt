@@ -13,9 +13,10 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import {
-  DEFAULT_GLOBAL_CONFIG_PATH,
   DEFAULT_STARTUP_BUDGET_MS,
   formatSafeBaseUrl,
+  getAgentDir,
+  getGlobalConfigPath,
   getProjectConfigPath,
   isInsecureRemoteBaseUrl,
   loadConfig,
@@ -52,7 +53,7 @@ async function withTempDirAsync(fn: (dir: string) => Promise<void>): Promise<voi
 describe("config paths", () => {
   it("computes default global and project config paths", () => {
     assert.equal(
-      DEFAULT_GLOBAL_CONFIG_PATH,
+      getGlobalConfigPath({}),
       path.join(os.homedir(), ".pi", "agent", "basalt.json"),
     );
     assert.equal(
@@ -63,6 +64,108 @@ describe("config paths", () => {
       getProjectConfigPath(),
       path.join(process.cwd(), ".pi", "basalt.json"),
     );
+  });
+
+  it("resolves getAgentDir and getGlobalConfigPath from PI_CODING_AGENT_DIR with ~ expansion and trimming", () => {
+    assert.equal(getAgentDir({}), path.join(os.homedir(), ".pi", "agent"));
+    assert.equal(
+      getAgentDir({ PI_CODING_AGENT_DIR: "   " }),
+      path.join(os.homedir(), ".pi", "agent"),
+    );
+    assert.equal(getAgentDir({ PI_CODING_AGENT_DIR: "~" }), os.homedir());
+    assert.equal(
+      getAgentDir({ PI_CODING_AGENT_DIR: "  ~/custom-agent  " }),
+      path.join(os.homedir(), "custom-agent"),
+    );
+    assert.equal(
+      getAgentDir({ PI_CODING_AGENT_DIR: "~\\custom\\agent" }),
+      path.join(os.homedir(), "custom\\agent"),
+    );
+    assert.equal(
+      getAgentDir({ PI_CODING_AGENT_DIR: "relative/agent-dir" }),
+      path.resolve("relative/agent-dir"),
+    );
+    assert.equal(
+      getGlobalConfigPath({}),
+      path.join(os.homedir(), ".pi", "agent", "basalt.json"),
+    );
+    assert.equal(
+      getGlobalConfigPath({ PI_CODING_AGENT_DIR: "/tmp/custom-pi-agent" }),
+      path.join("/tmp/custom-pi-agent", "basalt.json"),
+    );
+  });
+
+  it("uses PI_CODING_AGENT_DIR in saveGlobalConfig, upsertServer, removeServer, and loadConfig error messages", () => {
+    withTempDir((dir) => {
+      const agentDir = path.join(dir, "env-agent");
+      const env = { PI_CODING_AGENT_DIR: agentDir };
+      const expectedPath = path.join(agentDir, "basalt.json");
+      const projectPath = path.join(dir, "project.json");
+
+      saveGlobalConfig(
+        { servers: [{ name: "one", baseUrl: "http://127.0.0.1:8080", apiKey: "secret" }] },
+        undefined,
+        env,
+      );
+      assert.equal(
+        readConfigFile(expectedPath)?.servers.map((s) => s.name).join(","),
+        "one",
+      );
+
+      upsertServer({ name: "two", baseUrl: "http://127.0.0.1:8081" }, undefined, env);
+      assert.deepEqual(
+        readConfigFile(expectedPath)?.servers.map((s) => s.name),
+        ["one", "two"],
+      );
+
+      const { removed } = removeServer("two", undefined, env);
+      assert.equal(removed, true);
+      assert.deepEqual(
+        readConfigFile(expectedPath)?.servers.map((s) => s.name),
+        ["one"],
+      );
+
+      writeFileSync(
+        projectPath,
+        JSON.stringify({ servers: [{ name: "one", baseUrl: "http://127.0.0.1:9999" }] }),
+      );
+      assert.throws(
+        () => loadConfig({ projectPath, env }),
+        (err: unknown) =>
+          err instanceof Error &&
+          err.message.includes(`Update ${expectedPath}.`),
+      );
+      writeFileSync(
+        projectPath,
+        JSON.stringify({ servers: [{ name: "proj", baseUrl: "http://127.0.0.1:9999", apiKey: "bad" }] }),
+      );
+      assert.throws(
+        () => loadConfig({ projectPath, env }),
+        (err: unknown) =>
+          err instanceof Error &&
+          err.message.includes(`Set credentials in ${expectedPath}.`),
+      );
+    });
+  });
+
+  it("uses PI_CODING_AGENT_DIR in loadConfig when globalPath is omitted", () => {
+    withTempDir((dir) => {
+      const agentDir = path.join(dir, "agent");
+      mkdirSync(agentDir, { recursive: true });
+      writeFileSync(
+        path.join(agentDir, "basalt.json"),
+        JSON.stringify({
+          servers: [{ name: "custom", baseUrl: "http://127.0.0.1:8080" }],
+        }),
+      );
+      const loaded = loadConfig({
+        projectPath: path.join(dir, "missing-project.json"),
+        env: { PI_CODING_AGENT_DIR: agentDir },
+      });
+      assert.deepEqual(loaded.servers, [
+        { name: "custom", baseUrl: "http://127.0.0.1:8080" },
+      ]);
+    });
   });
 });
 

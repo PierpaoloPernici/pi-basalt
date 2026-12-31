@@ -4,7 +4,7 @@
 
 pi-basalt loads server settings from these sources, in order:
 
-1. Global configuration at `~/.pi/agent/basalt.json`, saved by the extension with `0600` permissions.
+1. Global configuration at `~/.pi/agent/basalt.json` (or `$PI_CODING_AGENT_DIR/basalt.json` when set; leading `~` is expanded), saved by the extension with `0600` permissions.
 2. Optional project configuration at `.pi/basalt.json`. Project entries merge with or override global servers by `name`.
 3. Environment fallback: when neither config file defines any servers and `BASALT_URL` is set, pi-basalt creates an in-memory server named `basalt`. `BASALT_API_KEY` is used only when it contains a nonblank value. Otherwise, discovery runs without an API key.
 
@@ -84,7 +84,7 @@ The `apiKey` field and values in `headers` support three forms:
 
 - **`$ENV_VAR` or `${ENV_VAR}`** reads the secret from the environment (recommended).
 - **`!command`** executes a shell command, such as `!cat ~/.basalt-key`, and keeps its trimmed output in memory only.
-- **Literal string** is stored in `~/.pi/agent/basalt.json` with `0600` permissions.
+- **Literal string** is stored in the global `basalt.json` (`~/.pi/agent/basalt.json`, or `$PI_CODING_AGENT_DIR/basalt.json` when set) with `0600` permissions.
 
 Resolved API keys and literal header values are never printed by `/basalt list` or included in error messages. HTTP redirects are never followed, so configured credentials are not forwarded to a redirect target. Command references resolve asynchronously and are cached briefly per environment, so readiness polling does not spawn a shell for every request.
 
@@ -124,9 +124,9 @@ Pi registers models from the local cache immediately and checks up to four enabl
 
 For servers without a usable cache, startup waits up to **300 ms** total. Requests continue in the background with their normal timeouts. Models discovered later may miss default model selection, session restore, `--model`, or `--list-models`.
 
-Successful discovery saves model IDs and capabilities under `~/.pi/agent/basalt-cache/` with file mode `0600`. Entries expire after 24 hours and are ignored when the server endpoint, credential configuration or model settings change. Changing the value behind an unchanged credential reference does not invalidate the cache. You can delete this directory to clear all entries.
+Successful discovery saves model IDs and capabilities under `~/.pi/agent/basalt-cache/` (or `$PI_CODING_AGENT_DIR/basalt-cache/` when set) with file mode `0600`. Entries expire after 24 hours and are ignored when the server endpoint, credential configuration or model settings change. Changing the value behind an unchanged credential reference does not invalidate the cache. You can delete this directory to clear all entries.
 
-To customize this per machine, set the top-level `startupBudgetMs` field in `~/.pi/agent/basalt.json` (or `.pi/basalt.json`):
+To customize this per machine, set the top-level `startupBudgetMs` field in the global `basalt.json` (`~/.pi/agent/basalt.json` or `$PI_CODING_AGENT_DIR/basalt.json`) or `.pi/basalt.json`:
 
 ```json
 {

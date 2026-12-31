@@ -88,4 +88,30 @@ describe("model cache", () => {
     writeModelCache(server, [], []);
     assert.equal(readModelCache(server), undefined);
   });
+
+  it("uses PI_CODING_AGENT_DIR when provided via env argument or process.env", () => {
+    const server: BasaltServerConfig = { name: "local", baseUrl: "http://localhost" };
+    const customDir = join(tempHome, "custom-agent");
+    const env = { PI_CODING_AGENT_DIR: customDir };
+
+    writeModelCache(server, [model()], [], env);
+    assert.equal(readdirSync(join(customDir, "basalt-cache")).length, 1);
+    assert.equal(readModelCache(server, env)?.[0]?.id, "m1");
+    assert.equal(readModelCache(server, {}), undefined);
+
+    removeModelCache(server.name, env);
+    assert.equal(readModelCache(server, env), undefined);
+
+    const prev = process.env.PI_CODING_AGENT_DIR;
+    process.env.PI_CODING_AGENT_DIR = customDir;
+    try {
+      writeModelCache(server, [model("m2")], []);
+      assert.equal(readModelCache(server)?.[0]?.id, "m2");
+      removeModelCache(server.name);
+      assert.equal(readModelCache(server), undefined);
+    } finally {
+      if (prev === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = prev;
+    }
+  });
 });

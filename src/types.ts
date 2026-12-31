@@ -196,6 +196,7 @@ export interface PiProviderConfigInput {
 }
 
 export interface PiUiContext {
+  mode?: string;
   notify(msg: string, level?: "info" | "warning" | "error"): void;
   /**
    * Updates an in-progress status line in place; passing `undefined` text
@@ -278,8 +279,8 @@ export interface ServerSyncResult {
 }
 
 export interface BasaltRuntimeState {
-  removeModels?: (name: string) => void;
-  saveModels?: (server: BasaltServerConfig, models: MappedBasaltModel[], secrets: string[]) => void;
+  removeModels?: (name: string, env?: NodeJS.ProcessEnv) => void;
+  saveModels?: (server: BasaltServerConfig, models: MappedBasaltModel[], secrets: string[], env?: NodeJS.ProcessEnv) => void;
   syncTokens?: Map<string, symbol>;
   /** Base URL each pending sync token belongs to; an entry missing here means stale/unowned. */
   syncTokenBaseUrls?: Map<string, string>;

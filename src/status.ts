@@ -1,6 +1,7 @@
 import type { createLifecycle } from "./lifecycle.ts";
 import { formatProviderId } from "./mapper.ts";
 import type { BasaltRuntimeState, PiCommandContext, PiExtensionAPI } from "./types.ts";
+import { isTui } from "./ui.ts";
 
 type Model = NonNullable<PiCommandContext["model"]>;
 
@@ -49,7 +50,7 @@ export function createStatus(
       const { server, id } = current;
       if (server.loadOnSelect === "lazy") return;
       if (server.loadOnSelect !== "always") {
-        if (ctx.hasUI === false || ctx.mode !== "tui") return;
+        if (!isTui(ctx)) return;
         const choice = await ctx.ui.select(
           `${model.provider} · ${id} is ${current.asleep ? "asleep" : "unloaded"}. Load it now?`,
           ["Load now", "Load on first message"],

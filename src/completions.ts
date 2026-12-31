@@ -1,5 +1,5 @@
 import {
-  DEFAULT_GLOBAL_CONFIG_PATH,
+  getGlobalConfigPath,
   getProjectConfigPath,
   loadConfig,
   readConfigFile,
@@ -117,7 +117,7 @@ export function getBasaltArgumentCompletions(
   const argPrefix = trimmedStart.slice(splitIndex).trimStart().toLowerCase();
 
   if (sub === "remove" || sub === "edit") {
-    const globalPath = options?.globalPath ?? DEFAULT_GLOBAL_CONFIG_PATH;
+    const globalPath = options?.globalPath ?? getGlobalConfigPath(options?.env);
     const projectPath = options?.projectPath ?? getProjectConfigPath();
 
     let globalFile: BasaltConfigFile | null = null;

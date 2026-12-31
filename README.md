@@ -88,7 +88,7 @@ Type `/basalt` followed by a space and press Tab for completions. Use `server/mo
 
 ## Configuration
 
-The wizard saves servers in `~/.pi/agent/basalt.json` with file permissions `0600`. You can also create the file yourself using this minimal example.
+The wizard saves servers in `~/.pi/agent/basalt.json` (or `$PI_CODING_AGENT_DIR/basalt.json` when set) with file permissions `0600`. You can also create the file yourself using this minimal example.
 
 ```json
 {

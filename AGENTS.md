@@ -24,7 +24,7 @@ Project conventions and release rules for `pi-basalt`.
 
 - Never log, display, echo, or pre-fill literal API keys in UI prompts, notifications, or error messages.
 - Reference-based secrets (`$ENV_VAR`, `${ENV_VAR}`, `!command`) may be shown as prompt defaults/hints, but resolved values must never be printed.
-- Persist `~/.pi/agent/basalt.json` with `0600` permissions.
+- Persist global `basalt.json` (in `$PI_CODING_AGENT_DIR`, defaulting to `~/.pi/agent/basalt.json`) with `0600` permissions.
 
 ## Verification
 

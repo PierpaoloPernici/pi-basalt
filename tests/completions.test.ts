@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -441,5 +441,29 @@ describe("getBasaltArgumentCompletions", () => {
     assert.deepEqual(getBasaltArgumentCompletions("ping ", state), []);
     assert.deepEqual(getBasaltArgumentCompletions("doctor ", state), []);
     assert.deepEqual(getBasaltArgumentCompletions("in", state).map((c) => c.value), ["info"]);
+  });
+
+  it("completes server names from PI_CODING_AGENT_DIR when globalPath is omitted", () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "pi-basalt-comp-env-"));
+    try {
+      const agentDir = path.join(tmpDir, "custom-agent");
+      mkdirSync(agentDir, { recursive: true });
+      writeFileSync(
+        path.join(agentDir, "basalt.json"),
+        JSON.stringify({
+          servers: [{ name: "custom-gpu", baseUrl: "http://gpu:8080" }],
+        }),
+      );
+      const completions = getBasaltArgumentCompletions("remove ", makeState([]), {
+        projectPath: path.join(tmpDir, "missing-project.json"),
+        env: { PI_CODING_AGENT_DIR: agentDir },
+      });
+      assert.deepEqual(
+        completions.map((c) => c.value),
+        ["remove custom-gpu"],
+      );
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

@@ -867,6 +867,19 @@ function modelStateColor(model: MappedBasaltModel): string {
   }
 }
 
+export function resolveUiMode(ctx: PiCommandContext): string | undefined {
+  return ctx.mode ?? ctx.ui?.mode;
+}
+
+export function isTui(ctx: PiCommandContext): boolean {
+  return ctx.hasUI !== false && resolveUiMode(ctx) === "tui";
+}
+
+export function isNonTui(ctx: PiCommandContext): boolean {
+  const mode = resolveUiMode(ctx);
+  return ctx.hasUI === false || (mode !== undefined && mode !== "tui");
+}
+
 /**
  * True when the current command context can render ANSI colors: the TUI on a
  * terminal with at least 16 colors and no NO_COLOR/dumb terminal request.
@@ -876,8 +889,8 @@ export function formatColorsEnabled(
   env: NodeJS.ProcessEnv = process.env,
 ): boolean {
   if (env.NO_COLOR || env.TERM === "dumb") return false;
-  return ctx.mode === "tui" && process.stdout.isTTY
-    ? process.stdout.getColorDepth() >= 16
+  return isTui(ctx) && process.stdout.isTTY
+    ? (process.stdout.getColorDepth?.() ?? 0) >= 16
     : false;
 }
 
@@ -1406,8 +1419,9 @@ export function notificationMarker(env: NodeJS.ProcessEnv, colors: number): stri
 }
 
 function brand(ctx: PiCommandContext): string {
-  const colors = ctx.mode === "tui" && process.stdout.isTTY
-    ? 2 ** process.stdout.getColorDepth()
+  const depth = process.stdout.getColorDepth?.();
+  const colors = isTui(ctx) && process.stdout.isTTY && typeof depth === "number"
+    ? 2 ** depth
     : 0;
   return `${notificationMarker(process.env, colors)} Basalt`;
 }
