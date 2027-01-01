@@ -6,8 +6,8 @@ Security fixes are applied to the latest released version of `pi-basalt`.
 
 | Version | Supported |
 | --- | --- |
-| 0.7.x | Yes |
-| < 0.7 | No |
+| 0.8.x | Yes |
+| < 0.8 | No |
 
 ## Reporting a vulnerability
 
@@ -35,7 +35,7 @@ Pi. It ships with **zero runtime dependencies** (Node.js built-ins only).
   (`!command`) or literals. Resolved values stay in memory, `!command` output is briefly cached
   per environment, and neither resolved nor literal secrets are printed by `/basalt list`,
   prompts, notifications or error messages.
-- Discovery, model control and load failure details redact API keys and header values resolved for the request.
+- Discovery, model control, answer-now and load failure details redact API keys and header values resolved for the request.
 
 ### Network
 
@@ -43,7 +43,7 @@ Pi. It ships with **zero runtime dependencies** (Node.js built-ins only).
   forwarded to a redirect target.
 - Base URLs that embed credentials, query parameters or hash fragments are rejected.
 - When credentials are configured for a plain `http://` URL on a non-loopback host, `/basalt
-  add` and `/basalt edit` warn about the risk before any validation request is sent, and
+  add`, `/basalt edit` and enabling a server warn about the risk before any validation request is sent, and
   `/basalt doctor` flags insecure `baseUrl` and `webUrl` endpoints. Project overrides cannot
   redirect the control endpoint of an authenticated server.
 - JSON responses are capped at 10 MiB and oversized bodies are rejected and cancelled.

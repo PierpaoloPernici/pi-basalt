@@ -2,19 +2,23 @@
 
 ## [Unreleased]
 
+## [0.8.0] - 2027-01-01
+
+_Session Affinity, Thinking Budgets & Answer Now_
+
 ### Added
 
-- Allow editing `loadOnSelect` from the `/basalt edit` TUI wizard with descriptive option labels (`ask — prompt before loading`, `always — load in background`, `lazy — load on first message`).
-- Document per-model compaction thresholds using Pi's native `compaction.modelOverrides` settings (`reserveTokens` and `keepRecentTokens`, keyed by `<server-name>/<model-id>`), including how summary requests inherit the model's `reasoningBudget`.
-- Add `/basalt answer-now` to call `POST /v1/answer_now` on the active Basalt server with the current Pi session id, ending the running reply's thinking so it answers immediately. Refusals and errors (no running request, already answering, network or auth failures) are reported without echoing credentials.
-- Add per-model thinking budgets via `modelOverrides.<id>.reasoningBudget` (a map of Pi thinking levels to positive token counts), sent to Basalt as `reasoning_budget_tokens` on `openai-completions` and `openai-responses`. Unlisted levels keep the server budget/answer room; `anthropic-messages` already receives `thinking.budget_tokens` from Pi, so per-model overrides do not apply there.
-- Send Basalt session affinity on Pi inference requests: models now ask Pi for session headers on `openai-completions` and `anthropic-messages` (`openai-responses` already sends `session-id`), and provider headers include `x-session-conversations: 1` unless `headers` overrides it case-insensitively. Conversations stay on their own Basalt slot, keep their KV prefix with `--max-running` above 1, and preserve the pinned session date on models whose template supports it.
-- Add **Enable/Disable server** to the `/basalt` **Manage servers** menu. The picker lists global-config servers with their effective state; disabling saves `enabled: false`, cancels active load monitors, unregisters the provider and clears runtime state, while enabling saves `enabled: true` and syncs the server immediately (honoring project overrides and warning about plain-HTTP credentials before discovery). Project entries that set `enabled` control the state and are refused with a pointer to the project config file; an unreadable or invalid project config is reported before prompting or writing.
-- Respect `PI_CODING_AGENT_DIR` (with `~` expansion and `~/.pi/agent` fallback) when resolving the global `basalt.json` path and model cache directory. Error and guidance messages now display the resolved global config path.
+- **Session affinity & KV cache pinning**: Pi inference requests now send Basalt session affinity headers (`x-session-affinity` on `openai-completions` and `anthropic-messages`; `openai-responses` already sends `session-id`) and include `x-session-conversations: 1` by default (overridable case-insensitively via `headers`, e.g. `"0"` to opt out). Conversations stay pinned to their own Basalt slot with `--max-running > 1`, preserving KV prefixes and pinned session dates on supporting dialects.
+- **Per-model thinking budgets (`reasoningBudget`)**: `modelOverrides.<id>.reasoningBudget` maps Pi thinking levels (`minimal`–`max`) to positive token counts (validated in `schema/basalt.schema.json`), forwarded as Basalt's `reasoning_budget_tokens` on `openai-completions` and `openai-responses`. Unlisted levels keep Basalt's server budget/answer room; `anthropic-messages` continues using Pi's `thinking.budget_tokens`.
+- **`/basalt answer-now`**: sends `POST /v1/answer_now` to the active Basalt server (`baseUrl`) with the current Pi session ID, ending the running reply's thinking so it answers immediately. Refusals and errors are reported without echoing credentials.
+- **Enable/Disable server in TUI**: added **Enable/Disable server** under `/basalt` → **Manage servers**. Disabling saves `enabled: false`, cancels active load monitors, unregisters the provider and clears runtime state; enabling saves `enabled: true`, honors project overrides, warns on plain-HTTP credentials and syncs immediately. Project-controlled `enabled` entries and invalid/unreadable project configs are reported clearly before writing.
+- **Edit `loadOnSelect` from `/basalt edit`**: the TUI wizard now lets you select `ask`, `always`, or `lazy` with descriptive labels.
+- **`PI_CODING_AGENT_DIR` support**: global `basalt.json` and the model cache directory respect `PI_CODING_AGENT_DIR` (with `~` expansion and `~/.pi/agent` fallback), and error and guidance messages show the resolved global path.
+- **Per-model compaction docs**: documented Pi's native `compaction.modelOverrides` (`reserveTokens`, `keepRecentTokens`) keyed by `<server-name>/<model-id>`, including how summary requests inherit `reasoningBudget`.
 
 ### Changed
 
-- Centralize TUI mode detection (`isTui` / `isNonTui`): interactive commands now also reject or bypass prompts when `ctx.hasUI === false` (including `/basalt remove <name>` before its confirmation dialog), UI mode falls back to `ctx.ui.mode` when `ctx.mode` is unset, and terminal color detection safely guards `process.stdout.getColorDepth`.
+- **Centralized TUI mode detection (`isTui` / `isNonTui`)**: interactive commands now also reject or bypass prompts when `ctx.hasUI === false` (including `/basalt remove <name>` before confirmation), UI mode falls back to `ctx.ui.mode` when `ctx.mode` is unset, and color-depth checks guard `process.stdout.getColorDepth`.
 
 ## [0.7.0] - 2026-12-30
 
@@ -219,7 +223,8 @@ _Faster Startup & Background Model Discovery_
 - Pi discovers Basalt models automatically and shows their capabilities in `/model`.
 - Use `/basalt` to manage servers, browse models, switch models, and load or unload them.
 
-[Unreleased]: https://github.com/PierpaoloPernici/pi-basalt/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/PierpaoloPernici/pi-basalt/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/PierpaoloPernici/pi-basalt/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/PierpaoloPernici/pi-basalt/compare/v0.6.1...v0.7.0
 [0.6.1]: https://github.com/PierpaoloPernici/pi-basalt/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/PierpaoloPernici/pi-basalt/compare/v0.5.1...v0.6.0
