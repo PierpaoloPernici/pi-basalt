@@ -23,6 +23,7 @@ import type {
   BasaltApiProtocol,
   BasaltConfigFile,
   BasaltHealthResponse,
+  HostKind,
   BasaltRuntimeState,
   BasaltServerConfig,
   PiCommandContext,
@@ -247,6 +248,7 @@ async function selectServerToEdit(
 async function promptEditFields(
   ctx: PiCommandContext,
   baseForEdit: BasaltServerConfig,
+  host?: HostKind,
 ): Promise<BasaltServerConfig | undefined> {
   const safeExistingUrl = formatSafeBaseUrl(baseForEdit.baseUrl);
   const rawUrl = await ctx.ui.input(
@@ -367,22 +369,27 @@ async function promptEditFields(
   }
   const includeVideoModality = includeVideoChoice === "Yes";
 
-  const currentLoadOnSelect = baseForEdit.loadOnSelect ?? "ask";
-  const orderedLoadOnSelect: LoadOnSelectMode[] = [
-    currentLoadOnSelect,
-    ...LOAD_ON_SELECT_MODES.filter((mode) => mode !== currentLoadOnSelect),
-  ];
-  const selectedLoadOnSelect = await ctx.ui.select(
-    "Load model on select",
-    orderedLoadOnSelect.map((mode) => LOAD_ON_SELECT_LABELS[mode]),
-  );
-  if (selectedLoadOnSelect === undefined) {
-    notify(ctx, "Edit server canceled.", "info");
-    return undefined;
+  let loadOnSelect = baseForEdit.loadOnSelect;
+  // OMP has no model_select event, so this question cannot trigger the
+  // immediate-selection behavior that loadOnSelect controls.
+  if (host !== "omp") {
+    const currentLoadOnSelect = baseForEdit.loadOnSelect ?? "ask";
+    const orderedLoadOnSelect: LoadOnSelectMode[] = [
+      currentLoadOnSelect,
+      ...LOAD_ON_SELECT_MODES.filter((mode) => mode !== currentLoadOnSelect),
+    ];
+    const selectedLoadOnSelect = await ctx.ui.select(
+      "Load model on select",
+      orderedLoadOnSelect.map((mode) => LOAD_ON_SELECT_LABELS[mode]),
+    );
+    if (selectedLoadOnSelect === undefined) {
+      notify(ctx, "Edit server canceled.", "info");
+      return undefined;
+    }
+    loadOnSelect = orderedLoadOnSelect.find(
+      (mode) => LOAD_ON_SELECT_LABELS[mode] === selectedLoadOnSelect,
+    ) ?? currentLoadOnSelect;
   }
-  const loadOnSelect = orderedLoadOnSelect.find(
-    (mode) => LOAD_ON_SELECT_LABELS[mode] === selectedLoadOnSelect,
-  ) ?? currentLoadOnSelect;
 
   const updatedGlobal: BasaltServerConfig = {
     ...baseForEdit,
@@ -391,7 +398,7 @@ async function promptEditFields(
     maxTokensCap: parsedMaxTokens,
     includeUnloaded,
     includeVideoModality,
-    loadOnSelect,
+    ...(host === "omp" ? {} : { loadOnSelect }),
   };
   if (nextApiKey !== undefined) {
     updatedGlobal.apiKey = nextApiKey;
@@ -600,7 +607,7 @@ export async function handleEdit(
   }
 
   const baseForEdit = globalEntry ?? existing;
-  const updatedGlobal = await promptEditFields(ctx, baseForEdit);
+  const updatedGlobal = await promptEditFields(ctx, baseForEdit, options?.host);
   if (!updatedGlobal) return;
 
   await validateAndSaveEdit(pi, state, ctx, {
