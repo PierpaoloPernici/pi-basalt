@@ -259,4 +259,192 @@ test("startup discovery", async (t) => {
     assert.equal(existsSync(customCacheDir), true);
     assert.equal(readdirSync(customCacheDir).length, 1);
   });
+
+  await t.test("invalid global config notifies on session_start without registering providers", async () => {
+    rmSync(".pi/agent/basalt-cache", { recursive: true, force: true });
+    writeFileSync(configPath, "{not valid json");
+    delete process.env.PI_BASALT_STARTUP_MS;
+    const providers: string[] = [];
+    const sessionStartHandlers: Array<(event: unknown, ctx: PiCommandContext) => Promise<void> | void> = [];
+    await extension({
+      registerProvider(name) { providers.push(name); },
+      unregisterProvider() {},
+      registerCommand() {},
+      on(event, handler) {
+        if (event === "session_start") sessionStartHandlers.push(handler);
+      },
+    });
+    assert.deepEqual(providers, []);
+    assert.ok(sessionStartHandlers.length >= 1);
+    const notifications: Array<{ msg: string; level?: string }> = [];
+    const ctx = {
+      ui: {
+        notify(msg: string, level?: "info" | "warning" | "error") {
+          notifications.push({ msg, level });
+        },
+      },
+    } as unknown as PiCommandContext;
+    for (const handler of sessionStartHandlers) {
+      await handler({}, ctx);
+    }
+    assert.equal(notifications.length, 1);
+    assert.equal(notifications[0]!.level, "warning");
+    assert.match(notifications[0]!.msg, /Startup sync failed: .* Run \/basalt refresh to retry\./);
+  });
+
+  await t.test("warm startup preserves modelOverrides name on provisional cached model", async (sub) => {
+    rmSync(".pi/agent/basalt-cache", { recursive: true, force: true });
+    writeFileSync(configPath, JSON.stringify({
+      servers: [{
+        name: "test",
+        baseUrl: "http://localhost:9000",
+        modelOverrides: { demo: { name: "Custom Demo" } },
+      }],
+    }));
+    process.env.PI_BASALT_STARTUP_MS = "full";
+    sub.after(() => {
+      delete process.env.PI_BASALT_STARTUP_MS;
+    });
+    let callCount = 0;
+    let resolvePending!: (value: Response) => void;
+    const pending = new Promise<Response>((resolve) => { resolvePending = resolve; });
+    sub.mock.method(globalThis, "fetch", () => {
+      callCount += 1;
+      return callCount === 1 ? Response.json({ data: [{ id: "demo" }] }) : pending;
+    });
+    const registeredNames: string[] = [];
+    const pi: PiExtensionAPI = {
+      registerProvider(_, config) {
+        registeredNames.push(config.models![0]!.name);
+      },
+      unregisterProvider() {},
+      registerCommand() {},
+      on() {},
+    };
+    await extension(pi);
+    delete process.env.PI_BASALT_STARTUP_MS;
+    const startup = extension(pi);
+    await setImmediate();
+    assert.equal(registeredNames[1], "? cached · Custom Demo");
+    resolvePending(Response.json({ data: [{ id: "demo" }] }));
+    await startup;
+    await setImmediate();
+  });
+
+  await t.test("provisional cache registration failure does not abort startup", async (sub) => {
+    writeConfig();
+    process.env.PI_BASALT_STARTUP_MS = "full";
+    sub.after(() => {
+      delete process.env.PI_BASALT_STARTUP_MS;
+    });
+    let fetchCount = 0;
+    let resolvePending!: (value: Response) => void;
+    const pending = new Promise<Response>((resolve) => { resolvePending = resolve; });
+    sub.mock.method(globalThis, "fetch", () => {
+      fetchCount += 1;
+      return fetchCount === 1 ? Response.json({ data: [{ id: "demo" }] }) : pending;
+    });
+    await extension({
+      registerProvider() {},
+      unregisterProvider() {},
+      registerCommand() {},
+      on() {},
+    });
+    delete process.env.PI_BASALT_STARTUP_MS;
+    let attempts = 0;
+    const providers: string[] = [];
+    const startup = extension({
+      registerProvider(name) {
+        attempts += 1;
+        if (attempts === 1) throw new Error("boom");
+        providers.push(name);
+      },
+      unregisterProvider() {},
+      registerCommand() {},
+      on() {},
+    });
+    await setImmediate();
+    assert.equal(attempts, 1);
+    assert.deepEqual(providers, []);
+    resolvePending(Response.json({ data: [{ id: "demo" }] }));
+    await startup;
+    await setImmediate();
+    assert.deepEqual(providers, ["test"]);
+  });
+
+  await t.test("session_start notifies on failed discovery and skips notification after shutdown", async (sub) => {
+    sub.after(() => {
+      delete process.env.PI_BASALT_STARTUP_MS;
+    });
+
+    await sub.test("notifies warning when discovery fails", async (inner) => {
+      writeConfig();
+      process.env.PI_BASALT_STARTUP_MS = "0";
+      inner.mock.method(globalThis, "fetch", async () => {
+        throw new Error("boom");
+      });
+      const sessionStartHandlers: Array<(event: unknown, ctx: PiCommandContext) => Promise<void> | void> = [];
+      await extension({
+        registerProvider() {},
+        unregisterProvider() {},
+        registerCommand() {},
+        on(event, handler) {
+          if (event === "session_start") sessionStartHandlers.push(handler);
+        },
+      });
+      assert.ok(sessionStartHandlers.length >= 1);
+      const notifications: Array<{ msg: string; level?: string }> = [];
+      const ctx = {
+        ui: {
+          notify(msg: string, level?: "info" | "warning" | "error") {
+            notifications.push({ msg, level });
+          },
+        },
+      } as unknown as PiCommandContext;
+      for (const handler of sessionStartHandlers) {
+        await handler({}, ctx);
+      }
+      await setImmediate();
+      assert.equal(notifications.length, 1);
+      assert.equal(notifications[0]!.level, "warning");
+      assert.match(notifications[0]!.msg, /test.*Run \/basalt refresh/);
+    });
+
+    await sub.test("does not notify when session_shutdown aborts discovery", async (inner) => {
+      writeConfig();
+      process.env.PI_BASALT_STARTUP_MS = "0";
+      let rejectFetch!: (reason?: unknown) => void;
+      inner.mock.method(globalThis, "fetch", () => new Promise<Response>((_resolve, reject) => {
+        rejectFetch = reject;
+      }));
+      const handlers = new Map<string, Array<(event: unknown, ctx: PiCommandContext) => Promise<void> | void>>();
+      await extension({
+        registerProvider() {},
+        unregisterProvider() {},
+        registerCommand() {},
+        on(event, handler) {
+          const list = handlers.get(event) ?? [];
+          list.push(handler);
+          handlers.set(event, list);
+        },
+      });
+      const notifications: Array<{ msg: string; level?: string }> = [];
+      const ctx = {
+        ui: {
+          notify(msg: string, level?: "info" | "warning" | "error") {
+            notifications.push({ msg, level });
+          },
+        },
+      } as unknown as PiCommandContext;
+      for (const handler of handlers.get("session_start") ?? []) {
+        await handler({}, ctx);
+      }
+      for (const handler of handlers.get("session_shutdown") ?? []) {
+        await handler({}, ctx);
+      }
+      rejectFetch(new Error("boom"));
+      await setImmediate();
+      assert.deepEqual(notifications, []);
+    });
+  });
 });
