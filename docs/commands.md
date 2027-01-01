@@ -86,6 +86,7 @@ A successful health probe can coexist with a discovery failure. Check the **Mode
 | `/basalt unload [server/model]` | Sends `POST /v1/unload` to the target server (at `webUrl` when configured, otherwise `baseUrl`) and refreshes its state only if the server is still enabled and configured with the same base URL. A server disabled, removed or reconfigured during the request has its stale state cleaned up instead of re-registered, while state and pending syncs already belonging to the new configuration are preserved. |
 | `/basalt sleep [server/model]` | Sends `POST /sleep` with `{"model": NAME}` (at `webUrl` when configured, otherwise `baseUrl`), cancels any active load monitor and refreshes model states with the same stale-config guard as unload. The model's next request wakes it. |
 | `/basalt wake [server/model]` | Sends `POST /wake` with `{"model": NAME}` (at `webUrl` when configured, otherwise `baseUrl`) and refreshes model states with the same stale-config guard. |
+| `/basalt answer-now` | Sends `POST /v1/answer_now` on the active server (at `baseUrl`, the API listener) with the current Pi session id, ending the active reply's thinking so it continues to its answer in the same response. Requires an active Basalt model; reports refusals such as no running request or a reply already answering without echoing credentials. |
 
 While `/basalt sleep` or `/basalt wake` is in flight, transient status feedback is shown and cleared in `finally`, including on refusals or failures.
 

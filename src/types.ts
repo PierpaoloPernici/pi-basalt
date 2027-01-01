@@ -237,6 +237,7 @@ export interface PiCommandContext {
   hasUI?: boolean;
   ui: PiUiContext;
   modelRegistry?: PiModelRegistry;
+  readonly sessionManager?: { getSessionId(): string };
 }
 
 export interface PiExtensionAPI {

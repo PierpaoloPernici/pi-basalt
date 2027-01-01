@@ -28,6 +28,7 @@ export const BASALT_SUBCOMMANDS: readonly PiArgumentCompletion[] = [
   { value: "unload", label: "unload — unload a model" },
   { value: "sleep", label: "sleep — put a model to sleep (free VRAM, keep RAM)" },
   { value: "wake", label: "wake — wake a sleeping model" },
+  { value: "answer-now", label: "answer-now — end the active reply's thinking and answer now" },
 ];
 
 /** Deterministic order for server completion candidates. */

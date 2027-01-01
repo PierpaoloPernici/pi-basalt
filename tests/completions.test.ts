@@ -79,6 +79,7 @@ describe("BASALT_SUBCOMMANDS", () => {
       [
         "list", "status", "info", "ping", "doctor", "use", "refresh",
         "add", "edit", "remove", "load", "unload", "sleep", "wake",
+        "answer-now",
       ],
     );
   });

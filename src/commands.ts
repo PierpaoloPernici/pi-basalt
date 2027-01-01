@@ -1,5 +1,6 @@
 import {
   BasaltClientError,
+  answerNow,
   fetchHealth,
   fetchMetrics,
   sleepModel,
@@ -118,6 +119,7 @@ const USAGE_TEXT = [
   "  unload [server/model] Unload a model from a Basalt server",
   "  sleep [server/model] Put a model to sleep (free VRAM, keep RAM)",
   "  wake [server/model]  Wake a sleeping model",
+  "  answer-now           End the active reply's thinking and answer now",
 ].join("\n");
 
 function isApiProtocol(value: string): value is BasaltApiProtocol {
@@ -2472,6 +2474,102 @@ async function handleModelControl(
   await refreshAfterModelControl(pi, state, ctx, action, target, options);
 }
 
+async function handleAnswerNow(
+  state: BasaltRuntimeState,
+  ctx: PiCommandContext,
+  options: CommandRuntime,
+): Promise<void> {
+  const providerId = ctx.model?.provider?.trim();
+  if (!providerId) {
+    notify(ctx,
+      "No active Basalt model. Select a Basalt model with /model before running /basalt answer-now.",
+      "error",
+    );
+    return;
+  }
+
+  let configured: BasaltServerConfig[] | undefined;
+  try {
+    configured = loadConfig({
+      globalPath: options.globalPath,
+      projectPath: options.projectPath,
+      env: options.env,
+    }).servers;
+  } catch {
+    configured = undefined;
+  }
+  const configuredMatch = configured?.find(
+    (server) => formatProviderId(server.name) === providerId,
+  );
+  // Fall back to runtime state only when the configuration could not be
+  // loaded at all; a readable config that no longer defines the active
+  // server must not forward the call to a stale runtime entry.
+  const runtimeMatch = configured === undefined
+    ? Array.from(state.results.values(), (result) => result.server).find(
+        (server) => formatProviderId(server.name) === providerId,
+      )
+    : undefined;
+  const server = configuredMatch ?? runtimeMatch;
+  if (!server) {
+    notify(ctx,
+      `Active model provider "${sanitizeText(providerId, ECHO_MAX_LENGTH)}" is not a configured Basalt server.`,
+      "error",
+    );
+    return;
+  }
+  if (server.enabled === false) {
+    notify(ctx, `Server "${sanitizeText(server.name, ECHO_MAX_LENGTH)}" is disabled.`, "warning");
+    return;
+  }
+
+  const sessionId = ctx.sessionManager?.getSessionId?.();
+  const trimmedSessionId = typeof sessionId === "string" ? sessionId.trim() : "";
+  if (!trimmedSessionId) {
+    notify(ctx,
+      "Cannot determine the current session id. Run /basalt answer-now from an active Pi session.",
+      "error",
+    );
+    return;
+  }
+
+  try {
+    const body = await answerNow(server, { sessionId: trimmedSessionId }, {
+      env: options.env,
+      fetchImpl: options.fetchImpl,
+      ...(options.signal ? { signal: options.signal } : {}),
+    });
+    const rawRequestId = typeof body.request_id === "string" ? body.request_id : "";
+    const rawAnswerState = typeof body.state === "string" ? body.state : "";
+    const requestId = sanitizeText(
+      scrubServerSecrets(rawRequestId, server),
+      ECHO_MAX_LENGTH,
+    );
+    const answerState = sanitizeText(
+      scrubServerSecrets(rawAnswerState, server),
+      ECHO_MAX_LENGTH,
+    );
+    const details = [
+      requestId ? `request ${requestId}` : "",
+      answerState ? `state ${answerState}` : "",
+    ].filter((part) => part.length > 0);
+    const suffix = details.length > 0 ? ` (${details.join(", ")})` : "";
+    notify(ctx,
+      `Requested answer now on "${sanitizeText(server.name, ECHO_MAX_LENGTH)}"${suffix}.`,
+      "info",
+    );
+  } catch (err) {
+    const baseError = scrubServerSecrets(errorMessage(err), server);
+    const detail = err instanceof BasaltClientError && err.detail
+      ? scrubServerSecrets(err.detail, server)
+      : undefined;
+    const safeError = detail ? `${baseError}: ${detail}` : baseError;
+    notify(ctx,
+      `Failed to request answer now on "${sanitizeText(server.name, ECHO_MAX_LENGTH)}": ${safeError}`,
+      "error",
+    );
+  }
+}
+
 async function handleModelLifecycle(
   pi: PiExtensionAPI,
   state: BasaltRuntimeState,
@@ -2572,6 +2670,9 @@ export async function dispatchBasaltCommand(
       return;
     case "wake":
       await handleModelLifecycle(pi, state, ctx, "wake", rest, options);
+      return;
+    case "answer-now":
+      await handleAnswerNow(state, ctx, options);
       return;
     default:
       notify(ctx,

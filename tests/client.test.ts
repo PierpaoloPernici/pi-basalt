@@ -6,6 +6,7 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import {
   BasaltClientError,
+  answerNow,
   buildAuthHeaders,
   fetchHealth,
   fetchMetrics,
@@ -892,6 +893,95 @@ describe("fetchMetrics", () => {
       },
     );
     assert.ok(performance.now() - started < 1_000);
+  });
+});
+
+describe("answerNow", () => {
+  it("POSTs the session id to the API listener with auth and custom headers", async () => {
+    let calledUrl = "";
+    let calledMethod = "";
+    let seenHeaders: Headers | undefined;
+    let seenBody = "";
+    const result = await answerNow(
+      {
+        name: "gpu",
+        baseUrl: "https://gpu.example.com/basalt/v1/",
+        webUrl: "https://web.example.com",
+        apiKey: "key-1",
+        headers: { "X-Trace": "t1" },
+      },
+      { sessionId: "  sess-1  " },
+      {
+        fetchImpl: async (input, init) => {
+          calledUrl = String(input);
+          calledMethod = init?.method ?? "";
+          seenHeaders = new Headers(init?.headers);
+          seenBody = typeof init?.body === "string" ? init.body : "";
+          return jsonResponse({
+            object: "answer_now",
+            request_id: "chatcmpl-1",
+            state: "thinking",
+          });
+        },
+      },
+    );
+
+    assert.equal(calledUrl, "https://gpu.example.com/basalt/v1/answer_now");
+    assert.equal(calledMethod, "POST");
+    assert.equal(seenHeaders?.get("authorization"), "Bearer key-1");
+    assert.equal(seenHeaders?.get("x-trace"), "t1");
+    assert.equal(seenHeaders?.get("content-type"), "application/json");
+    assert.deepEqual(JSON.parse(seenBody), { session_id: "sess-1" });
+    assert.deepEqual(result, {
+      object: "answer_now",
+      request_id: "chatcmpl-1",
+      state: "thinking",
+    });
+  });
+
+  it("rejects a call without a request_id or session_id before any fetch", async () => {
+    let fetchCalls = 0;
+    await assert.rejects(
+      () => answerNow(
+        { name: "gpu", baseUrl: "http://gpu.example:8080" },
+        {},
+        {
+          fetchImpl: async () => {
+            fetchCalls += 1;
+            return jsonResponse({});
+          },
+        },
+      ),
+      /request_id or session_id/,
+    );
+    assert.equal(fetchCalls, 0);
+  });
+
+  it("supports request_id targets and propagates sanitized HTTP refusals", async () => {
+    let seenBody = "";
+    const refused = await answerNow(
+      { name: "gpu", baseUrl: "http://gpu.example:8080", apiKey: "sk-secret-key" },
+      { requestId: " chatcmpl-9 " },
+      {
+        fetchImpl: async (_input, init) => {
+          seenBody = typeof init?.body === "string" ? init.body : "";
+          return jsonResponse({
+            error: {
+              code: "not_thinking",
+              message: "request chatcmpl-9 is already answering (key sk-secret-key)",
+              state: "answering",
+            },
+          }, 409);
+        },
+      },
+    ).then(() => null, (err) => err);
+
+    assert.deepEqual(JSON.parse(seenBody), { request_id: "chatcmpl-9" });
+    assert.ok(refused instanceof BasaltClientError);
+    assert.equal(refused.code, "http");
+    assert.equal(refused.status, 409);
+    assert.match(refused.detail ?? "", /already answering/);
+    assert.equal((refused.detail ?? "").includes("sk-secret-key"), false);
   });
 });
 

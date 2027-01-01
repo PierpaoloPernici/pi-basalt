@@ -760,3 +760,47 @@ export async function wakeModel(
 
   return body;
 }
+
+/**
+ * Ends a running reply's thinking so it answers now. Unlike the interactive
+ * model controls (`/v1/load`, `/v1/unload`), `/v1/answer_now` is served on the
+ * API listener (`baseUrl`) alongside inference. The request targets either a
+ * request id or the current session id.
+ */
+export async function answerNow(
+  server: BasaltServerConfig,
+  target: { sessionId?: string; requestId?: string },
+  options?: {
+    env?: NodeJS.ProcessEnv;
+    fetchImpl?: typeof fetch;
+    signal?: AbortSignal;
+  },
+): Promise<Record<string, unknown>> {
+  const requestId = target.requestId?.trim();
+  const sessionId = target.sessionId?.trim();
+  if (!requestId && !sessionId) {
+    throw new Error("answerNow requires a request_id or session_id");
+  }
+  const apiKey = await resolveSecretValueAsync(server.apiKey, options?.env);
+  const url = `${normalizeBaseUrl(server.baseUrl)}/v1/answer_now`;
+  const resolvedHeaders = await resolveHeaderValues(server.headers, options?.env);
+  const headers = buildJsonPostHeaders(apiKey, resolvedHeaders);
+  const timeoutMs = server.timeoutMs ?? 15000;
+  const fetchImpl = options?.fetchImpl ?? globalThis.fetch;
+  const payload = requestId ? { request_id: requestId } : { session_id: sessionId };
+
+  const { body } = await performJsonRequest(
+    url,
+    {
+      method: "POST",
+      headers,
+      body: JSON.stringify(payload),
+    },
+    timeoutMs,
+    fetchImpl,
+    collectSecrets(apiKey, resolvedHeaders),
+    options?.signal,
+  );
+
+  return body;
+}
