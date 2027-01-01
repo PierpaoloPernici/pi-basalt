@@ -5,7 +5,7 @@ import { formatSyncFailure, notify } from "./src/ui.ts";
 import { registerBasaltCommand } from "./src/register.ts";
 import { createLifecycle } from "./src/lifecycle.ts";
 import { createStatus } from "./src/status.ts";
-import { createRuntimeState, syncAllServers } from "./src/sync.ts";
+import { clearRuntimeState, createRuntimeState, syncAllServers } from "./src/sync.ts";
 import type { BasaltConfigFile, PiCommandContext, PiExtensionAPI } from "./src/types.ts";
 
 export default async function basaltExtension(
@@ -26,6 +26,11 @@ export default async function basaltExtension(
   // Shutdown controller: aborting it cancels any in-flight discovery so a
   // session teardown never leaves stale sync requests racing shutdown.
   const shutdown = new AbortController();
+  let discoveryController = new AbortController();
+  const discoverySignal = () => AbortSignal.any([
+    discoveryController.signal,
+    shutdown.signal,
+  ]);
   status.install();
   registerBasaltCommand(pi, state, {
     lifecycle,
@@ -113,7 +118,7 @@ export default async function basaltExtension(
       config: initialConfig,
       host,
       cwd: startupCwd,
-      signal: shutdown.signal,
+      signal: discoverySignal(),
       onSettled(name) {
         if (configGeneration === generation && pending.delete(name) && !pending.size) ready();
       },
@@ -160,9 +165,14 @@ export default async function basaltExtension(
       return;
     }
 
-    // A new session project gets a fresh config and discovery snapshot. The
-    // generation guard keeps older discoveries from reporting or overwriting
-    // the warning state after another cwd change.
+    // A new session project gets a fresh config and discovery snapshot. Abort
+    // the previous generation before loading the new config, and cancel its
+    // lifecycle jobs as well. The shared shutdown signal remains an independent
+    // abort source through discoverySignal().
+    discoveryController.abort();
+    discoveryController = new AbortController();
+    lifecycle.stop();
+    currentDiscovery = undefined;
     configCwd = cwd;
     const generation = ++configGeneration;
     startupError = undefined;
@@ -171,7 +181,9 @@ export default async function basaltExtension(
       nextConfig = loadConfig({ host, cwd });
     } catch (err) {
       startupError = err instanceof Error ? err.message : String(err);
-      currentDiscovery = undefined;
+      // No config from the new project can own the old providers or records.
+      // Clean all of them, including cached-only registrations, before warning.
+      clearRuntimeState(pi, state);
       reportConfigError(ctx, generation);
       return;
     }
@@ -183,7 +195,7 @@ export default async function basaltExtension(
       config: nextConfig,
       host,
       cwd,
-      signal: shutdown.signal,
+      signal: discoverySignal(),
     }).catch((err) => {
       if (configGeneration === generation && !shutdown.signal.aborted) {
         startupError = err instanceof Error ? err.message : String(err);

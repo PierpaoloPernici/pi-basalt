@@ -322,6 +322,37 @@ export function forgetServerState(
   return cleaned;
 }
 
+/** Clear every provider and runtime record belonging to the previous project. */
+export function clearRuntimeState(
+  pi: PiExtensionAPI,
+  state: BasaltRuntimeState,
+): void {
+  const names = new Set<string>();
+  const addName = (name: string) => {
+    // Server names and provider IDs can differ by surrounding whitespace.
+    names.add(name);
+    names.add(formatProviderId(name));
+  };
+  for (const name of state.results.keys()) addName(name);
+  for (const result of state.results.values()) addName(result.server.name);
+  for (const name of state.syncTokens?.keys() ?? []) addName(name);
+  for (const name of state.syncTokenBaseUrls?.keys() ?? []) addName(name);
+  for (const providerId of state.registeredProviders) addName(providerId);
+  for (const providerId of state.providerSignatures?.keys() ?? []) addName(providerId);
+
+  for (const name of names) {
+    forgetServerState(pi, state, name);
+  }
+
+  // forgetServerState handles the normal records. Clear the collections as a
+  // final guard for orphaned ownership entries and name/provider aliases.
+  state.results.clear();
+  state.registeredProviders.clear();
+  state.syncTokens?.clear();
+  state.syncTokenBaseUrls?.clear();
+  state.providerSignatures?.clear();
+}
+
 export function removeAndUnregisterServer(
   pi: PiExtensionAPI,
   name: string,

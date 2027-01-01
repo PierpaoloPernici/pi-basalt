@@ -166,6 +166,8 @@ function setupStartupDir(t: { after(fn: () => void): void }): void {
 function startupApi() {
   const handlers = new Map<string, Array<Parameters<PiExtensionAPI["on"]>[1]>>();
   const providers: PiProviderConfigInput[] = [];
+  const unregistered: string[] = [];
+  const commands: Array<Parameters<PiExtensionAPI["registerCommand"]>[1]> = [];
   const pi = emptyApi();
   pi.zod = { object() { return {}; } };
   pi.on = (event, handler) => {
@@ -174,7 +176,9 @@ function startupApi() {
     handlers.set(event, list);
   };
   pi.registerProvider = (_name, config) => { providers.push(config); };
-  return { pi, handlers, providers };
+  pi.unregisterProvider = (name) => { unregistered.push(name); };
+  pi.registerCommand = (_name, definition) => { commands.push(definition); };
+  return { pi, handlers, providers, unregistered, commands };
 }
 
 async function flushStartup(): Promise<void> {
@@ -728,6 +732,116 @@ describe("OMP session cwd startup", () => {
     await emitSessionStart(handlers, ctxC);
     assert.equal(urls.filter((url) => url.includes("9103")).length, 1);
     assert.equal(providers.at(-1)?.baseUrl, "http://localhost:9103/v1");
+  });
+
+  it("clears the previous project when the new config is malformed", async (t) => {
+    setupStartupDir(t);
+    const cwdA = path.join(home, "project-a");
+    const cwdB = path.join(home, "project-b");
+    writeEmptyOmpGlobalConfig();
+    const serverA: BasaltServerConfig = { name: "server-a", baseUrl: "http://localhost:9101" };
+    const cachedServerA: BasaltServerConfig = { name: "cached-server-a", baseUrl: "http://localhost:9103" };
+    writeOmpProject(cwdA, [serverA, cachedServerA]);
+    mkdirSync(path.join(cwdB, ".omp"), { recursive: true });
+    writeFileSync(path.join(cwdB, ".omp", "basalt.json"), "{not valid json");
+    const cached = mapBasaltModel({ id: "cached-model" }, cachedServerA, [], "omp");
+    assert.ok(cached);
+    writeModelCache(cachedServerA, [cached], [], {}, "omp");
+    process.chdir(cwdA);
+    process.env.PI_BASALT_STARTUP_MS = "0";
+
+    t.mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
+      if (String(input).includes("9103")) {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+        });
+      }
+      return Response.json({ data: [{ id: "model-a" }] });
+    });
+    const { pi, handlers, unregistered, commands } = startupApi();
+    const { default: extension } = await import("../index.ts");
+    await extension(pi);
+    await flushStartup();
+    assert.equal(commands.length, 1);
+
+    const before = createMockCtx({ mode: "print" });
+    await commands[0]!.handler("list", before.ctx);
+    assert.ok(before.notifications.some((notification) => notification.msg.includes("server-a")));
+    assert.ok(commands[0]!.getArgumentCompletions?.("status ")?.some((entry) =>
+      entry.value === "status server-a"
+    ));
+
+    const invalidMock = createMockCtx({ mode: "print" });
+    invalidMock.ctx.cwd = cwdB;
+    await emitSessionStart(handlers, invalidMock.ctx);
+    assert.ok(invalidMock.notifications.some((notification) =>
+      notification.level === "warning" && notification.msg.includes("Startup sync failed")
+    ));
+    assert.ok(unregistered.includes("server-a"));
+    assert.ok(unregistered.includes("cached-server-a"));
+
+    const after = createMockCtx({ mode: "print" });
+    await commands[0]!.handler("list", after.ctx);
+    const output = after.notifications.map((notification) => notification.msg).join("\n");
+    assert.equal(output.includes("server-a"), false);
+    assert.equal(output.includes("model-a"), false);
+    assert.equal(commands[0]!.getArgumentCompletions?.("status ")?.some((entry) =>
+      entry.value === "status server-a"
+    ), false);
+  });
+
+  it("does not let an A-only discovery register after switching to valid B", async (t) => {
+    setupStartupDir(t);
+    const cwdA = path.join(home, "project-a");
+    const cwdB = path.join(home, "project-b");
+    writeEmptyOmpGlobalConfig();
+    const serverA: BasaltServerConfig = { name: "server-a", baseUrl: "http://localhost:9101" };
+    const serverB: BasaltServerConfig = { name: "server-b", baseUrl: "http://localhost:9102" };
+    writeOmpProject(cwdA, [serverA]);
+    writeOmpProject(cwdB, [serverB]);
+    const cached = mapBasaltModel({ id: "cached-a" }, serverA, [], "omp");
+    assert.ok(cached);
+    writeModelCache(serverA, [cached], [], {}, "omp");
+    process.chdir(cwdA);
+    process.env.PI_BASALT_STARTUP_MS = "0";
+
+    let resolveA!: (response: Response) => void;
+    let discoverySignal: AbortSignal | undefined;
+    t.mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
+      if (String(input).includes("9101")) {
+        discoverySignal = init?.signal ?? undefined;
+        return new Promise<Response>((resolve) => { resolveA = resolve; });
+      }
+      return Response.json({ data: [{ id: "model-b" }] });
+    });
+    const { pi, handlers, providers, unregistered, commands } = startupApi();
+    const { default: extension } = await import("../index.ts");
+    await extension(pi);
+    await flushStartup();
+    assert.equal(providers.length, 1);
+    assert.ok(discoverySignal);
+    assert.equal(discoverySignal.aborted, false);
+
+    const ctx = createMockCtx({ mode: "print" }).ctx;
+    ctx.cwd = cwdB;
+    await emitSessionStart(handlers, ctx);
+    assert.equal(discoverySignal.aborted, true);
+    assert.ok(unregistered.includes("server-a"));
+    assert.equal(providers.length, 2);
+    const registrationsAfterSwitch = providers.length;
+
+    // Resolve the old request even though its signal was aborted. It must not
+    // register a provider or recreate a result for the previous project.
+    resolveA(Response.json({ data: [{ id: "model-a" }] }));
+    await flushStartup();
+    assert.equal(providers.length, registrationsAfterSwitch);
+
+    const after = createMockCtx({ mode: "print" });
+    await commands[0]!.handler("list", after.ctx);
+    const output = after.notifications.map((notification) => notification.msg).join("\n");
+    assert.equal(output.includes("server-a"), false);
+    assert.equal(output.includes("model-a"), false);
+    assert.ok(output.includes("server-b"));
   });
 
   it("does not register a cached provider twice when the cwd changes", async (t) => {
