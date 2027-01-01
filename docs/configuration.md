@@ -79,7 +79,7 @@ Per-server fields inside `servers[]`:
 | `maxTokensCap` | `integer` | `32768` | Upper bound applied to each model's `maxTokens`. |
 | `timeoutMs` | `integer` | `5000` / `30000` / `15000` | Per-request timeout in milliseconds. When omitted, defaults to `5000` ms for discovery (`/v1/models`) and `/metrics`, `30000` ms for `/v1/load`, `/sleep` and `/wake`, and `15000` ms for `/v1/unload`. Setting `timeoutMs` overrides all per-request timeouts. |
 | `loadTimeoutMs` | `integer` | `300000` | Overall model load readiness deadline, in milliseconds. |
-| `loadOnSelect` | `string` | `"ask"` | Behavior when explicitly selecting an unloaded model: `ask`, `always`, or `lazy`. |
+| `loadOnSelect` | `string` | `"ask"` | Behavior when explicitly selecting an unloaded model: `ask`, `always`, or `lazy`. Editable from `/basalt edit`. |
 | `modelOverrides` | `object` | — | Per-model overrides keyed by model ID (`maxTokens`, `contextWindow`, `reasoning`, `name`, `reasoningBudget`). |
 
 ## API key handling

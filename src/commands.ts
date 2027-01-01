@@ -69,6 +69,14 @@ const API_PROTOCOLS: BasaltApiProtocol[] = [
   "anthropic-messages",
 ];
 
+type LoadOnSelectMode = NonNullable<BasaltServerConfig["loadOnSelect"]>;
+const LOAD_ON_SELECT_MODES: readonly LoadOnSelectMode[] = ["ask", "always", "lazy"];
+const LOAD_ON_SELECT_LABELS: Record<LoadOnSelectMode, string> = {
+  ask: "ask — prompt before loading",
+  always: "always — load in background",
+  lazy: "lazy — load on first message",
+};
+
 const MENU_ACTIONS = new Map([
   // Models first, then monitoring, configuration and diagnostics last.
   ["Browse models", "browse"],
@@ -1459,6 +1467,23 @@ async function handleEdit(
   }
   const includeVideoModality = includeVideoChoice === "Yes";
 
+  const currentLoadOnSelect = baseForEdit.loadOnSelect ?? "ask";
+  const orderedLoadOnSelect: LoadOnSelectMode[] = [
+    currentLoadOnSelect,
+    ...LOAD_ON_SELECT_MODES.filter((mode) => mode !== currentLoadOnSelect),
+  ];
+  const selectedLoadOnSelect = await ctx.ui.select(
+    "Load model on select",
+    orderedLoadOnSelect.map((mode) => LOAD_ON_SELECT_LABELS[mode]),
+  );
+  if (selectedLoadOnSelect === undefined) {
+    notify(ctx, "Edit server canceled.", "info");
+    return;
+  }
+  const loadOnSelect = orderedLoadOnSelect.find(
+    (mode) => LOAD_ON_SELECT_LABELS[mode] === selectedLoadOnSelect,
+  ) ?? currentLoadOnSelect;
+
   const updatedGlobal: BasaltServerConfig = {
     ...baseForEdit,
     baseUrl,
@@ -1466,6 +1491,7 @@ async function handleEdit(
     maxTokensCap: parsedMaxTokens,
     includeUnloaded,
     includeVideoModality,
+    loadOnSelect,
   };
   if (nextApiKey !== undefined) {
     updatedGlobal.apiKey = nextApiKey;

@@ -4,6 +4,7 @@
 
 ### Added
 
+- Allow editing `loadOnSelect` from the `/basalt edit` TUI wizard with descriptive option labels (`ask — prompt before loading`, `always — load in background`, `lazy — load on first message`).
 - Document per-model compaction thresholds using Pi's native `compaction.modelOverrides` settings (`reserveTokens` and `keepRecentTokens`, keyed by `<server-name>/<model-id>`), including how summary requests inherit the model's `reasoningBudget`.
 - Add `/basalt answer-now` to call `POST /v1/answer_now` on the active Basalt server with the current Pi session id, ending the running reply's thinking so it answers immediately. Refusals and errors (no running request, already answering, network or auth failures) are reported without echoing credentials.
 - Add per-model thinking budgets via `modelOverrides.<id>.reasoningBudget` (a map of Pi thinking levels to positive token counts), sent to Basalt as `reasoning_budget_tokens` on `openai-completions` and `openai-responses`. Unlisted levels keep the server budget/answer room; `anthropic-messages` already receives `thinking.budget_tokens` from Pi, so per-model overrides do not apply there.

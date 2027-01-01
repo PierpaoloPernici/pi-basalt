@@ -794,7 +794,7 @@ describe("registerBasaltCommand", () => {
       const edit = createMockCtx({
         mode: "tui",
         inputs: ["https://new.example.com", "", "65536"],
-        selects: ["openai-responses", "No", "Yes"],
+        selects: ["openai-responses", "No", "Yes", "ask — prompt before loading"],
         confirms: [save],
       });
       await mock.commandHandler("edit gpu", edit.ctx);
@@ -853,7 +853,7 @@ describe("registerBasaltCommand", () => {
     const keepCtx = createMockCtx({
       mode: "tui",
       inputs: ["https://new.example.com/v1", "", "65536"],
-      selects: ["openai-responses", "No", "Yes"],
+      selects: ["openai-responses", "No", "Yes", "ask — prompt before loading"],
     });
     await mockPi.commandHandler("edit gpu", keepCtx.ctx);
 
@@ -888,7 +888,7 @@ describe("registerBasaltCommand", () => {
     const clearCtx = createMockCtx({
       mode: "tui",
       inputs: ["https://new.example.com", "-", "16384"],
-      selects: ["anthropic-messages", "Yes", "No"],
+      selects: ["anthropic-messages", "Yes", "No", "ask — prompt before loading"],
     });
     await mockPi.commandHandler("edit gpu", clearCtx.ctx);
 
@@ -938,7 +938,7 @@ describe("registerBasaltCommand", () => {
       mode: "tui",
       // Keep URL, keep key (blank), keep max tokens, then decline to save the failed edit.
       inputs: ["", "", ""],
-      selects: ["openai-completions", "No", "No"],
+      selects: ["openai-completions", "No", "No", "ask — prompt before loading"],
       confirms: [false],
     });
     await mockPi.commandHandler("edit malformed", ctx.ctx);
@@ -1009,7 +1009,7 @@ describe("registerBasaltCommand", () => {
     const ctx = createMockCtx({
       mode: "tui",
       inputs: ["", "", ""],
-      selects: ["openai-completions", "Yes", "No"],
+      selects: ["openai-completions", "Yes", "No", "ask — prompt before loading"],
     });
     await mockPi.commandHandler("edit holodeck", ctx.ctx);
 
@@ -1096,7 +1096,7 @@ describe("registerBasaltCommand", () => {
     const ctx = createMockCtx({
       mode: "tui",
       inputs: ["https://new.example.com", "", "65536"],
-      selects: ["openai-responses", "No", "Yes"],
+      selects: ["openai-responses", "No", "Yes", "ask — prompt before loading"],
     });
     await mockPi.commandHandler("edit off", ctx.ctx);
 
@@ -1194,7 +1194,7 @@ describe("registerBasaltCommand", () => {
     const ctx = createMockCtx({
       mode: "tui",
       inputs: ["https://gpu-updated.example.com", "", "65536"],
-      selects: ["openai-responses", "Yes", "No"],
+      selects: ["openai-responses", "Yes", "No", "ask — prompt before loading"],
     });
     await mockPi.commandHandler("edit gpu", ctx.ctx);
 
@@ -1207,7 +1207,7 @@ describe("registerBasaltCommand", () => {
     assert.equal(savedGlobal.api, "openai-responses");
     assert.equal(savedGlobal.maxTokensCap, 65536);
     assert.equal("modelOverrides" in savedGlobal, false);
-    assert.equal("loadOnSelect" in savedGlobal, false);
+    assert.equal(savedGlobal.loadOnSelect, "ask");
     assert.equal("timeoutMs" in savedGlobal, false);
 
     const syncedServer = state.results.get("gpu")?.server;
@@ -1221,6 +1221,46 @@ describe("registerBasaltCommand", () => {
 
     const registeredModel = mockPi.providers.get("gpu")?.models?.[0];
     assert.equal(registeredModel?.contextWindow, 131072);
+    assert.match(ctx.notifications.at(-1)?.msg ?? "", /Updated Basalt server "gpu"/);
+  });
+
+  it("updates loadOnSelect from the edit wizard and orders the current mode first", async () => {
+    const { globalPath, projectPath } = createTempPaths();
+    fs.writeFileSync(
+      globalPath,
+      JSON.stringify({
+        servers: [{ name: "gpu", baseUrl: "https://gpu.example.com", loadOnSelect: "lazy" }],
+      }),
+      "utf8",
+    );
+    const mockPi = createMockPi();
+    const state = createRuntimeState();
+    registerBasaltCommand(mockPi.api, state, {
+      globalPath,
+      projectPath,
+      env: {},
+      fetchImpl: async () => jsonResponse({ data: [{ id: "qwen" }] }),
+    });
+    assert.ok(mockPi.commandHandler);
+
+    const ctx = createMockCtx({
+      mode: "tui",
+      inputs: ["", "", ""],
+      selects: ["openai-completions", "Yes", "No", "always — load in background"],
+    });
+    await mockPi.commandHandler("edit gpu", ctx.ctx);
+
+    const loadPrompt = ctx.selectPrompts.find((p) => p.prompt === "Load model on select");
+    assert.deepEqual(loadPrompt?.options, [
+      "lazy — load on first message",
+      "ask — prompt before loading",
+      "always — load in background",
+    ]);
+    const saved = JSON.parse(fs.readFileSync(globalPath, "utf8")) as {
+      servers: { loadOnSelect?: string }[];
+    };
+    assert.equal(saved.servers[0]?.loadOnSelect, "always");
+    assert.equal(state.results.get("gpu")?.server.loadOnSelect, "always");
     assert.match(ctx.notifications.at(-1)?.msg ?? "", /Updated Basalt server "gpu"/);
   });
 
@@ -1258,7 +1298,7 @@ describe("registerBasaltCommand", () => {
     const ctx = createMockCtx({
       mode: "tui",
       inputs: ["", "sk-new-secret-123", ""],
-      selects: ["openai-completions", "Yes", "No"],
+      selects: ["openai-completions", "Yes", "No", "ask — prompt before loading"],
     });
     await mockPi.commandHandler("edit gpu", ctx.ctx);
 
@@ -1312,7 +1352,7 @@ describe("registerBasaltCommand", () => {
     const ctx = createMockCtx({
       mode: "tui",
       inputs: ["", "sk-new-secret-123", ""],
-      selects: ["openai-completions", "Yes", "No"],
+      selects: ["openai-completions", "Yes", "No", "ask — prompt before loading"],
     });
     await mockPi.commandHandler("edit gpu", ctx.ctx);
 
@@ -1362,7 +1402,7 @@ describe("registerBasaltCommand", () => {
     const ctx = createMockCtx({
       mode: "tui",
       inputs: ["", "", ""],
-      selects: ["openai-completions", "Yes", "No"],
+      selects: ["openai-completions", "Yes", "No", "ask — prompt before loading"],
     });
     await mockPi.commandHandler("edit bad", ctx.ctx);
 
@@ -2008,7 +2048,7 @@ describe("registerBasaltCommand", () => {
     const editCtx = createMockCtx({
       mode: "tui",
       inputs: ["", "", ""],
-      selects: ["openai-completions", "No", "Yes"],
+      selects: ["openai-completions", "No", "Yes", "ask — prompt before loading"],
     });
     await mock.commandHandler("edit gpu", editCtx.ctx);
     assert.ok(editCtx.inputPrompts.length >= 3);
@@ -2139,7 +2179,7 @@ describe("registerBasaltCommand", () => {
     const editCtx = createMockCtx({
       mode: "tui",
       inputs: ["", "", ""],
-      selects: ["openai-completions", "No", "No"],
+      selects: ["openai-completions", "No", "No", "ask — prompt before loading"],
     });
     await editMock.commandHandler("edit basalt", editCtx.ctx);
     assert.ok(editCtx.inputPrompts.length >= 3, "fallback server was editable");
@@ -2413,7 +2453,7 @@ describe("registerBasaltCommand", () => {
       const ctx = createMockCtx({
         mode: "tui",
         inputs: ["", "", ""],
-        selects: ["openai-completions", "No", "Yes"],
+        selects: ["openai-completions", "No", "Yes", "ask — prompt before loading"],
       });
       const editing = mock.commandHandler("edit gpu", ctx.ctx);
       await modelsStarted;
@@ -2590,7 +2630,7 @@ describe("registerBasaltCommand", () => {
     const ctx = createMockCtx({
       mode: "tui",
       inputs: ["http://gpu.example.com", "sk-plain-http-key-123", ""],
-      selects: ["openai-completions", "No", "Yes"],
+      selects: ["openai-completions", "No", "Yes", "ask — prompt before loading"],
     });
     await mock.commandHandler("edit gpu", ctx.ctx);
 
@@ -6272,7 +6312,7 @@ describe("/basalt cancels load monitors when servers leave the configuration", (
     const ctx = createMockCtx({
       mode: "tui",
       inputs: ["https://new.example.com", "", "65536"],
-      selects: ["openai-responses", "No", "Yes"],
+      selects: ["openai-responses", "No", "Yes", "ask — prompt before loading"],
     });
     await mock.commandHandler("edit off", ctx.ctx);
     assert.deepEqual(events, ["cancelServer:off"]);
@@ -6299,7 +6339,7 @@ describe("/basalt cancels load monitors when servers leave the configuration", (
     const repointCtx = createMockCtx({
       mode: "tui",
       inputs: ["https://new.example.com", "", "65536"],
-      selects: ["openai-completions", "Yes", "No"],
+      selects: ["openai-completions", "Yes", "No", "ask — prompt before loading"],
     });
     await mock.commandHandler("edit gpu", repointCtx.ctx);
     assert.deepEqual(events, ["cancelServer:gpu"]);
@@ -6307,7 +6347,7 @@ describe("/basalt cancels load monitors when servers leave the configuration", (
     const keepCtx = createMockCtx({
       mode: "tui",
       inputs: ["", "", "32768"],
-      selects: ["openai-completions", "Yes", "No"],
+      selects: ["openai-completions", "Yes", "No", "ask — prompt before loading"],
     });
     await mock.commandHandler("edit gpu", keepCtx.ctx);
     assert.deepEqual(events, ["cancelServer:gpu"], "an unchanged URL keeps running jobs");
@@ -6405,7 +6445,7 @@ describe("PI_CODING_AGENT_DIR propagation in add, edit, and remove", () => {
       const editCtx = createMockCtx({
         mode: "tui",
         inputs: ["https://edited.example.com", "", "32768"],
-        selects: ["openai-completions", "Yes", "No"],
+        selects: ["openai-completions", "Yes", "No", "ask — prompt before loading"],
       });
       await mock.commandHandler("edit gpu", editCtx.ctx);
       saved = JSON.parse(fs.readFileSync(customGlobalPath, "utf8"));
