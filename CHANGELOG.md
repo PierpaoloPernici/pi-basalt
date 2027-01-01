@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [0.9.0] - 2027-01-01
+
+_Welcome OMP!_
+
 ### Added
 
 - **oh-my-pi (OMP) compatibility**: detect the host from the extension API, use OMP-native agent/project config and cache paths, emit OMP thinking metadata, and declare both Pi and OMP package entry points.
@@ -241,7 +245,8 @@ _Faster Startup & Background Model Discovery_
 - Pi discovers Basalt models automatically and shows their capabilities in `/model`.
 - Use `/basalt` to manage servers, browse models, switch models, and load or unload them.
 
-[Unreleased]: https://github.com/PierpaoloPernici/pi-basalt/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/PierpaoloPernici/pi-basalt/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/PierpaoloPernici/pi-basalt/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/PierpaoloPernici/pi-basalt/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/PierpaoloPernici/pi-basalt/compare/v0.6.1...v0.7.0
 [0.6.1]: https://github.com/PierpaoloPernici/pi-basalt/compare/v0.6.0...v0.6.1

@@ -6,8 +6,8 @@ Security fixes are applied to the latest released version of `pi-basalt`.
 
 | Version | Supported |
 | --- | --- |
-| 0.8.x | Yes |
-| < 0.8 | No |
+| 0.9.x | Yes |
+| < 0.9 | No |
 
 ## Reporting a vulnerability
 
@@ -21,16 +21,18 @@ to publish a fix and advisory once a patch is available.
 
 ## Security model
 
-`pi-basalt` is a Pi extension that reads Basalt server configuration and registers models with
-Pi. It ships with **zero runtime dependencies** (Node.js built-ins only).
+`pi-basalt` is an extension for Pi and oh-my-pi (OMP) that reads Basalt server configuration and
+registers models with the running host. It ships with **zero runtime dependencies** (Node.js
+built-ins only).
 
 ### Credentials
 
-- Credentials (`apiKey` and `headers` values) are read from the global `basalt.json`
-  (`~/.pi/agent/basalt.json`, or `$PI_CODING_AGENT_DIR/basalt.json` when set), which is
+- Credentials (`apiKey` and `headers` values) are read from the host's global `basalt.json`
+  (`~/.pi/agent/basalt.json`, or `$PI_CODING_AGENT_DIR/basalt.json` when set, on Pi; the OMP agent
+  directory, selected by `OMP_PROFILE` or `PI_CODING_AGENT_DIR`, on OMP), which is
   written atomically with `0600` permissions.
-- Project-level `.pi/basalt.json` files cannot set `apiKey` or `headers` and cannot change the
-  base or web URL of a global server that has credentials.
+- Project-level `.pi/basalt.json` (Pi) and `.omp/basalt.json` (OMP) files cannot set `apiKey` or
+  `headers` and cannot change the base or web URL of a global server that has credentials.
 - Secrets may be environment references (`$ENV_VAR`, `${ENV_VAR}`), command references
   (`!command`) or literals. Resolved values stay in memory, `!command` output is briefly cached
   per environment, and neither resolved nor literal secrets are printed by `/basalt list`,
@@ -54,8 +56,9 @@ Pi. It ships with **zero runtime dependencies** (Node.js built-ins only).
   credential types, numeric limits, `loadTimeoutMs`, `loadOnSelect`, `enabled`,
   `includeUnloaded`, `includeVideoModality` and `modelOverrides`. Unknown top-level keys are
   preserved and unknown server fields are kept.
-- Model cache files in the agent cache directory (`~/.pi/agent/basalt-cache/`, or
-  `$PI_CODING_AGENT_DIR/basalt-cache/` when set) use mode `0600` and contain model metadata
+- Model cache files in the host's agent cache directory (`~/.pi/agent/basalt-cache/`, or
+  `$PI_CODING_AGENT_DIR/basalt-cache/` when set, on Pi; the OMP agent directory on OMP) use mode
+  `0600` and contain model metadata
   and a configuration digest. Entries older than 24 hours are ignored. Credential references
   are compared by their configured text, without resolving them during cache lookup.
 - Registered-provider signatures in runtime state store only a salted scrypt digest of the last
@@ -66,7 +69,8 @@ Pi. It ships with **zero runtime dependencies** (Node.js built-ins only).
 
 ### Out of scope
 
-- Vulnerabilities in the Basalt server itself or in the Pi host.
+- Vulnerabilities in the Basalt server itself or in the Pi or oh-my-pi host.
 - Risks from a user explicitly choosing to store literal secrets in a config file or to send
   credentials over plain HTTP after the warning.
-- Attacks that already require read access to the user's `~/.pi` directory or shell environment.
+- Attacks that already require read access to the user's agent directories (`~/.pi`, `~/.omp`) or
+  shell environment.

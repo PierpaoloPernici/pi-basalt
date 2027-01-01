@@ -154,7 +154,7 @@ pi remove git:github.com/PierpaoloPernici/pi-basalt
 | What to update | Command |
 | --- | --- |
 | Only pi-basalt installed from npm | `omp plugin upgrade pi-basalt` |
-| A specific version | `omp plugin install pi-basalt@0.8.0` |
+| A specific version | `omp plugin install pi-basalt@0.9.0` |
 | Marketplace plugins | `omp update --plugins` (`--check` lists what would change) |
 
 OMP loads extension code at startup, so restart `omp` after upgrading. `/plugins` shows the installed version, and `omp plugin list` prints the same list from your shell.
