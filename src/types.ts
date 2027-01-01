@@ -267,7 +267,7 @@ export interface PiCommandContext {
   mode?: string;
   cwd?: string;
   readonly thinkingLevel?: HostThinkingLevel;
-  model?: { provider: string; id: string };
+  model?: { provider: string; id: string; name?: string };
   hasUI?: boolean;
   ui: PiUiContext;
   modelRegistry?: PiModelRegistry;
