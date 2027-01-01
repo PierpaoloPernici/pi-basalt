@@ -129,10 +129,11 @@ export async function syncServer(
       models,
       server,
       secrets,
+      state.host,
     );
     const providerId = formatProviderId(server.name);
     // Re-register only when the provider is unknown or its config changed.
-    const providerConfig = buildProviderConfig(server, mapped);
+    const providerConfig = buildProviderConfig(server, mapped, state.host);
     // Store only a digest: the config contains API keys and header values, and
     // the runtime state must not keep an extra copy of credentials in memory.
     const signature = scryptSync(

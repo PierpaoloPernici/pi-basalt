@@ -56,6 +56,8 @@ export default async function basaltExtension(
         ...row, status: { value: "cached" },
       })),
       server,
+      [],
+      host,
     );
     if (!mapped.length) continue;
     for (const model of mapped) {
@@ -65,7 +67,7 @@ export default async function basaltExtension(
     }
     const id = formatProviderId(server.name);
     try {
-      pi.registerProvider(id, buildProviderConfig(server, mapped));
+      pi.registerProvider(id, buildProviderConfig(server, mapped, host));
       state.registeredProviders.add(id);
       pending.delete(server.name);
     } catch {

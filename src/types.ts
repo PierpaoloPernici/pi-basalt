@@ -185,6 +185,24 @@ export type PiThinkingLevel =
 /** Thinking selectors exposed by the host extension APIs. */
 export type HostThinkingLevel = PiThinkingLevel;
 
+/** Efforts accepted by omp's ThinkingConfig (off and inherit are selectors, not efforts). */
+export type OmpThinkingEffort = PiReasoningBudgetLevel | "persistent";
+
+export type OmpThinkingControlMode =
+  | "effort"
+  | "budget"
+  | "google-level"
+  | "anthropic-adaptive"
+  | "anthropic-budget-effort";
+
+/** Structural form of omp's ThinkingConfig used by the OMP mapper. */
+export interface OmpThinkingConfig {
+  mode: OmpThinkingControlMode;
+  efforts: readonly OmpThinkingEffort[];
+  effortMap?: Partial<Record<OmpThinkingEffort, string>>;
+  effortBudgets?: Readonly<Partial<Record<OmpThinkingEffort, number>>>;
+}
+
 export type PiModelInputModality = "text" | "image" | "video";
 
 export interface PiProviderChatModelConfig {
@@ -205,6 +223,7 @@ export interface PiProviderChatModelConfig {
   maxTokens: number;
   headers?: Record<string, string>;
   compat?: Record<string, unknown>;
+  thinking?: OmpThinkingConfig;
   thinkingLevelMap?: Partial<Record<PiThinkingLevel, string | null>>;
   samplingParamsByThinkingLevel?: Partial<
     Record<PiReasoningBudgetLevel, Record<string, unknown>>
