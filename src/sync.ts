@@ -125,7 +125,7 @@ export async function syncServer(
     if (tokens.get(server.name) !== syncToken) {
       return supersededResult(server, syncToken, startedAt);
     }
-    const { mapped, skippedFailed, hasStarting } = mapBasaltModels(
+    const { mapped, skippedFailed, hidden, hasStarting } = mapBasaltModels(
       models,
       server,
       secrets,
@@ -155,6 +155,7 @@ export async function syncServer(
       latencyMs,
       models: mapped,
       skippedFailed,
+      ...(hidden && hidden.length > 0 ? { hidden } : {}),
       hasStarting,
       registeredCount: mapped.length,
       syncedAt: Date.now(),

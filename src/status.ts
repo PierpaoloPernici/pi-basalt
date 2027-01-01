@@ -28,17 +28,28 @@ export function createStatus(
     if (!result) return;
     const mapped = result.models.find((m) => m.config.id === id);
     if (!mapped) {
-      // Failed rows are kept separately from the registered model list. Only
-      // the OMP rename path needs them; load/status behavior stays unchanged.
+      // Failed and hidden rows are kept separately from the registered model
+      // list. Only the OMP rename path needs them; load/status behavior stays
+      // unchanged.
       if (!includeFailed) return;
       const failed = result.skippedFailed.find((row) => row.id === id);
-      if (!failed) return;
+      if (failed) {
+        return {
+          server: result.server,
+          id,
+          running: lifecycle.isRunning(result.server, failed.parent ?? id),
+          status: "failed",
+          asleep: false,
+        };
+      }
+      const hidden = result.hidden?.find((row) => row.id === id);
+      if (!hidden) return;
       return {
         server: result.server,
         id,
-        running: lifecycle.isRunning(result.server, failed.parent ?? id),
-        status: "failed",
-        asleep: false,
+        running: lifecycle.isRunning(result.server, hidden.parent ?? id),
+        status: hidden.status?.value ?? "unloaded",
+        asleep: hidden.asleep === true,
       };
     }
     const running = lifecycle.isRunning(result.server, mapped.parent ?? id);

@@ -29,6 +29,7 @@ import { createLifecycle } from "../src/lifecycle.ts";
 import { reconcileRefreshedSession } from "../src/commands/shared.ts";
 import { handleInfo, handleRefresh } from "../src/commands/diagnostics.ts";
 import { createStatus } from "../src/status.ts";
+import { formatModelCatalog, formatServerList } from "../src/ui.ts";
 import {
   createRuntimeState,
   forgetServerState,
@@ -174,6 +175,31 @@ function startupApi() {
   };
   pi.registerProvider = (_name, config) => { providers.push(config); };
   return { pi, handlers, providers };
+}
+
+async function flushStartup(): Promise<void> {
+  await new Promise<void>((resolve) => setImmediate(resolve));
+}
+
+async function emitSessionStart(
+  handlers: ReturnType<typeof startupApi>["handlers"],
+  ctx: PiCommandContext,
+): Promise<void> {
+  for (const handler of handlers.get("session_start") ?? []) {
+    await handler({}, ctx);
+  }
+  await flushStartup();
+}
+
+function writeOmpProject(cwd: string, servers: BasaltServerConfig[]): void {
+  mkdirSync(path.join(cwd, ".omp"), { recursive: true });
+  writeFileSync(path.join(cwd, ".omp", "basalt.json"), JSON.stringify({ servers }));
+}
+
+function writeEmptyOmpGlobalConfig(): void {
+  const agentDir = path.join(home, ".omp", "agent");
+  mkdirSync(agentDir, { recursive: true });
+  writeFileSync(path.join(agentDir, "basalt.json"), JSON.stringify({ servers: [] }));
 }
 
 describe("OMP host detection and paths", () => {
@@ -608,6 +634,187 @@ describe("review regressions", () => {
   });
 });
 
+describe("OMP session cwd startup", () => {
+  it("reloads the project config and discovery when the session cwd changes", async (t) => {
+    setupStartupDir(t);
+    const cwdA = path.join(home, "project-a");
+    const cwdB = path.join(home, "project-b");
+    writeEmptyOmpGlobalConfig();
+    writeOmpProject(cwdA, [{ name: "server-a", baseUrl: "http://localhost:9101" }]);
+    writeOmpProject(cwdB, [{ name: "server-b", baseUrl: "http://localhost:9102" }]);
+    process.chdir(cwdA);
+    process.env.PI_BASALT_STARTUP_MS = "0";
+
+    const urls: string[] = [];
+    t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+      const url = String(input);
+      urls.push(url);
+      return Response.json({ data: [{ id: url.includes("9101") ? "model-a" : "model-b" }] });
+    });
+    const { pi, handlers, providers } = startupApi();
+    const { default: extension } = await import("../index.ts");
+    await extension(pi);
+    await flushStartup();
+    assert.equal(urls.filter((url) => url.includes("9101")).length, 1);
+
+    const ctx = createMockCtx({ mode: "print" }).ctx;
+    ctx.cwd = cwdB;
+    await emitSessionStart(handlers, ctx);
+
+    assert.equal(urls.filter((url) => url.includes("9102")).length, 1);
+    assert.equal(providers.at(-1)?.baseUrl, "http://localhost:9102/v1");
+    assert.deepEqual(providers.at(-1)?.models?.map((model) => model.id), ["model-b"]);
+  });
+
+  it("does not run a second discovery for the same session cwd", async (t) => {
+    setupStartupDir(t);
+    const cwd = path.join(home, "project-a");
+    writeEmptyOmpGlobalConfig();
+    writeOmpProject(cwd, [{ name: "server-a", baseUrl: "http://localhost:9101" }]);
+    process.chdir(cwd);
+    process.env.PI_BASALT_STARTUP_MS = "0";
+
+    let fetchCalls = 0;
+    t.mock.method(globalThis, "fetch", async () => {
+      fetchCalls += 1;
+      return Response.json({ data: [{ id: "model-a" }] });
+    });
+    const { pi, handlers } = startupApi();
+    const { default: extension } = await import("../index.ts");
+    await extension(pi);
+    await flushStartup();
+    assert.equal(fetchCalls, 1);
+
+    const ctx = createMockCtx({ mode: "print" }).ctx;
+    ctx.cwd = cwd;
+    await emitSessionStart(handlers, ctx);
+    assert.equal(fetchCalls, 1);
+  });
+
+  it("warns for an invalid new config and recovers on a later cwd change", async (t) => {
+    setupStartupDir(t);
+    const cwdA = path.join(home, "project-a");
+    const cwdB = path.join(home, "project-b");
+    const cwdC = path.join(home, "project-c");
+    writeEmptyOmpGlobalConfig();
+    writeOmpProject(cwdA, [{ name: "server-a", baseUrl: "http://localhost:9101" }]);
+    writeOmpProject(cwdC, [{ name: "server-c", baseUrl: "http://localhost:9103" }]);
+    mkdirSync(cwdB, { recursive: true });
+    mkdirSync(path.join(cwdB, ".omp"), { recursive: true });
+    writeFileSync(path.join(cwdB, ".omp", "basalt.json"), "{not valid json");
+    process.chdir(cwdA);
+    process.env.PI_BASALT_STARTUP_MS = "0";
+
+    const urls: string[] = [];
+    t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+      const url = String(input);
+      urls.push(url);
+      return Response.json({ data: [{ id: "model" }] });
+    });
+    const { pi, handlers, providers } = startupApi();
+    const { default: extension } = await import("../index.ts");
+    await extension(pi);
+    await flushStartup();
+
+    const invalidMock = createMockCtx({ mode: "print" });
+    invalidMock.ctx.cwd = cwdB;
+    await emitSessionStart(handlers, invalidMock.ctx);
+    assert.ok(invalidMock.notifications.some((notification) =>
+      notification.level === "warning" && notification.msg.includes("Startup sync failed")
+    ));
+
+    const ctxC = createMockCtx({ mode: "print" }).ctx;
+    ctxC.cwd = cwdC;
+    await emitSessionStart(handlers, ctxC);
+    assert.equal(urls.filter((url) => url.includes("9103")).length, 1);
+    assert.equal(providers.at(-1)?.baseUrl, "http://localhost:9103/v1");
+  });
+
+  it("does not register a cached provider twice when the cwd changes", async (t) => {
+    setupStartupDir(t);
+    const cwdA = path.join(home, "project-a");
+    const cwdB = path.join(home, "project-b");
+    writeEmptyOmpGlobalConfig();
+    const serverA: BasaltServerConfig = { name: "shared", baseUrl: "http://localhost:9101" };
+    const serverB: BasaltServerConfig = { name: "shared", baseUrl: "http://localhost:9102" };
+    writeOmpProject(cwdA, [serverA]);
+    writeOmpProject(cwdB, [serverB]);
+    const cachedA = mapBasaltModel({ id: "cached-a" }, serverA, [], "omp");
+    const cachedB = mapBasaltModel({ id: "cached-b" }, serverB, [], "omp");
+    assert.ok(cachedA && cachedB);
+    writeModelCache(serverA, [cachedA], [], {}, "omp");
+    process.chdir(cwdA);
+    process.env.PI_BASALT_STARTUP_MS = "0";
+
+    t.mock.method(globalThis, "fetch", async (_input: string | URL | Request, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+      }),
+    );
+    const { pi, handlers, providers } = startupApi();
+    const { default: extension } = await import("../index.ts");
+    await extension(pi);
+    await flushStartup();
+    assert.equal(providers.length, 1);
+
+    // Replace the name-keyed cache with B's entry after A has registered its
+    // provisional provider, then verify the cwd change does not register again.
+    writeModelCache(serverB, [cachedB], [], {}, "omp");
+    const ctx = createMockCtx({ mode: "print" }).ctx;
+    ctx.cwd = cwdB;
+    for (const handler of handlers.get("session_start") ?? []) {
+      await handler({}, ctx);
+    }
+    await flushStartup();
+    assert.equal(providers.length, 1);
+
+    for (const handler of handlers.get("session_shutdown") ?? []) {
+      await handler({}, ctx);
+    }
+    await flushStartup();
+  });
+
+  it("passes shutdown aborts to a cwd-change discovery without notifying", async (t) => {
+    setupStartupDir(t);
+    const cwdA = path.join(home, "project-a");
+    const cwdB = path.join(home, "project-b");
+    writeEmptyOmpGlobalConfig();
+    writeOmpProject(cwdA, [{ name: "server-a", baseUrl: "http://localhost:9101" }]);
+    writeOmpProject(cwdB, [{ name: "server-b", baseUrl: "http://localhost:9102" }]);
+    process.chdir(cwdA);
+    process.env.PI_BASALT_STARTUP_MS = "0";
+
+    let discoverySignal: AbortSignal | undefined;
+    t.mock.method(globalThis, "fetch", async (_input: string | URL | Request, init?: RequestInit) => {
+      if (!String(_input).includes("9102")) {
+        return Response.json({ data: [{ id: "model-a" }] });
+      }
+      discoverySignal = init?.signal ?? undefined;
+      return new Promise<Response>((_resolve, reject) => {
+        discoverySignal?.addEventListener("abort", () => reject(discoverySignal?.reason));
+      });
+    });
+    const { pi, handlers } = startupApi();
+    const { default: extension } = await import("../index.ts");
+    await extension(pi);
+    await flushStartup();
+
+    const ctx = createMockCtx({ mode: "print" });
+    ctx.ctx.cwd = cwdB;
+    for (const handler of handlers.get("session_start") ?? []) {
+      await handler({}, ctx.ctx);
+    }
+    await flushStartup();
+    assert.ok(discoverySignal);
+    for (const handler of handlers.get("session_shutdown") ?? []) {
+      await handler({}, ctx.ctx);
+    }
+    assert.equal(discoverySignal.aborted, true);
+    await flushStartup();
+    assert.deepEqual(ctx.notifications, []);
+  });
+});
+
 describe("host and cwd propagation", () => {
   it("passes resolved host and cwd through full refresh", async () => {
     const state = createRuntimeState("pi", path.join(home, "other"));
@@ -958,6 +1165,69 @@ describe("OMP live model state", () => {
     await assert.doesNotReject(lifecycle.load(server, "model-a", ctx));
     assert.equal(callbacks, 2);
     assert.equal(lifecycle.isRunning(server, "model-a"), false);
+  });
+});
+
+describe("OMP hidden model state", () => {
+  it("renames hidden unloaded and asleep models without exposing them in views", async () => {
+    const handlers = new Map<string, Parameters<PiExtensionAPI["on"]>[1]>();
+    const pi = emptyApi();
+    pi.on = (event, handler) => { handlers.set(event, handler); };
+    const state = createRuntimeState("omp");
+    const server: BasaltServerConfig = {
+      name: "server-a",
+      baseUrl: "http://localhost:9000",
+      includeUnloaded: false,
+    };
+    const rows = (status: string, asleep = false) => Response.json({
+      data: [{
+        id: "model-a",
+        status: { value: status },
+        ...(asleep ? { asleep: true } : {}),
+      }],
+    });
+    await syncServer(pi, server, state, { fetchImpl: async () => rows("loaded") });
+
+    const lifecycle = {
+      isRunning: () => false,
+      async load() {},
+      watch() {},
+      cancel() {},
+      cancelServer() {},
+      cancelServersExcept() {},
+      stop() {},
+    };
+    const monitor = createStatus(pi, state, lifecycle);
+    monitor.install();
+    const ctx = createMockCtx({
+      mode: "print",
+      model: { provider: server.name, id: "model-a" },
+    }).ctx;
+    await handlers.get("session_start")!({}, ctx);
+    assert.equal(ctx.model?.name, "\u25cf model-a");
+
+    await syncServer(pi, server, state, { fetchImpl: async () => rows("unloaded") });
+    monitor.refresh();
+    assert.equal(ctx.model?.name, "\u25cb unloaded \u00b7 model-a");
+    const unloaded = state.results.get(server.name)!;
+    assert.equal(unloaded.models.length, 0);
+    assert.deepEqual(unloaded.hidden?.map((row) => row.id), ["model-a"]);
+    assert.equal(formatServerList(state).includes("model-a"), false);
+    assert.equal(formatModelCatalog(state).includes("model-a"), false);
+
+    await syncServer(pi, server, state, {
+      fetchImpl: async () => rows("loaded", true),
+    });
+    monitor.refresh();
+    assert.equal(ctx.model?.name, "\u263e asleep \u00b7 model-a");
+    assert.equal(state.results.get(server.name)?.models.length, 0);
+    assert.equal(formatServerList(state).includes("model-a"), false);
+    assert.equal(formatModelCatalog(state).includes("model-a"), false);
+
+    server.modelOverrides = { "model-a": { name: "Custom name" } };
+    await syncServer(pi, server, state, { fetchImpl: async () => rows("unloaded") });
+    monitor.refresh();
+    assert.equal(ctx.model?.name, "Custom name");
   });
 });
 
