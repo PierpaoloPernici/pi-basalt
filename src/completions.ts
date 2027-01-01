@@ -3,11 +3,13 @@ import {
   getProjectConfigPath,
   loadConfig,
   readConfigFile,
+  withStatePathOptions,
 } from "./config.ts";
 import type {
   BasaltConfigFile,
   BasaltRuntimeState,
   BasaltServerConfig,
+  HostKind,
   PiArgumentCompletion,
 } from "./types.ts";
 import type { ModelEntry } from "./ui.ts";
@@ -60,7 +62,7 @@ function serverCompletion(
 function serverCandidates(
   state: BasaltRuntimeState,
   options:
-    | { globalPath?: string; projectPath?: string; env?: NodeJS.ProcessEnv }
+    | { globalPath?: string; projectPath?: string; env?: NodeJS.ProcessEnv; host?: HostKind; cwd?: string }
     | undefined,
   globalFile: BasaltConfigFile | null,
   projectFile: BasaltConfigFile | null,
@@ -103,8 +105,11 @@ export function getBasaltArgumentCompletions(
     globalPath?: string;
     projectPath?: string;
     env?: NodeJS.ProcessEnv;
+    host?: HostKind;
+    cwd?: string;
   },
 ): PiArgumentCompletion[] {
+  options = withStatePathOptions(state, options);
   const trimmedStart = prefix.trimStart();
   const wsMatch = /\s/.exec(trimmedStart);
 
@@ -118,8 +123,8 @@ export function getBasaltArgumentCompletions(
   const argPrefix = trimmedStart.slice(splitIndex).trimStart().toLowerCase();
 
   if (sub === "remove" || sub === "edit") {
-    const globalPath = options?.globalPath ?? getGlobalConfigPath(options?.env);
-    const projectPath = options?.projectPath ?? getProjectConfigPath();
+    const globalPath = options?.globalPath ?? getGlobalConfigPath(options?.env, options?.host);
+    const projectPath = options?.projectPath ?? getProjectConfigPath(options?.cwd, options?.host);
 
     let globalFile: BasaltConfigFile | null = null;
     let projectFile: BasaltConfigFile | null = null;

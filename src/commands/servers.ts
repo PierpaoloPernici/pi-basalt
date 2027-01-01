@@ -8,6 +8,7 @@ import {
   normalizeBaseUrl,
   readConfigFile,
   upsertServer,
+  withStatePathOptions,
 } from "../config.ts";
 import { formatProviderId } from "../mapper.ts";
 import type { BasaltCommandOptions } from "../register.ts";
@@ -16,6 +17,7 @@ import {
   recordSyncFailure,
   removeAndUnregisterServer,
   syncServer,
+  unregisterProviderSafely,
 } from "../sync.ts";
 import type {
   BasaltApiProtocol,
@@ -49,6 +51,7 @@ export async function handleAdd(
   ctx: PiCommandContext,
   options?: BasaltCommandOptions,
 ): Promise<void> {
+  options = withStatePathOptions(state, options);
   if (isNonTui(ctx)) {
     notify(ctx, "Interactive /basalt add requires TUI mode.", "error");
     return;
@@ -77,12 +80,8 @@ export async function handleAdd(
   // edited explicitly instead of being replaced with a new entry. Resolve
   // globalPath from options?.env first, then pass an empty env so the
   // in-memory BASALT_URL fallback does not shadow the name being saved.
-  const globalPath = options?.globalPath ?? getGlobalConfigPath(options?.env);
-  const existingConfig = loadConfig({
-    globalPath,
-    projectPath: options?.projectPath,
-    env: {},
-  });
+  const globalPath = options?.globalPath ?? getGlobalConfigPath(options?.env, options?.host);
+  const existingConfig = loadConfig({ ...options, globalPath, env: {} });
   if (existingConfig.servers.some((s) => s.name.trim() === name)) {
     notify(
       ctx,
@@ -179,6 +178,7 @@ export async function handleAdd(
     const safeError = scrubSecret(result.error ?? "unknown error", apiKey);
     const saveAnyway = await ctx.ui.confirm(
       `Validation failed for "${name}" (${safeError}). Save anyway?`,
+      "",
     );
     if (!saveAnyway) {
       notify(ctx, `Canceled saving "${name}".`, "info");
@@ -212,12 +212,13 @@ async function selectServerToEdit(
   globalPath: string,
   options?: BasaltCommandOptions,
 ): Promise<string | undefined> {
+  options = withStatePathOptions(state, options);
   // Same rules as the completions and the named form: a project-only server
   // cannot be edited here (the global write would not override it), so the
   // picker never offers one. State-only/env-fallback servers stay editable.
   const globalFile = readConfigFile(globalPath);
   const projectFile = readConfigFile(
-    options?.projectPath ?? getProjectConfigPath(),
+    options?.projectPath ?? getProjectConfigPath(options?.cwd, options?.host),
   );
   const globalNames = new Set((globalFile?.servers ?? []).map((s) => s.name));
   const projectNames = new Set(
@@ -454,7 +455,7 @@ async function validateAndSaveEdit(
     state.results.delete(name);
     const providerId = formatProviderId(name);
     if (state.registeredProviders.has(providerId)) {
-      pi.unregisterProvider(providerId);
+      unregisterProviderSafely(pi, providerId);
       state.registeredProviders.delete(providerId);
       state.providerSignatures?.delete(providerId);
     }
@@ -512,6 +513,7 @@ async function validateAndSaveEdit(
     }
     const saveAnyway = await ctx.ui.confirm(
       `Validation failed for "${name}" (${safeError}). Save anyway?`,
+      "",
     );
     if (!saveAnyway) {
       notify(ctx, `Canceled updating "${name}".`, "info");
@@ -552,17 +554,14 @@ export async function handleEdit(
   rawName: string,
   options?: BasaltCommandOptions,
 ): Promise<void> {
+  options = withStatePathOptions(state, options);
   if (isNonTui(ctx)) {
     notify(ctx, "Interactive /basalt edit requires TUI mode.", "error");
     return;
   }
 
-  const globalPath = options?.globalPath ?? getGlobalConfigPath(options?.env);
-  const config = loadConfig({
-    globalPath,
-    projectPath: options?.projectPath,
-    env: options?.env,
-  });
+  const globalPath = options?.globalPath ?? getGlobalConfigPath(options?.env, options?.host);
+  const config = loadConfig({ ...options, globalPath });
 
   let name = rawName.trim();
   if (!name) {
@@ -592,11 +591,11 @@ export async function handleEdit(
   const globalFile = readConfigFile(globalPath);
   const globalEntry = globalFile?.servers.find((s) => s.name === name);
   const projectFile = readConfigFile(
-    options?.projectPath ?? getProjectConfigPath(),
+    options?.projectPath ?? getProjectConfigPath(options?.cwd, options?.host),
   );
   const projectEntry = projectFile?.servers.find((s) => s.name === name);
   if (!globalEntry && projectEntry) {
-    notifyProjectOnlyServer(ctx, name, options);
+    notifyProjectOnlyServer(ctx, name, options, state);
     return;
   }
 
@@ -626,13 +625,14 @@ export async function handleToggleEnabled(
   ctx: PiCommandContext,
   options?: BasaltCommandOptions,
 ): Promise<void> {
+  options = withStatePathOptions(state, options);
   if (isNonTui(ctx)) {
     notify(ctx, "Interactive server enable/disable requires TUI mode.", "error");
     return;
   }
 
-  const globalPath = options?.globalPath ?? getGlobalConfigPath(options?.env);
-  const projectPath = options?.projectPath ?? getProjectConfigPath();
+  const globalPath = options?.globalPath ?? getGlobalConfigPath(options?.env, options?.host);
+  const projectPath = options?.projectPath ?? getProjectConfigPath(options?.cwd, options?.host);
   const globalFile = readConfigFile(globalPath);
   const globalServers = globalFile?.servers ?? [];
   if (globalServers.length === 0) {
@@ -662,11 +662,7 @@ export async function handleToggleEnabled(
   // parsed successfully; it only skips the effective-state labels.
   let effectiveConfig: BasaltServerConfig[] | undefined;
   try {
-    effectiveConfig = loadConfig({
-      globalPath,
-      projectPath,
-      env: options?.env,
-    }).servers;
+    effectiveConfig = loadConfig({ ...options, globalPath, projectPath }).servers;
   } catch {
     effectiveConfig = undefined;
   }
@@ -743,11 +739,7 @@ export async function handleToggleEnabled(
   upsertServer(updatedGlobal, globalPath);
   let effectiveServer: BasaltServerConfig | undefined;
   try {
-    effectiveServer = loadConfig({
-      globalPath,
-      projectPath,
-      env: options?.env,
-    }).servers.find((server) => server.name === name);
+    effectiveServer = loadConfig({ ...options, globalPath, projectPath }).servers.find((server) => server.name === name);
   } catch (err) {
     options?.onRefresh?.();
     notify(
@@ -818,7 +810,8 @@ export async function handleRemove(
   rawName: string,
   options?: BasaltCommandOptions,
 ): Promise<void> {
-  const globalPath = options?.globalPath ?? getGlobalConfigPath(options?.env);
+  options = withStatePathOptions(state, options);
+  const globalPath = options?.globalPath ?? getGlobalConfigPath(options?.env, options?.host);
   let name = rawName.trim();
 
   if (!name) {
@@ -860,15 +853,11 @@ export async function handleRemove(
   const globalFile = readConfigFile(globalPath);
   const inGlobal = globalFile?.servers.some((s) => s.name === name) ?? false;
   if (!inGlobal) {
-    if (isProjectServer(name, options)) {
-      notifyProjectOnlyServer(ctx, name, options);
+    if (isProjectServer(name, options, state)) {
+      notifyProjectOnlyServer(ctx, name, options, state);
       return;
     }
-    const merged = loadConfig({
-      globalPath: options?.globalPath,
-      projectPath: options?.projectPath,
-      env: options?.env,
-    });
+    const merged = loadConfig({ ...options, globalPath });
     if (merged.servers.some((s) => s.name === name)) {
       notify(
         ctx,
@@ -883,7 +872,7 @@ export async function handleRemove(
     return;
   }
 
-  const projectPath = options?.projectPath ?? getProjectConfigPath();
+  const projectPath = options?.projectPath ?? getProjectConfigPath(options?.cwd, options?.host);
   const projectFile = readConfigFile(projectPath);
   const projectOverrideWithoutUrl =
     projectFile?.servers.some(
@@ -907,7 +896,7 @@ export async function handleRemove(
     return;
   }
 
-  const confirmed = await ctx.ui.confirm(`Remove Basalt server "${name}"?`);
+  const confirmed = await ctx.ui.confirm(`Remove Basalt server "${name}"?`, "");
   if (!confirmed) {
     notify(ctx, `Removal of "${name}" canceled.`, "info");
     return;
@@ -920,6 +909,7 @@ export async function handleRemove(
     state,
     globalPath,
     options?.env,
+    options?.host,
   );
   options?.onRefresh?.();
   if (removed) {

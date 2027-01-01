@@ -18,6 +18,8 @@ import type {
   BasaltApiProtocol,
   BasaltConfigFile,
   BasaltServerConfig,
+  HostKind,
+  PiExtensionAPI,
   PiReasoningBudgetLevel,
 } from "./types.ts";
 
@@ -70,26 +72,139 @@ export function resolveStartupBudgetMs(
   return DEFAULT_STARTUP_BUDGET_MS;
 }
 
-export function getAgentDir(env: NodeJS.ProcessEnv = process.env): string {
-  const override = env.PI_CODING_AGENT_DIR?.trim();
-  if (override) {
-    if (override === "~") {
-      return os.homedir();
-    }
-    if (override.startsWith("~/") || override.startsWith("~\\")) {
-      return path.join(os.homedir(), override.slice(2));
-    }
-    return path.resolve(override);
+export interface BasaltPathOptions {
+  host?: HostKind;
+  env?: NodeJS.ProcessEnv;
+  cwd?: string;
+}
+
+export interface BasaltResolvedPaths {
+  host: HostKind;
+  agentDir: string;
+  globalPath: string;
+  projectPath: string;
+  cacheDir: string;
+}
+
+export interface BasaltConfigPathOptions extends BasaltPathOptions {
+  globalPath?: string;
+  projectPath?: string;
+}
+
+function expandAgentDirOverride(override: string): string {
+  if (override === "~") return os.homedir();
+  if (override.startsWith("~/") || override.startsWith("~\\")) {
+    return path.join(os.homedir(), override.slice(2));
   }
-  return path.join(os.homedir(), ".pi", "agent");
+  return path.resolve(override);
 }
 
-export function getGlobalConfigPath(env: NodeJS.ProcessEnv = process.env): string {
-  return path.join(getAgentDir(env), "basalt.json");
+function ompConfigDirName(env: NodeJS.ProcessEnv): string {
+  return env.PI_CONFIG_DIR?.trim() || ".omp";
 }
 
-export function getProjectConfigPath(cwd?: string): string {
-  return path.join(cwd ?? process.cwd(), ".pi", "basalt.json");
+function ompProfile(env: NodeJS.ProcessEnv): string | undefined {
+  // An explicitly empty OMP_PROFILE selects the default profile and must not
+  // fall through to the legacy variable. Invalid values are ignored here, as
+  // path resolution must never prevent startup or command completion.
+  const raw = env.OMP_PROFILE !== undefined ? env.OMP_PROFILE : env.PI_PROFILE;
+  const profile = raw?.trim();
+  if (!profile || profile === "default") return undefined;
+  if (
+    !/^[a-z0-9][a-z0-9._-]{0,63}$/.test(profile) ||
+    profile === "." || profile === ".." || profile.endsWith(".")
+  ) {
+    return undefined;
+  }
+  return profile;
+}
+
+/** Detect omp once from its injected schema builder; Pi has no such marker. */
+export function detectHost(pi: Pick<PiExtensionAPI, "zod">): HostKind {
+  return typeof pi.zod?.object === "function" ? "omp" : "pi";
+}
+
+function projectConfigPath(cwd: string | undefined, host: HostKind): string {
+  return path.join(cwd ?? process.cwd(), host === "omp" ? ".omp" : ".pi", "basalt.json");
+}
+
+/** Fill missing host/cwd options from runtime state without changing explicit values. */
+export function withStatePathOptions<T extends BasaltPathOptions>(
+  state: BasaltPathOptions,
+  options?: T,
+): T & BasaltPathOptions {
+  return {
+    ...options,
+    host: options?.host ?? state.host,
+    cwd: options?.cwd ?? state.cwd,
+  } as T & BasaltPathOptions;
+}
+
+/** Resolve host-native config and cache locations without cross-host fallback. */
+export function resolveBasaltPaths(options: BasaltPathOptions = {}): BasaltResolvedPaths {
+  const host = options.host ?? "pi";
+  const env = options.env ?? process.env;
+  const cwd = options.cwd ?? process.cwd();
+  let agentDir: string;
+  if (host === "omp") {
+    const profile = ompProfile(env);
+    const configDir = ompConfigDirName(env);
+    if (profile) {
+      agentDir = path.join(os.homedir(), configDir, "profiles", profile, "agent");
+    } else {
+      const override = env.PI_CODING_AGENT_DIR?.trim();
+      agentDir = override
+        ? expandAgentDirOverride(override)
+        : path.join(os.homedir(), configDir, "agent");
+    }
+  } else {
+    const override = env.PI_CODING_AGENT_DIR?.trim();
+    agentDir = override
+      ? expandAgentDirOverride(override)
+      : path.join(os.homedir(), ".pi", "agent");
+  }
+  return {
+    host,
+    agentDir,
+    globalPath: path.join(agentDir, "basalt.json"),
+    projectPath: projectConfigPath(cwd, host),
+    cacheDir: path.join(agentDir, "basalt-cache"),
+  };
+}
+
+/** Resolve explicit paths first, then fill missing paths from the host resolver. */
+export function resolveConfigPaths(
+  options: BasaltConfigPathOptions = {},
+): Pick<BasaltResolvedPaths, "globalPath" | "projectPath"> {
+  if (options.globalPath !== undefined && options.projectPath !== undefined) {
+    return { globalPath: options.globalPath, projectPath: options.projectPath };
+  }
+  const paths = resolveBasaltPaths(options);
+  return {
+    globalPath: options.globalPath ?? paths.globalPath,
+    projectPath: options.projectPath ?? paths.projectPath,
+  };
+}
+
+export function getAgentDir(
+  env: NodeJS.ProcessEnv = process.env,
+  host: HostKind = "pi",
+): string {
+  return resolveBasaltPaths({ host, env }).agentDir;
+}
+
+export function getGlobalConfigPath(
+  env: NodeJS.ProcessEnv = process.env,
+  host: HostKind = "pi",
+): string {
+  return resolveBasaltPaths({ host, env }).globalPath;
+}
+
+export function getProjectConfigPath(
+  cwd?: string,
+  host: HostKind = "pi",
+): string {
+  return projectConfigPath(cwd, host);
 }
 
 export function normalizeBaseUrl(url: string): string {
@@ -646,14 +761,9 @@ export function readConfigFile(
   return startupBudgetMs !== undefined ? { servers, startupBudgetMs } : { servers };
 }
 
-export function loadConfig(options?: {
-  globalPath?: string;
-  projectPath?: string;
-  env?: NodeJS.ProcessEnv;
-}): BasaltConfigFile {
+export function loadConfig(options?: BasaltConfigPathOptions): BasaltConfigFile {
   const env = options?.env ?? process.env;
-  const globalPath = options?.globalPath ?? getGlobalConfigPath(env);
-  const projectPath = options?.projectPath ?? getProjectConfigPath();
+  const { globalPath, projectPath } = resolveConfigPaths({ ...options, env });
 
   const globalConfig = readConfigFile(globalPath, { requireBaseUrl: true });
   const projectConfig = readConfigFile(projectPath);
@@ -745,8 +855,9 @@ export function saveGlobalConfig(
   config: BasaltConfigFile,
   globalPath?: string,
   env?: NodeJS.ProcessEnv,
+  host: HostKind = "pi",
 ): void {
-  const target = globalPath ?? getGlobalConfigPath(env);
+  const target = globalPath ?? resolveBasaltPaths({ host, env }).globalPath;
   const dir = path.dirname(target);
   mkdirSync(dir, { recursive: true });
 
@@ -813,8 +924,9 @@ export function upsertServer(
   server: BasaltServerConfig,
   globalPath?: string,
   env?: NodeJS.ProcessEnv,
+  host: HostKind = "pi",
 ): BasaltConfigFile {
-  const target = globalPath ?? getGlobalConfigPath(env);
+  const target = globalPath ?? resolveBasaltPaths({ host, env }).globalPath;
   const current = readConfigFile(target) ?? { servers: [] };
 
   const nextServers = [...current.servers];
@@ -831,7 +943,7 @@ export function upsertServer(
       ? { startupBudgetMs: current.startupBudgetMs }
       : {}),
   };
-  saveGlobalConfig(updated, target);
+  saveGlobalConfig(updated, target, env, host);
   return updated;
 }
 
@@ -839,8 +951,9 @@ export function removeServer(
   name: string,
   globalPath?: string,
   env?: NodeJS.ProcessEnv,
+  host: HostKind = "pi",
 ): { removed: boolean; config: BasaltConfigFile } {
-  const target = globalPath ?? getGlobalConfigPath(env);
+  const target = globalPath ?? resolveBasaltPaths({ host, env }).globalPath;
   const current = readConfigFile(target) ?? { servers: [] };
 
   const nextServers = current.servers.filter((entry) => entry.name !== name);
@@ -853,7 +966,7 @@ export function removeServer(
   };
 
   if (removed) {
-    saveGlobalConfig(config, target);
+    saveGlobalConfig(config, target, env, host);
   }
 
   return { removed, config };

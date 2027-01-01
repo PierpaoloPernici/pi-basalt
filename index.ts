@@ -1,6 +1,6 @@
 import { readModelCache, removeModelCache, writeModelCache } from "./src/cache.ts";
 import { buildProviderConfig, formatProviderId, mapBasaltModels } from "./src/mapper.ts";
-import { loadConfig, resolveStartupBudgetMs } from "./src/config.ts";
+import { detectHost, loadConfig, resolveStartupBudgetMs } from "./src/config.ts";
 import { formatSyncFailure, notify } from "./src/ui.ts";
 import { registerBasaltCommand } from "./src/register.ts";
 import { createLifecycle } from "./src/lifecycle.ts";
@@ -11,7 +11,8 @@ import type { PiExtensionAPI } from "./src/types.ts";
 export default async function basaltExtension(
   pi: PiExtensionAPI,
 ): Promise<void> {
-  const state = createRuntimeState();
+  const host = detectHost(pi);
+  const state = createRuntimeState(host, process.cwd());
   const lifecycle = createLifecycle(pi, state);
   const status = createStatus(pi, state, lifecycle);
   // Shutdown controller: aborting it cancels any in-flight discovery so a
@@ -32,10 +33,11 @@ export default async function basaltExtension(
   state.removeModels = removeModelCache;
   let config;
   try {
-    config = loadConfig();
+    config = loadConfig({ host, cwd: process.cwd() });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     pi.on("session_start", (_, ctx) => {
+      state.cwd = ctx.cwd ?? ctx.sessionManager?.getCwd?.() ?? state.cwd;
       notify(ctx, `Startup sync failed: ${message}. Run /basalt refresh to retry.`, "warning");
     });
     return;
@@ -46,12 +48,15 @@ export default async function basaltExtension(
   for (const server of config.servers) {
     if (server.enabled === false || budgetMs === null) continue;
     pending.add(server.name);
-    const rows = readModelCache(server);
+    const rows = readModelCache(server, process.env, host);
     if (!rows?.length) continue;
     // Keep provisional models out of live status and lifecycle decisions.
-    const { mapped } = mapBasaltModels(rows.map(row => ({
-      ...row, status: { value: "cached" },
-    })), server);
+    const { mapped } = mapBasaltModels(
+      rows.map(row => ({
+        ...row, status: { value: "cached" },
+      })),
+      server,
+    );
     if (!mapped.length) continue;
     for (const model of mapped) {
       if (server.modelOverrides?.[model.config.id]?.name) {
@@ -74,6 +79,8 @@ export default async function basaltExtension(
   const coldServersDone = new Promise<void>((resolve) => { ready = resolve; });
   const discovery = syncAllServers(pi, state, {
     config,
+    host,
+    cwd: state.cwd,
     signal: shutdown.signal,
     onSettled(name) {
       if (pending.delete(name) && !pending.size) ready();
@@ -83,6 +90,7 @@ export default async function basaltExtension(
   });
 
   pi.on("session_start", (_event, ctx) => {
+    state.cwd = ctx.cwd ?? ctx.sessionManager?.getCwd?.() ?? state.cwd;
     void discovery.then(() => {
       if (shutdown.signal.aborted) return;
       status.refresh();

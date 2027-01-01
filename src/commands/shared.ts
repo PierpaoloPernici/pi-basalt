@@ -6,6 +6,7 @@ import {
   isSecretReference,
   normalizeBaseUrl,
   readConfigFile,
+  withStatePathOptions,
 } from "../config.ts";
 import { formatProviderId } from "../mapper.ts";
 import type { BasaltCommandOptions } from "../register.ts";
@@ -65,9 +66,11 @@ export function notifyProjectOnlyServer(
   ctx: PiCommandContext,
   name: string,
   options?: BasaltCommandOptions,
+  state?: BasaltRuntimeState,
 ): void {
-  const projectPath = options?.projectPath ?? getProjectConfigPath();
-  const globalPath = options?.globalPath ?? getGlobalConfigPath(options?.env);
+  const configOptions = state ? withStatePathOptions(state, options) : options;
+  const projectPath = configOptions?.projectPath ?? getProjectConfigPath(configOptions?.cwd, configOptions?.host);
+  const globalPath = configOptions?.globalPath ?? getGlobalConfigPath(configOptions?.env, configOptions?.host);
   notify(
     ctx,
     `Server "${name}" is defined in the project config (${projectPath}). Edit that file or move it to ${globalPath}.`,
@@ -78,9 +81,11 @@ export function notifyProjectOnlyServer(
 export function isProjectServer(
   name: string,
   options?: BasaltCommandOptions,
+  state?: BasaltRuntimeState,
 ): boolean {
+  const configOptions = state ? withStatePathOptions(state, options) : options;
   const projectFile = readConfigFile(
-    options?.projectPath ?? getProjectConfigPath(),
+    configOptions?.projectPath ?? getProjectConfigPath(configOptions?.cwd, configOptions?.host),
   );
   return projectFile?.servers.some((s) => s.name === name) ?? false;
 }
@@ -194,8 +199,10 @@ export function reconcileRefreshedSession(
   );
   if (!result?.ok || state.results.get(result.server.name) !== result) return;
   if (!result.models.some((m) => m.config.id === active.id)) return;
-  // Pi clamps against the effective registered model. Its session setter is a
-  // no-op for a supported level and does not change the global preference.
+  // The host clamps against the effective registered model. Its session setter
+  // is a no-op for a supported level and does not change the global preference.
   const level = pi.getThinkingLevel?.() ?? ctx.thinkingLevel;
-  if (level !== undefined) pi.setThinkingLevel(level);
+  if (typeof level === "string" && String(level) !== "auto") {
+    pi.setThinkingLevel(level);
+  }
 }

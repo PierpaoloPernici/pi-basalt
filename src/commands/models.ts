@@ -1,5 +1,5 @@
 import { answerNow, sleepModel, unloadModel, wakeModel } from "../client.ts";
-import { loadConfig } from "../config.ts";
+import { loadConfig, withStatePathOptions } from "../config.ts";
 import { formatProviderId } from "../mapper.ts";
 import type { CommandRuntime } from "../register.ts";
 import { sanitizeText } from "../sanitize.ts";
@@ -342,6 +342,7 @@ async function refreshAfterModelControl(
   target: ModelTarget,
   options: CommandRuntime,
 ): Promise<void> {
+  options = withStatePathOptions(state, options);
   const past = MODEL_CONTROL_PAST[action];
   const controlTarget = `"${target.server.name}/${target.modelId}"`;
 
@@ -351,11 +352,7 @@ async function refreshAfterModelControl(
   // can never re-register a stale or disabled provider.
   let freshServer: BasaltServerConfig | undefined;
   try {
-    const config = loadConfig({
-      globalPath: options.globalPath,
-      projectPath: options.projectPath,
-      env: options.env,
-    });
+    const config = loadConfig(options);
     freshServer = config.servers.find((s) => s.name === target.server.name);
   } catch {
     // Unreadable/invalid config: never sync stale state. loadConfig errors
@@ -538,6 +535,7 @@ export async function handleAnswerNow(
   ctx: PiCommandContext,
   options: CommandRuntime,
 ): Promise<void> {
+  options = withStatePathOptions(state, options);
   const providerId = ctx.model?.provider?.trim();
   if (!providerId) {
     notify(
@@ -550,11 +548,7 @@ export async function handleAnswerNow(
 
   let configured: BasaltServerConfig[] | undefined;
   try {
-    configured = loadConfig({
-      globalPath: options.globalPath,
-      projectPath: options.projectPath,
-      env: options.env,
-    }).servers;
+    configured = loadConfig(options).servers;
   } catch {
     configured = undefined;
   }

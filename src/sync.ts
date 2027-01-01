@@ -6,6 +6,7 @@ import type {
   BasaltConfigFile,
   BasaltRuntimeState,
   BasaltServerConfig,
+  HostKind,
   PiExtensionAPI,
   ServerSyncResult,
 } from "./types.ts";
@@ -16,11 +17,26 @@ const DISCOVERY_CONCURRENCY = 4;
 /** Per-process salt for in-memory provider configuration digests. */
 const PROVIDER_SIGNATURE_SALT = randomBytes(16);
 
-export function createRuntimeState(): BasaltRuntimeState {
+export function createRuntimeState(
+  host: HostKind = "pi",
+  cwd?: string,
+): BasaltRuntimeState {
   return {
+    host,
+    cwd,
     results: new Map(),
     registeredProviders: new Set(),
   };
+}
+
+/** Older hosts may not expose unregisterProvider; always clean local state. */
+export function unregisterProviderSafely(
+  pi: PiExtensionAPI,
+  providerId: string,
+): void {
+  if (typeof pi.unregisterProvider === "function") {
+    pi.unregisterProvider(providerId);
+  }
 }
 
 export function recordSyncFailure(
@@ -34,7 +50,7 @@ export function recordSyncFailure(
   if (result.syncToken && state.syncTokens?.get(result.server.name) !== result.syncToken) return;
   const providerId = formatProviderId(result.server.name);
   if (state.registeredProviders.has(providerId)) {
-    pi.unregisterProvider(providerId);
+    unregisterProviderSafely(pi, providerId);
     state.registeredProviders.delete(providerId);
     state.providerSignatures?.delete(providerId);
   }
@@ -109,7 +125,11 @@ export async function syncServer(
     if (tokens.get(server.name) !== syncToken) {
       return supersededResult(server, syncToken, startedAt);
     }
-    const { mapped, skippedFailed, hasStarting } = mapBasaltModels(models, server, secrets);
+    const { mapped, skippedFailed, hasStarting } = mapBasaltModels(
+      models,
+      server,
+      secrets,
+    );
     const providerId = formatProviderId(server.name);
     // Re-register only when the provider is unknown or its config changed.
     const providerConfig = buildProviderConfig(server, mapped);
@@ -139,7 +159,7 @@ export async function syncServer(
       syncedAt: Date.now(),
     };
     state.results.set(server.name, result);
-    state.saveModels?.(server, mapped, secrets, options?.env);
+    state.saveModels?.(server, mapped, secrets, options?.env, state.host);
     return result;
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -182,6 +202,8 @@ export async function syncAllServers(
     globalPath?: string;
     projectPath?: string;
     env?: NodeJS.ProcessEnv;
+    host?: HostKind;
+    cwd?: string;
     fetchImpl?: typeof fetch;
     signal?: AbortSignal;
     config?: BasaltConfigFile;
@@ -189,9 +211,9 @@ export async function syncAllServers(
   },
 ): Promise<ServerSyncResult[]> {
   const config = options?.config ?? loadConfig({
-    globalPath: options?.globalPath,
-    projectPath: options?.projectPath,
-    env: options?.env,
+    ...options,
+    host: options?.host ?? state.host,
+    cwd: options?.cwd ?? state.cwd,
   });
 
   const enabledServers = config.servers.filter((s) => s.enabled !== false);
@@ -209,7 +231,7 @@ export async function syncAllServers(
 
   for (const providerId of Array.from(state.registeredProviders)) {
     if (!enabledProviderIds.has(providerId)) {
-      pi.unregisterProvider(providerId);
+      unregisterProviderSafely(pi, providerId);
       state.registeredProviders.delete(providerId);
       state.providerSignatures?.delete(providerId);
     }
@@ -284,7 +306,7 @@ export function forgetServerState(
   }
   const providerId = formatProviderId(name);
   if (state.registeredProviders.has(providerId)) {
-    pi.unregisterProvider(providerId);
+    unregisterProviderSafely(pi, providerId);
     state.registeredProviders.delete(providerId);
     cleaned = true;
   }
@@ -304,9 +326,10 @@ export function removeAndUnregisterServer(
   state: BasaltRuntimeState,
   globalPath?: string,
   env?: NodeJS.ProcessEnv,
+  host: HostKind = state.host ?? "pi",
 ): boolean {
-  const { removed } = removeServer(name, globalPath, env);
-  if (removed) state.removeModels?.(name, env);
+  const { removed } = removeServer(name, globalPath, env, host);
+  if (removed) state.removeModels?.(name, env, host);
   forgetServerState(pi, state, name);
   return removed;
 }
