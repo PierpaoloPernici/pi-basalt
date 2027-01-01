@@ -9,7 +9,7 @@
 [![Node.js >= 22.18](https://img.shields.io/badge/node-%3E%3D22.18-brightgreen)](https://nodejs.org/)
 [![License: MITNC-1.0](https://img.shields.io/badge/license-MITNC--1.0-blue)](https://github.com/PierpaoloPernici/pi-basalt/blob/main/LICENSE)
 
-Connect [Pi](https://pi.dev) to local or remote Basalt servers. Pi discovers their models and makes them available in `/model` without manual edits to `models.json`.
+Connect [Pi](https://pi.dev) or [oh-my-pi (OMP)](https://omp.sh) to local or remote Basalt servers. The host discovers their models and makes them available in `/model` without manual edits to `models.json`.
 
 ## Features
 
@@ -21,7 +21,7 @@ Connect [Pi](https://pi.dev) to local or remote Basalt servers. Pi discovers the
 
 ## Installation
 
-You need [Pi](https://pi.dev), Node.js **22.18 or later**, and a running Basalt server. The extension has no external runtime dependencies.
+You need [Pi](https://pi.dev) with Node.js **22.18 or later**, or [oh-my-pi (OMP)](https://omp.sh) with Bun **1.4.4 or later**, and a running Basalt server. The extension has no external runtime dependencies.
 
 Install the [npm package](https://www.npmjs.com/package/pi-basalt) from your terminal. You can also find it in the [Pi package directory](https://pi.dev/packages/pi-basalt).
 
@@ -30,6 +30,19 @@ pi install npm:pi-basalt
 ```
 
 You can also install from [GitHub](https://github.com/PierpaoloPernici/pi-basalt) with `pi install git:github.com/PierpaoloPernici/pi-basalt`. Add `-l` to install the extension only for the current project.
+
+For oh-my-pi (OMP), install the same package with:
+
+```bash
+omp plugin install pi-basalt
+```
+
+The package declares extension entry points for both hosts. OMP uses its own agent and project directories; Pi behavior and paths are unchanged.
+
+## OMP usage and limitations
+
+- Immediate `loadOnSelect` handling (`ask` and `always`) is not available on OMP because OMP does not expose Pi's `model_select` event. Use `/basalt load` explicitly or first-message watching; `/basalt unload`, `sleep`, and `wake` remain available.
+- `reasoningBudget` is Pi-specific and is not mapped to OMP thinking budgets. Basalt effort levels are still mapped to OMP's top-level `thinking` metadata.
 
 ## Quick start
 
@@ -89,7 +102,7 @@ Type `/basalt` followed by a space and press Tab for completions. Use `server/mo
 
 ## Configuration
 
-The wizard saves servers in `~/.pi/agent/basalt.json` (or `$PI_CODING_AGENT_DIR/basalt.json` when set) with file permissions `0600`. You can also create the file yourself using this minimal example.
+On Pi, the wizard saves servers in `~/.pi/agent/basalt.json` (or `$PI_CODING_AGENT_DIR/basalt.json` when set) with file permissions `0600`. On OMP, it uses the OMP agent directory and `<cwd>/.omp/basalt.json` for project overrides. You can also create the file yourself using this minimal example.
 
 ```json
 {
@@ -104,7 +117,7 @@ The wizard saves servers in `~/.pi/agent/basalt.json` (or `$PI_CODING_AGENT_DIR/
 
 After editing the file, run `/basalt refresh`. The server name becomes the provider ID in Pi. Per-model compaction thresholds (`reserveTokens`, `keepRecentTokens`) live in Pi's own `settings.json` under `compaction.modelOverrides`; see the [Configuration guide](https://github.com/PierpaoloPernici/pi-basalt/blob/main/docs/configuration.md#compaction-thresholds-per-model).
 
-**Keep credentials in the global configuration.** For remote servers, use HTTPS and reference an environment variable such as `"apiKey": "$BASALT_API_KEY"`. Project overrides in `.pi/basalt.json` cannot set API keys or headers.
+**Keep credentials in the global configuration.** For remote servers, use HTTPS and reference an environment variable such as `"apiKey": "$BASALT_API_KEY"`. Project overrides in `.pi/basalt.json` (Pi) or `.omp/basalt.json` (OMP) cannot set API keys or headers.
 
 ## Documentation and support
 

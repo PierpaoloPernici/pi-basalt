@@ -24,6 +24,7 @@
   ],
   "keywords": [
     "pi-package",
+    "omp-package",
     "pi",
     "pi-extension",
     "basalt",
@@ -34,6 +35,11 @@
     "openai-compatible"
   ],
   "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  },
+  "omp": {
     "extensions": [
       "./index.ts"
     ]
