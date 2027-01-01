@@ -14,10 +14,11 @@ export default async function basaltExtension(
   const host = detectHost(pi);
   const state = createRuntimeState(host, process.cwd());
   // The status monitor is created after the lifecycle it reports into; the
-  // transition hook reaches it through a late-bound reference.
+  // transition hook reaches it through a late-bound reference. Refresh only
+  // the OMP name here so completion cannot start another watch job.
   let monitor: ReturnType<typeof createStatus> | undefined;
   const lifecycle = createLifecycle(pi, state, {
-    onStateChange: () => monitor?.refresh(),
+    onStateChange: () => monitor?.refreshModelName(),
   });
   const status = createStatus(pi, state, lifecycle);
   monitor = status;
