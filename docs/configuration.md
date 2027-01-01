@@ -69,7 +69,7 @@ Per-server fields inside `servers[]`:
 | `apiKey` | `string` | — | Literal key or secret reference (`$ENV_VAR`, `${ENV_VAR}`, `!command`). Global config only. |
 | `api` | `string` | `"openai-completions"` | API protocol: `openai-completions`, `openai-responses`, or `anthropic-messages`. |
 | `headers` | `object` | — | Extra request headers mapped to string values or secret references. Global config only. |
-| `enabled` | `boolean` | `true` | Set to `false` to skip discovery and unregister the provider. |
+| `enabled` | `boolean` | `true` | Set to `false` to skip discovery and unregister the provider. Toggle it quickly from `/basalt` → **Manage servers** → **Enable/Disable server**; a project entry that sets `enabled` takes precedence and is edited in the project file. |
 | `includeUnloaded` | `boolean` | `true` | Include unloaded or sleeping models in discovery. |
 | `includeVideoModality` | `boolean` | `false` | Include the `video` input modality in Pi when reported by the model. |
 | `maxTokensCap` | `integer` | `32768` | Upper bound applied to each model's `maxTokens`. |

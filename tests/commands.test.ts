@@ -469,7 +469,13 @@ describe("registerBasaltCommand", () => {
       "Manage servers",
       "Run doctor",
     ]);
-    assert.deepEqual(servers.options, ["Add server", "Edit server", "Remove server", "Back"]);
+    assert.deepEqual(servers.options, [
+      "Add server",
+      "Edit server",
+      "Enable/Disable server",
+      "Remove server",
+      "Back",
+    ]);
     assert.deepEqual(main, returned);
     assert.match(menu.notifications[0].msg, /No Basalt servers/);
   });
@@ -4964,6 +4970,380 @@ describe("/basalt info", () => {
     assert.match(
       ctx.notifications[0]?.msg ?? "",
       /Model "qwen3-8b" exists on multiple servers\. Specify server\/model\./,
+    );
+  });
+});
+
+describe("/basalt enable/disable server toggle", () => {
+  function recordingLifecycle() {
+    const events: string[] = [];
+    const lifecycle = {
+      isRunning: () => false,
+      load: () => Promise.resolve(),
+      watch: () => {},
+      cancel: () => {},
+      cancelServer: (name: string) => {
+        events.push(`cancelServer:${name}`);
+      },
+      cancelServersExcept: (names: ReadonlySet<string>) => {
+        events.push(`except:${[...names].sort().join(",")}`);
+      },
+      stop: () => {},
+    };
+    return { lifecycle, events };
+  }
+
+  function stateResult(server: BasaltServerConfig, id = "qwen"): ServerSyncResult {
+    return {
+      server,
+      ok: true,
+      latencyMs: 5,
+      models: [makeModel({ id })],
+      skippedFailed: [],
+      hasStarting: false,
+      registeredCount: 1,
+      syncedAt: Date.now(),
+    };
+  }
+
+  it("disables a server from Manage servers, preserves other config fields and cleans runtime state", async () => {
+    const { globalPath, projectPath } = createTempPaths();
+    fs.writeFileSync(globalPath, JSON.stringify({
+      startupBudgetMs: 500,
+      servers: [{
+        name: "gpu",
+        baseUrl: "https://gpu.example.com",
+        apiKey: "$GPU_KEY",
+        api: "openai-responses",
+        maxTokensCap: 65536,
+        includeUnloaded: false,
+        includeVideoModality: true,
+        timeoutMs: 9000,
+      }],
+    }), "utf8");
+    fs.writeFileSync(projectPath, JSON.stringify({ servers: [] }), "utf8");
+
+    let fetchCalls = 0;
+    const mockPi = createMockPi();
+    const state = createRuntimeState();
+    const liveServer: BasaltServerConfig = {
+      name: "gpu",
+      baseUrl: "https://gpu.example.com",
+      api: "openai-responses",
+    };
+    state.syncTokens = new Map([["gpu", Symbol("pending")]]);
+    state.syncTokenBaseUrls = new Map([["gpu", "https://gpu.example.com"]]);
+    state.results.set("gpu", stateResult(liveServer));
+    state.registeredProviders.add("gpu");
+    state.providerSignatures = new Map([["gpu", "sig-old"]]);
+    mockPi.providers.set("gpu", { baseUrl: "https://gpu.example.com" });
+
+    const { lifecycle, events } = recordingLifecycle();
+    let refreshed = 0;
+    registerBasaltCommand(mockPi.api, state, {
+      globalPath,
+      projectPath,
+      env: {},
+      fetchImpl: async () => {
+        fetchCalls += 1;
+        return jsonResponse({ error: "unexpected" }, 500);
+      },
+      lifecycle,
+      onRefresh: () => { refreshed += 1; },
+    });
+    assert.ok(mockPi.commandHandler);
+
+    const ctx = createMockCtx({
+      mode: "tui",
+      selects: ["Manage servers", "Enable/Disable server", "gpu · enabled"],
+    });
+    await mockPi.commandHandler("", ctx.ctx);
+
+    const picker = ctx.selectPrompts[2];
+    assert.equal(picker?.prompt, "Enable/disable Basalt server");
+    assert.deepEqual(picker?.options, ["gpu · enabled"]);
+
+    const saved = JSON.parse(fs.readFileSync(globalPath, "utf8")) as {
+      startupBudgetMs?: number;
+      servers: Record<string, unknown>[];
+    };
+    assert.equal(saved.startupBudgetMs, 500);
+    assert.deepEqual(saved.servers[0], {
+      name: "gpu",
+      baseUrl: "https://gpu.example.com",
+      apiKey: "$GPU_KEY",
+      api: "openai-responses",
+      maxTokensCap: 65536,
+      includeUnloaded: false,
+      includeVideoModality: true,
+      timeoutMs: 9000,
+      enabled: false,
+    });
+
+    assert.equal(fetchCalls, 0);
+    assert.deepEqual(events, ["cancelServer:gpu"]);
+    assert.deepEqual(mockPi.unregistered, ["gpu"]);
+    assert.equal(mockPi.providers.has("gpu"), false);
+    assert.equal(state.registeredProviders.has("gpu"), false);
+    assert.equal(state.providerSignatures?.has("gpu"), false);
+    assert.equal(state.results.has("gpu"), false);
+    assert.equal(state.syncTokens?.has("gpu"), false);
+    assert.equal(state.syncTokenBaseUrls?.has("gpu"), false);
+    assert.equal(refreshed, 1);
+    assert.equal(ctx.notifications.length, 1);
+    assert.equal(ctx.notifications[0]?.level, "info");
+    assert.ok(
+      ctx.notifications[0]?.msg?.endsWith(
+        'Disabled Basalt server "gpu". Provider unregistered and runtime state cleaned.',
+      ),
+    );
+  });
+
+  it("enables a disabled server from Manage servers and syncs immediately with project overrides", async () => {
+    const { globalPath, projectPath } = createTempPaths();
+    fs.writeFileSync(globalPath, JSON.stringify({
+      servers: [{
+        name: "gpu",
+        baseUrl: "https://gpu.example.com",
+        api: "openai-completions",
+        maxTokensCap: 65536,
+        enabled: false,
+      }],
+    }), "utf8");
+    fs.writeFileSync(projectPath, JSON.stringify({
+      servers: [{ name: "gpu", loadOnSelect: "always", timeoutMs: 9000 }],
+    }), "utf8");
+
+    let fetchCalls = 0;
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/v1/models")) {
+        fetchCalls += 1;
+        return jsonResponse({
+          object: "list",
+          data: [{ id: "qwen", status: { value: "loaded" }, context_length: 32768 }],
+        });
+      }
+      return jsonResponse({ error: "not found" }, 404);
+    };
+
+    const mockPi = createMockPi();
+    const state = createRuntimeState();
+    const { lifecycle } = recordingLifecycle();
+    let refreshed = 0;
+    registerBasaltCommand(mockPi.api, state, {
+      globalPath,
+      projectPath,
+      env: {},
+      fetchImpl,
+      lifecycle,
+      onRefresh: () => { refreshed += 1; },
+    });
+    assert.ok(mockPi.commandHandler);
+
+    const ctx = createMockCtx({
+      mode: "tui",
+      selects: ["Manage servers", "Enable/Disable server", "gpu · disabled"],
+    });
+    await mockPi.commandHandler("", ctx.ctx);
+
+    const saved = JSON.parse(fs.readFileSync(globalPath, "utf8")) as {
+      servers: Record<string, unknown>[];
+    };
+    assert.equal(saved.servers[0]?.enabled, true);
+    assert.equal(saved.servers[0]?.maxTokensCap, 65536);
+    assert.equal("loadOnSelect" in (saved.servers[0] ?? {}), false);
+    assert.equal("timeoutMs" in (saved.servers[0] ?? {}), false);
+
+    assert.equal(fetchCalls, 1);
+    const synced = state.results.get("gpu");
+    assert.ok(synced?.ok);
+    assert.equal(synced.server.loadOnSelect, "always");
+    assert.equal(synced.server.timeoutMs, 9000);
+    assert.equal(mockPi.providers.has("gpu"), true);
+    assert.equal(state.registeredProviders.has("gpu"), true);
+    assert.equal(refreshed, 1);
+    assert.equal(ctx.notifications.length, 1);
+    assert.equal(ctx.notifications[0]?.level, "info");
+    assert.ok(
+      ctx.notifications[0]?.msg?.endsWith(
+        'Enabled Basalt server "gpu" (1 model(s) registered).',
+      ),
+    );
+  });
+
+  it("reports a warning when discovery fails after enabling", async () => {
+    const { globalPath, projectPath } = createTempPaths();
+    fs.writeFileSync(globalPath, JSON.stringify({
+      servers: [{
+        name: "gpu",
+        baseUrl: "https://gpu.example.com",
+        enabled: false,
+      }],
+    }), "utf8");
+
+    const mockPi = createMockPi();
+    const state = createRuntimeState();
+    let refreshed = 0;
+    registerBasaltCommand(mockPi.api, state, {
+      globalPath,
+      projectPath,
+      env: {},
+      fetchImpl: async () => jsonResponse({ error: "boom" }, 500),
+      onRefresh: () => { refreshed += 1; },
+    });
+    assert.ok(mockPi.commandHandler);
+
+    const ctx = createMockCtx({
+      mode: "tui",
+      selects: ["Manage servers", "Enable/Disable server", "gpu · disabled"],
+    });
+    await mockPi.commandHandler("", ctx.ctx);
+
+    const saved = JSON.parse(fs.readFileSync(globalPath, "utf8")) as {
+      servers: { enabled?: boolean }[];
+    };
+    assert.equal(saved.servers[0]?.enabled, true);
+    assert.equal(state.results.get("gpu")?.ok, false);
+    assert.equal(state.registeredProviders.has("gpu"), false);
+    assert.equal(refreshed, 1);
+    assert.equal(ctx.notifications.at(-1)?.level, "warning");
+    assert.match(
+      ctx.notifications.at(-1)?.msg ?? "",
+      /Enabled Basalt server "gpu", but discovery failed: Basalt server returned HTTP 500/,
+    );
+  });
+
+  it("refuses to toggle when the project config controls enabled", async () => {
+    const { globalPath, projectPath } = createTempPaths();
+    fs.writeFileSync(globalPath, JSON.stringify({
+      servers: [{ name: "gpu", baseUrl: "https://gpu.example.com" }],
+    }), "utf8");
+    fs.writeFileSync(projectPath, JSON.stringify({
+      servers: [{ name: "gpu", enabled: true }],
+    }), "utf8");
+
+    let fetchCalls = 0;
+    const mockPi = createMockPi();
+    const state = createRuntimeState();
+    registerBasaltCommand(mockPi.api, state, {
+      globalPath,
+      projectPath,
+      env: {},
+      fetchImpl: async () => {
+        fetchCalls += 1;
+        return jsonResponse({ data: [] });
+      },
+    });
+    assert.ok(mockPi.commandHandler);
+
+    const ctx = createMockCtx({
+      mode: "tui",
+      selects: ["Manage servers", "Enable/Disable server", "gpu · enabled"],
+    });
+    await mockPi.commandHandler("", ctx.ctx);
+
+    const saved = JSON.parse(fs.readFileSync(globalPath, "utf8")) as {
+      servers: Record<string, unknown>[];
+    };
+    assert.equal("enabled" in (saved.servers[0] ?? {}), false);
+    assert.equal(fetchCalls, 0);
+    assert.deepEqual(mockPi.unregistered, []);
+    assert.equal(ctx.notifications.length, 1);
+    assert.equal(ctx.notifications[0]?.level, "error");
+    assert.ok(
+      ctx.notifications[0]?.msg?.endsWith(
+        `Server "gpu" enabled state is controlled by the project config (${projectPath}). Update that file.`,
+      ),
+    );
+  });
+
+  it("cancels toggle selection without touching the config", async () => {
+    const { globalPath, projectPath } = createTempPaths();
+    const initial = JSON.stringify({
+      servers: [{ name: "gpu", baseUrl: "https://gpu.example.com" }],
+    });
+    fs.writeFileSync(globalPath, initial, "utf8");
+
+    const mockPi = createMockPi();
+    registerBasaltCommand(mockPi.api, createRuntimeState(), {
+      globalPath,
+      projectPath,
+      env: {},
+    });
+    assert.ok(mockPi.commandHandler);
+
+    const ctx = createMockCtx({
+      mode: "tui",
+      selects: ["Manage servers", "Enable/Disable server", undefined],
+    });
+    await mockPi.commandHandler("", ctx.ctx);
+
+    assert.equal(fs.readFileSync(globalPath, "utf8"), initial);
+    assert.equal(ctx.notifications.length, 1);
+    assert.equal(ctx.notifications[0]?.level, "info");
+    assert.ok(ctx.notifications[0]?.msg?.endsWith("Enable/disable server canceled."));
+  });
+
+  it("reports an invalid project config before prompting or writing", async () => {
+    const { globalPath, projectPath } = createTempPaths();
+    const initial = JSON.stringify({
+      servers: [{ name: "gpu", baseUrl: "https://gpu.example.com" }],
+    });
+    fs.writeFileSync(globalPath, initial, "utf8");
+    fs.writeFileSync(projectPath, "{ invalid json", "utf8");
+
+    const mockPi = createMockPi();
+    registerBasaltCommand(mockPi.api, createRuntimeState(), {
+      globalPath,
+      projectPath,
+      env: {},
+    });
+    assert.ok(mockPi.commandHandler);
+
+    const ctx = createMockCtx({
+      mode: "tui",
+      selects: ["Manage servers", "Enable/Disable server"],
+    });
+    await mockPi.commandHandler("", ctx.ctx);
+
+    assert.equal(ctx.selectPrompts.length, 2, "no server picker when the project config is unreadable");
+    assert.equal(fs.readFileSync(globalPath, "utf8"), initial);
+    assert.equal(ctx.notifications.length, 1);
+    assert.equal(ctx.notifications[0]?.level, "error");
+    assert.match(
+      ctx.notifications[0]?.msg ?? "",
+      /Cannot enable\/disable servers while the project config is invalid: Invalid JSON in Basalt config file/,
+    );
+  });
+
+  it("reports when no global-config servers are available to toggle", async () => {
+    const { globalPath, projectPath } = createTempPaths();
+    fs.writeFileSync(projectPath, JSON.stringify({
+      servers: [{ name: "proj", baseUrl: "https://proj.example.com" }],
+    }), "utf8");
+
+    const mockPi = createMockPi();
+    registerBasaltCommand(mockPi.api, createRuntimeState(), {
+      globalPath,
+      projectPath,
+      env: {},
+    });
+    assert.ok(mockPi.commandHandler);
+
+    const ctx = createMockCtx({
+      mode: "tui",
+      selects: ["Manage servers", "Enable/Disable server"],
+    });
+    await mockPi.commandHandler("", ctx.ctx);
+
+    assert.equal(ctx.selectPrompts.length, 2, "no picker when the global config is empty");
+    assert.equal(ctx.notifications.length, 1);
+    assert.equal(ctx.notifications[0]?.level, "info");
+    assert.ok(
+      ctx.notifications[0]?.msg?.endsWith(
+        `No Basalt servers defined in the global config (${globalPath}) to enable or disable.`,
+      ),
     );
   });
 });

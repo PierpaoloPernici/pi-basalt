@@ -83,6 +83,7 @@ const MENU_ACTIONS = new Map([
 const SERVER_ACTIONS = new Map([
   ["Add server", "add"],
   ["Edit server", "edit"],
+  ["Enable/Disable server", "toggle"],
   ["Remove server", "remove"],
 ]);
 
@@ -1580,6 +1581,183 @@ async function handleEdit(
   }
 }
 
+/**
+ * Toggles `enabled` for a global-config server from the Manage servers menu.
+ * Disabling cancels pending loads, unregisters the provider and drops runtime
+ * state; enabling saves the entry back and immediately re-syncs the server.
+ */
+async function handleToggleEnabled(
+  pi: PiExtensionAPI,
+  state: BasaltRuntimeState,
+  ctx: PiCommandContext,
+  options?: BasaltCommandOptions,
+): Promise<void> {
+  if (isNonTui(ctx)) {
+    notify(ctx, "Interactive server enable/disable requires TUI mode.", "error");
+    return;
+  }
+
+  const globalPath = options?.globalPath ?? getGlobalConfigPath(options?.env);
+  const projectPath = options?.projectPath ?? getProjectConfigPath();
+  const globalFile = readConfigFile(globalPath);
+  const globalServers = globalFile?.servers ?? [];
+  if (globalServers.length === 0) {
+    notify(ctx,
+      `No Basalt servers defined in the global config (${globalPath}) to enable or disable.`,
+      "info",
+    );
+    return;
+  }
+
+  // A malformed or unreadable project file could hide an `enabled` override,
+  // so report it explicitly and refuse to write before any selection.
+  let projectFile: BasaltConfigFile | null;
+  try {
+    projectFile = readConfigFile(projectPath);
+  } catch (err) {
+    notify(ctx,
+      `Cannot enable/disable servers while the project config is invalid: ${errorMessage(err)}`,
+      "error",
+    );
+    return;
+  }
+  // Merge for truthful state labels. A merge failure (for example project
+  // credentials) still leaves the global entries toggleable since both files
+  // parsed successfully; it only skips the effective-state labels.
+  let effectiveConfig: BasaltServerConfig[] | undefined;
+  try {
+    effectiveConfig = loadConfig({ globalPath, projectPath, env: options?.env }).servers;
+  } catch {
+    effectiveConfig = undefined;
+  }
+
+  const choices = globalServers.map((server) => {
+    const effective =
+      effectiveConfig?.find((entry) => entry.name === server.name) ?? server;
+    const stateText = effective.enabled === false ? "disabled" : "enabled";
+    return { label: `${server.name} · ${stateText}`, name: server.name };
+  });
+  const pickedLabel = await ctx.ui.select(
+    "Enable/disable Basalt server",
+    choices.map((choice) => choice.label),
+  );
+  if (!pickedLabel) {
+    notify(ctx, "Enable/disable server canceled.", "info");
+    return;
+  }
+  const name = choices.find((choice) => choice.label === pickedLabel)?.name;
+  if (!name) {
+    notify(ctx, "Enable/disable server canceled.", "info");
+    return;
+  }
+
+  const globalEntry = globalServers.find((server) => server.name === name);
+  if (!globalEntry) {
+    notify(ctx, `Server "${name}" was not found in the global config.`, "error");
+    return;
+  }
+
+  // The project file overrides the global entry on load: toggling the global
+  // field would have no effect, so point at the file that actually controls it.
+  const projectEntry = projectFile?.servers.find((server) => server.name === name);
+  if (projectEntry && Object.hasOwn(projectEntry, "enabled")) {
+    notify(ctx,
+      `Server "${name}" enabled state is controlled by the project config (${projectPath}). Update that file.`,
+      "error",
+    );
+    return;
+  }
+
+  const effectiveEntry = effectiveConfig?.find((entry) => entry.name === name);
+  const currentlyEnabled = (effectiveEntry ?? globalEntry).enabled !== false;
+  const nextEnabled = !currentlyEnabled;
+  const updatedGlobal: BasaltServerConfig = {
+    ...globalEntry,
+    enabled: nextEnabled,
+  };
+
+  if (!nextEnabled) {
+    upsertServer(updatedGlobal, globalPath);
+    options?.lifecycle?.cancelServer(name);
+    const cleaned = forgetServerState(pi, state, name);
+    options?.onRefresh?.();
+    notify(ctx,
+      cleaned
+        ? `Disabled Basalt server "${name}". Provider unregistered and runtime state cleaned.`
+        : `Disabled Basalt server "${name}".`,
+      "info",
+    );
+    return;
+  }
+
+  // Enabling: save first, then load the effective merged config so project
+  // overrides (timeouts, model overrides, model settings) apply to the sync.
+  upsertServer(updatedGlobal, globalPath);
+  let effectiveServer: BasaltServerConfig | undefined;
+  try {
+    effectiveServer = loadConfig({
+      globalPath,
+      projectPath,
+      env: options?.env,
+    }).servers.find((server) => server.name === name);
+  } catch (err) {
+    options?.onRefresh?.();
+    notify(ctx,
+      `Enabled Basalt server "${name}", but loading config failed: ${errorMessage(err)}`,
+      "warning",
+    );
+    return;
+  }
+  if (!effectiveServer) {
+    options?.onRefresh?.();
+    notify(ctx, `Server "${name}" was not found after enabling.`, "warning");
+    return;
+  }
+
+  // Warn before discovery sends credentials over plain HTTP.
+  if (
+    (effectiveServer.apiKey || effectiveServer.headers) &&
+    hasInsecureRemoteServerUrl(effectiveServer)
+  ) {
+    notify(ctx,
+      `Server "${name}" sends credentials over plain HTTP. Use HTTPS for remote servers.`,
+      "warning",
+    );
+  }
+
+  const result = await syncServer(pi, effectiveServer, state, {
+    env: options?.env,
+    fetchImpl: options?.fetchImpl,
+    signal: options?.signal,
+  });
+  options?.onRefresh?.();
+
+  if (result.superseded || result.aborted) {
+    notify(ctx,
+      result.aborted
+        ? `Enabled Basalt server "${name}", but discovery was aborted. Run /basalt refresh ${name} to sync.`
+        : `Enabled Basalt server "${name}", but a newer sync replaced discovery. Run /basalt refresh ${name} to sync.`,
+      "info",
+    );
+    return;
+  }
+  if (!result.ok) {
+    const safeError = scrubServerSecrets(
+      result.error ?? "unknown error",
+      effectiveServer,
+    );
+    notify(ctx,
+      `Enabled Basalt server "${name}", but discovery failed: ${safeError}`,
+      "warning",
+    );
+    return;
+  }
+  notify(ctx,
+    `Enabled Basalt server "${name}" (${result.registeredCount} model(s) registered).`,
+    "info",
+  );
+}
+
 async function handleRemove(
   pi: PiExtensionAPI,
   state: BasaltRuntimeState,
@@ -2333,6 +2511,10 @@ export async function dispatchBasaltCommand(
     if (!action) return;
     if (action === "browse") {
       await handleBrowse(pi, state, ctx, options);
+      return;
+    }
+    if (action === "toggle") {
+      await handleToggleEnabled(pi, state, ctx, options);
       return;
     }
     subcommand = action;

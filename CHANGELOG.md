@@ -4,6 +4,7 @@
 
 ### Added
 
+- Add **Enable/Disable server** to the `/basalt` **Manage servers** menu. The picker lists global-config servers with their effective state; disabling saves `enabled: false`, cancels active load monitors, unregisters the provider and clears runtime state, while enabling saves `enabled: true` and syncs the server immediately (honoring project overrides and warning about plain-HTTP credentials before discovery). Project entries that set `enabled` control the state and are refused with a pointer to the project config file; an unreadable or invalid project config is reported before prompting or writing.
 - Respect `PI_CODING_AGENT_DIR` (with `~` expansion and `~/.pi/agent` fallback) when resolving the global `basalt.json` path and model cache directory. Error and guidance messages now display the resolved global config path.
 
 ### Changed

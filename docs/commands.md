@@ -39,7 +39,7 @@ Press Tab for subcommands, server names and model targets. The model picker prio
 
 #### `/basalt`
 
-Open the interactive menu to see the last known ready count, browse models, load or unload a model, refresh discovery, check server status, ping servers, manage server settings or run diagnostics. In the model browser, loaded models offer **Sleep model** or **Unload model**, while sleeping models offer **Wake model** and **Unload model** (so they can either wake in place or be fully unloaded). Outside the TUI this prints the compact catalog.
+Open the interactive menu to see the last known ready count, browse models, load or unload a model, refresh discovery, check server status, ping servers, manage server settings or run diagnostics. **Manage servers** offers **Add server**, **Edit server**, **Enable/Disable server** and **Remove server**. The enable/disable picker lists global-config servers with their effective state (for example `gpu · enabled`). Disabling saves `enabled: false` in the global `basalt.json`, cancels active load monitors, unregisters the provider and drops its runtime state; enabling saves `enabled: true` and syncs the server immediately, honoring project overrides. Servers whose `enabled` field is set in the project config cannot be toggled from `/basalt`; edit `.pi/basalt.json` instead. In the model browser, loaded models offer **Sleep model** or **Unload model**, while sleeping models offer **Wake model** and **Unload model** (so they can either wake in place or be fully unloaded). Outside the TUI this prints the compact catalog.
 
 #### `/basalt list`
 

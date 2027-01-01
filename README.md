@@ -47,7 +47,7 @@ This fallback applies when neither configuration file defines servers. Set `BASA
 
 ## Everyday use
 
-Run `/basalt` to open the interactive menu. For a quick look at the current model catalog, `/basalt list` uses the last discovery results without contacting the server.
+Run `/basalt` to open the interactive menu. **Manage servers** lets you add, edit, enable or disable, and remove configured servers. For a quick look at the current model catalog, `/basalt list` uses the last discovery results without contacting the server.
 
 ```text
 [basalt] · 2 models
