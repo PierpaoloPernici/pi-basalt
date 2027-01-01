@@ -4,6 +4,7 @@
 
 ### Added
 
+- Document per-model compaction thresholds using Pi's native `compaction.modelOverrides` settings (`reserveTokens` and `keepRecentTokens`, keyed by `<server-name>/<model-id>`), including how summary requests inherit the model's `reasoningBudget`.
 - Add `/basalt answer-now` to call `POST /v1/answer_now` on the active Basalt server with the current Pi session id, ending the running reply's thinking so it answers immediately. Refusals and errors (no running request, already answering, network or auth failures) are reported without echoing credentials.
 - Add per-model thinking budgets via `modelOverrides.<id>.reasoningBudget` (a map of Pi thinking levels to positive token counts), sent to Basalt as `reasoning_budget_tokens` on `openai-completions` and `openai-responses`. Unlisted levels keep the server budget/answer room; `anthropic-messages` already receives `thinking.budget_tokens` from Pi, so per-model overrides do not apply there.
 - Send Basalt session affinity on Pi inference requests: models now ask Pi for session headers on `openai-completions` and `anthropic-messages` (`openai-responses` already sends `session-id`), and provider headers include `x-session-conversations: 1` unless `headers` overrides it case-insensitively. Conversations stay on their own Basalt slot, keep their KV prefix with `--max-running` above 1, and preserve the pinned session date on models whose template supports it.

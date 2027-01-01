@@ -102,13 +102,13 @@ The wizard saves servers in `~/.pi/agent/basalt.json` (or `$PI_CODING_AGENT_DIR/
 }
 ```
 
-After editing the file, run `/basalt refresh`. The server name becomes the provider ID in Pi.
+After editing the file, run `/basalt refresh`. The server name becomes the provider ID in Pi. Per-model compaction thresholds (`reserveTokens`, `keepRecentTokens`) live in Pi's own `settings.json` under `compaction.modelOverrides`; see the [Configuration guide](https://github.com/PierpaoloPernici/pi-basalt/blob/main/docs/configuration.md#compaction-thresholds-per-model).
 
 **Keep credentials in the global configuration.** For remote servers, use HTTPS and reference an environment variable such as `"apiKey": "$BASALT_API_KEY"`. Project overrides in `.pi/basalt.json` cannot set API keys or headers.
 
 ## Documentation and support
 
-- [Configuration guide](https://github.com/PierpaoloPernici/pi-basalt/blob/main/docs/configuration.md) — multiple servers, credentials, startup timeouts, model overrides and capability mapping.
+- [Configuration guide](https://github.com/PierpaoloPernici/pi-basalt/blob/main/docs/configuration.md) — multiple servers, credentials, startup timeouts, model overrides, thinking budgets, compaction thresholds and capability mapping.
 - [Command reference](https://github.com/PierpaoloPernici/pi-basalt/blob/main/docs/commands.md) — examples, model selection, loading and diagnostics.
 - [Troubleshooting](https://github.com/PierpaoloPernici/pi-basalt/blob/main/docs/troubleshooting.md) — unreachable servers, missing models and authentication failures.
 - [JSON Schema](https://github.com/PierpaoloPernici/pi-basalt/blob/main/schema/basalt.schema.json) — editor validation and autocompletion.

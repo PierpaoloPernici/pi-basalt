@@ -124,6 +124,33 @@ Omit `webUrl` when a single port serves everything; model controls then use `bas
 - **Provider ID and display name in `/model`** use the configured server `name` directly as the provider ID (for example, `HOLODECK` becomes `[HOLODECK]`). Model names lead with the state icon/label and then a compact summary, for example `● Basalt · 256K · img · think`, `☾ asleep · Basalt · 256K · img · think`, or `○ unloaded · Basalt · 256K · img · think`; Pi's `/model` list orders ready models first, then loading/starting, asleep and unloaded. Set `modelOverrides.<id>.name` to override the display name.
 - **Statuses and adapters** — Failed models are excluded from `/basalt list`. Inspect them with `/basalt status` or `/basalt info <model>`. Adapters retain their own ID and reference the base model with `parent=<id>`. Run `/basalt refresh` to check a model marked `starting`.
 
+## Compaction thresholds per model
+
+Pi compacts the conversation when the context exceeds its threshold, and exposes per-model thresholds in its own settings file (global `~/.pi/agent/settings.json` or project `<project>/.pi/settings.json`, merged with project values taking precedence). No `basalt.json` field is needed: key the override by the exact Pi model identity `<server-name>/<model-id>`, using the configured Basalt server name as the provider ID.
+
+```json
+{
+  "compaction": {
+    "modelOverrides": {
+      "basalt/qwen3-32b": {
+        "reserveTokens": 32768,
+        "keepRecentTokens": 20000
+      }
+    }
+  }
+}
+```
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `compaction.reserveTokens` | `16384` | Free context tokens below which automatic compaction starts (`contextTokens > contextWindow - reserveTokens`). Larger values compact earlier. |
+| `compaction.keepRecentTokens` | `20000` | Recent tokens kept verbatim instead of summarized. |
+| `compaction.enabled` | `true` | Global switch for automatic compaction (not per model). |
+
+Each value resolves independently from `compaction.modelOverrides["<provider>/<id>"]`, then the ordinary `compaction` setting, then the built-in default. `reserveTokens` and `keepRecentTokens` must be non-negative safe integers.
+
+Compaction summaries run on the active model with the current session thinking level, so `modelOverrides.<id>.reasoningBudget` already applies to those summary requests. Giving summaries a different reasoning level or model would require a custom `session_before_compact` extension and is not provided by pi-basalt.
+
 ## Startup discovery
 
 Pi registers models from the local cache immediately and checks up to four enabled servers at a time in the background. Models marked `? cached` can be selected before the server responds. Their availability and capabilities may have changed. A successful response replaces the provisional models. If discovery fails, Pi removes the provisional provider for this session and reports the error. Run `/basalt refresh` to retry.
