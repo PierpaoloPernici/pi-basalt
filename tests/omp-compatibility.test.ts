@@ -715,6 +715,9 @@ describe("OMP live model state", () => {
   });
 
   it("refreshes the active model name when a load transition updates the runtime state", async () => {
+    const handlers = new Map<string, Parameters<PiExtensionAPI["on"]>[1]>();
+    const pi = emptyApi();
+    pi.on = (event, handler) => { handlers.set(event, handler); };
     const state = createRuntimeState("omp");
     const server: BasaltServerConfig = {
       name: "server-a",
@@ -723,18 +726,30 @@ describe("OMP live model state", () => {
     };
     const rows = (value: string) =>
       Response.json({ data: [{ id: "model-a", status: { value } }] });
-    await syncServer(emptyApi(), server, state, { fetchImpl: async () => rows("unloaded") });
+    await syncServer(pi, server, state, { fetchImpl: async () => rows("unloaded") });
     let transitions = 0;
-    const lifecycle = createLifecycle(emptyApi(), state, {
+    let monitor: ReturnType<typeof createStatus> | undefined;
+    const lifecycle = createLifecycle(pi, state, {
       pollIntervalMs: 5,
-      onStateChange: () => { transitions += 1; },
+      onStateChange: () => {
+        transitions += 1;
+        monitor?.refreshModelName();
+      },
       fetchImpl: async (_url, init) =>
         init?.method === "POST" ? Response.json({ status: "loaded" }) : rows("loaded"),
     });
-    const ctx = createMockCtx({ mode: "print" }).ctx;
+    monitor = createStatus(pi, state, lifecycle);
+    monitor.install();
+    const ctx = createMockCtx({
+      mode: "print",
+      model: { provider: server.name, id: "model-a" },
+    }).ctx;
+    await handlers.get("session_start")!({}, ctx);
+    assert.equal(ctx.model?.name, "\u25cb unloaded \u00b7 model-a");
     await lifecycle.load(server, "model-a", ctx);
     assert.ok(transitions > 0);
     assert.equal(state.results.get(server.name)?.models[0]?.status, "loaded");
+    assert.equal(ctx.model?.name, "\u25cf model-a");
   });
 
   it("labels a first-message watch as loading and settles on the final state", async () => {
@@ -758,7 +773,7 @@ describe("OMP live model state", () => {
     const lifecycle = createLifecycle(pi, state, {
       pollIntervalMs: 5,
       fetchImpl: async () => rows("loaded"),
-      onStateChange: () => monitor?.refresh(),
+      onStateChange: () => monitor?.refreshModelName(),
     });
     monitor = createStatus(pi, state, lifecycle);
     monitor.install();
@@ -783,6 +798,165 @@ describe("OMP live model state", () => {
     await new Promise((resolve) => setTimeout(resolve, 10));
     assert.equal(state.results.get(server.name)?.models[0]?.status, "loaded");
     assert.equal(ctx.model?.name, "\u25cf model-a");
+  });
+
+  it("does not restart a timed-out watch from the state-change hook", async (t) => {
+    const handlers = new Map<string, Parameters<PiExtensionAPI["on"]>[1]>();
+    const pi = emptyApi();
+    pi.on = (event, handler) => { handlers.set(event, handler); };
+    const state = createRuntimeState("omp");
+    const server: BasaltServerConfig = {
+      name: "server-a",
+      baseUrl: "http://localhost:9000",
+      timeoutMs: 5000,
+      loadTimeoutMs: 40,
+    };
+    const rows = () =>
+      Response.json({ data: [{ id: "model-a", status: { value: "loading" } }] });
+    await syncServer(pi, server, state, { fetchImpl: async () => rows() });
+    let monitor: ReturnType<typeof createStatus> | undefined;
+    let fetchCalls = 0;
+    const lifecycle = createLifecycle(pi, state, {
+      pollIntervalMs: 5,
+      fetchImpl: async () => {
+        fetchCalls += 1;
+        return rows();
+      },
+      onStateChange: () => monitor?.refreshModelName(),
+    });
+    const watch = lifecycle.watch;
+    let watches = 0;
+    lifecycle.watch = (server, id, ctx) => {
+      watches += 1;
+      watch(server, id, ctx);
+    };
+    monitor = createStatus(pi, state, lifecycle);
+    monitor.install();
+    t.after(() => {
+      monitor = undefined;
+      lifecycle.stop();
+    });
+    const ctx = createMockCtx({
+      mode: "print",
+      model: { provider: server.name, id: "model-a" },
+    }).ctx;
+    await handlers.get("session_start")!({}, ctx);
+    assert.equal(watches, 1);
+    assert.equal(lifecycle.isRunning(server, "model-a"), true);
+
+    const deadline = Date.now() + 1000;
+    while (lifecycle.isRunning(server, "model-a") && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    assert.equal(lifecycle.isRunning(server, "model-a"), false);
+    const settledFetchCalls = fetchCalls;
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    assert.equal(watches, 1);
+    assert.equal(fetchCalls, settledFetchCalls);
+    assert.equal(lifecycle.isRunning(server, "model-a"), false);
+  });
+
+  it("follows live OMP model switches without renaming another provider", async () => {
+    const omp = statusSetup("omp");
+    await omp.handlers.get("session_start")!({}, omp.ctx);
+    const other = { provider: "other-server", id: "model-a", name: "Other model" };
+    let selected: PiCommandContext["model"] = other;
+    Object.defineProperty(omp.ctx, "model", {
+      configurable: true,
+      get: () => selected,
+    });
+
+    omp.monitor.refresh();
+    assert.equal(other.name, "Other model");
+
+    // Make the non-Basalt model the last handler selection, then switch back.
+    await omp.handlers.get("session_start")!({}, omp.ctx);
+    const mapped = omp.state.results.get(omp.server.name)!.models[0]!;
+    mapped.status = "loaded";
+    mapped.asleep = false;
+    const basalt = { provider: omp.server.name, id: "model-a", name: "Basalt model" };
+    selected = basalt;
+    omp.monitor.refresh();
+    assert.equal(basalt.name, "\u25cf model-a");
+
+    // An initially missing model must not discard the handler context.
+    const ctx = createMockCtx({ mode: "print" }).ctx;
+    await omp.handlers.get("session_start")!({}, ctx);
+    ctx.model = { provider: omp.server.name, id: "model-a" };
+    await omp.handlers.get("before_agent_start")!({}, ctx);
+    assert.equal(ctx.model.name, "\u25cf model-a");
+  });
+
+  it("keeps a configured model override name during refreshes", async () => {
+    const omp = statusSetup("omp");
+    omp.server.modelOverrides = { "model-a": { name: "Custom name" } };
+    await omp.handlers.get("session_start")!({}, omp.ctx);
+    assert.equal(omp.ctx.model?.name, "Custom name");
+
+    const mapped = omp.state.results.get(omp.server.name)!.models[0]!;
+    mapped.status = "loaded";
+    mapped.asleep = false;
+    omp.monitor.refresh();
+    assert.equal(omp.ctx.model?.name, "Custom name");
+  });
+
+  it("labels a load that settles on failed instead of leaving it loading", async () => {
+    const handlers = new Map<string, Parameters<PiExtensionAPI["on"]>[1]>();
+    const pi = emptyApi();
+    pi.on = (event, handler) => { handlers.set(event, handler); };
+    const state = createRuntimeState("omp");
+    const server: BasaltServerConfig = {
+      name: "server-a",
+      baseUrl: "http://localhost:9000",
+      timeoutMs: 5000,
+    };
+    const rows = (value: string) =>
+      Response.json({ data: [{ id: "model-a", status: { value } }] });
+    await syncServer(pi, server, state, { fetchImpl: async () => rows("unloaded") });
+    let monitor: ReturnType<typeof createStatus> | undefined;
+    const lifecycle = createLifecycle(pi, state, {
+      pollIntervalMs: 5,
+      fetchImpl: async (_url, init) =>
+        init?.method === "POST" ? Response.json({ status: "loaded" }) : rows("failed"),
+      onStateChange: () => monitor?.refreshModelName(),
+    });
+    monitor = createStatus(pi, state, lifecycle);
+    monitor.install();
+    const ctx = createMockCtx({
+      mode: "print",
+      model: { provider: server.name, id: "model-a" },
+    }).ctx;
+    await handlers.get("session_start")!({}, ctx);
+    assert.equal(ctx.model?.name, "\u25cb unloaded \u00b7 model-a");
+    await lifecycle.load(server, "model-a", ctx);
+    assert.equal(state.results.get(server.name)?.models.length, 0);
+    assert.equal(state.results.get(server.name)?.skippedFailed[0]?.id, "model-a");
+    assert.equal(ctx.model?.name, "\u2715 failed \u00b7 model-a");
+  });
+
+  it("contains throwing lifecycle state-change callbacks", async () => {
+    const state = createRuntimeState();
+    const server: BasaltServerConfig = {
+      name: "server-a",
+      baseUrl: "http://localhost:9000",
+      timeoutMs: 5000,
+    };
+    const rows = () =>
+      Response.json({ data: [{ id: "model-a", status: { value: "loaded" } }] });
+    await syncServer(emptyApi(), server, state, { fetchImpl: async () => rows() });
+    let callbacks = 0;
+    const lifecycle = createLifecycle(emptyApi(), state, {
+      fetchImpl: async (_url, init) =>
+        init?.method === "POST" ? Response.json({ status: "loaded" }) : rows(),
+      onStateChange: () => {
+        callbacks += 1;
+        throw new Error("host callback failed");
+      },
+    });
+    const ctx = createMockCtx({ mode: "print" }).ctx;
+    await assert.doesNotReject(lifecycle.load(server, "model-a", ctx));
+    assert.equal(callbacks, 2);
+    assert.equal(lifecycle.isRunning(server, "model-a"), false);
   });
 });
 

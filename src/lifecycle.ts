@@ -33,7 +33,7 @@ interface LifecycleOptions {
    * Production callers should leave this unset (defaults to 30s).
    */
   passiveIdleTimeoutMs?: number;
-  /** Called after the runtime state is refreshed at a load transition. */
+  /** Called after a load transition; callback failures are ignored. */
   onStateChange?: () => void;
 }
 
@@ -124,6 +124,14 @@ export function createLifecycle(
 ) {
   const jobs = new Map<string, Job>();
 
+  function stateChanged() {
+    try {
+      options.onStateChange?.();
+    } catch {
+      // Host callbacks must not strand a job or reject its completion promise.
+    }
+  }
+
   /** Resolves the base model id a job key is built from (adapter -> parent). */
   function resolveBase(server: BasaltServerConfig, id: string): string {
     const initial = state.results.get(server.name);
@@ -160,7 +168,7 @@ export function createLifecycle(
       statusKey,
     };
     jobs.set(key, job);
-    options.onStateChange?.();
+    stateChanged();
     const { signal } = job.controller;
     const timeoutMs = server.loadTimeoutMs ?? 300_000;
     const started = performance.now();
@@ -376,7 +384,7 @@ export function createLifecycle(
     }).finally(() => {
       stopProgress();
       if (jobs.get(key) === job) jobs.delete(key);
-      options.onStateChange?.();
+      stateChanged();
     });
     return job.done;
   }

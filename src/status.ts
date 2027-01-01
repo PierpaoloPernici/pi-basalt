@@ -10,24 +10,45 @@ export function createStatus(
   state: BasaltRuntimeState,
   lifecycle: ReturnType<typeof createLifecycle>,
 ) {
-  let active: { model: Model; ctx: PiCommandContext } | undefined;
+  let active: { model?: Model; ctx: PiCommandContext } | undefined;
 
-  function target() {
+  function liveModel() {
     if (!active) return;
-    const { provider, id } = active.model;
+    // OMP can change ctx.model without emitting model_select. Pi's event
+    // already supplies the selected model, so keep that path unchanged.
+    return state.host === "omp" ? active.ctx.model ?? active.model : active.model;
+  }
+
+  function target(model = liveModel(), includeFailed = false) {
+    if (!active || !model) return;
+    const { provider, id } = model;
     const result = Array.from(state.results.values()).find(
       (r) => formatProviderId(r.server.name) === provider,
     );
     if (!result) return;
-    const model = result.models.find((m) => m.config.id === id);
-    if (!model) return;
-    const running = lifecycle.isRunning(result.server, model.parent ?? id);
-    return { server: result.server, id, running, status: model.status, asleep: model.asleep };
+    const mapped = result.models.find((m) => m.config.id === id);
+    if (!mapped) {
+      // Failed rows are kept separately from the registered model list. Only
+      // the OMP rename path needs them; load/status behavior stays unchanged.
+      if (!includeFailed) return;
+      const failed = result.skippedFailed.find((row) => row.id === id);
+      if (!failed) return;
+      return {
+        server: result.server,
+        id,
+        running: lifecycle.isRunning(result.server, failed.parent ?? id),
+        status: "failed",
+        asleep: false,
+      };
+    }
+    const running = lifecycle.isRunning(result.server, mapped.parent ?? id);
+    return { server: result.server, id, running, status: mapped.status, asleep: mapped.asleep };
   }
 
   function refresh() {
-    refreshModelName();
-    const current = target();
+    const live = liveModel();
+    updateModelName(live);
+    const current = live ? target(live) : undefined;
     if (!active || !current || current.running) return;
     if (current.status === "starting" || current.status === "loading") {
       lifecycle.watch(current.server, current.id, active.ctx);
@@ -40,17 +61,18 @@ export function createStatus(
    * name in place after a state change instead of reporting the state
    * somewhere else. Pi refreshes the name on the next re-registration.
    */
-  function refreshModelName() {
-    if (state.host !== "omp" || !active) return;
-    const current = target();
-    const live = (active.ctx.model ?? active.model) as { name?: string };
-    if (!current || !live) return;
+  function updateModelName(live: Model | undefined) {
+    if (state.host !== "omp" || !active || !live) return;
+    const current = target(live, true);
+    if (!current) return;
     // A running job only upgrades a model that still needs a load; once the
     // server reports it ready the label follows the runtime state.
     const needsLoad = current.asleep || current.status === "asleep" ||
       current.status.length === 0 || current.status === "unloaded";
     const status = current.running && needsLoad ? "loading" : current.status;
-    const name = formatOmpModelName(current.id, status, status === "loading" ? false : current.asleep);
+    const overrideName = current.server.modelOverrides?.[current.id]?.name;
+    const name = overrideName ??
+      formatOmpModelName(current.id, status, status === "loading" ? false : current.asleep);
     if (live.name === name) return;
     try {
       live.name = name;
@@ -59,8 +81,15 @@ export function createStatus(
     }
   }
 
+  /** Refresh only the OMP name, without starting or refreshing a job. */
+  function refreshModelName() {
+    updateModelName(liveModel());
+  }
+
   function select(model: Model | undefined, ctx: PiCommandContext) {
-    active = model ? { model, ctx } : undefined;
+    // Retain the handler context even before OMP populates ctx.model; a later
+    // before_agent_start can then resolve the live model.
+    active = { model, ctx };
     refresh();
   }
 
@@ -116,5 +145,5 @@ export function createStatus(
     });
   }
 
-  return { install, refresh };
+  return { install, refresh, refreshModelName };
 }

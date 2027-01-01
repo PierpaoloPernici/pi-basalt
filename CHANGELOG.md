@@ -5,7 +5,7 @@
 ### Added
 
 - **oh-my-pi (OMP) compatibility**: detect the host from the extension API, use OMP-native agent/project config and cache paths, emit OMP thinking metadata, and declare both Pi and OMP package entry points.
-- **OMP model names carry the state and model ID**: OMP shows the model name in its footer and model rows and renders context, cost and capabilities itself, so OMP models are named `● Qwen4-pi`, `☾ asleep · Qwen4-pi`, `○ unloaded · Qwen4-pi` or `◐ loading · Qwen4-pi` (no capability summary and no provisional `? cached` marker). Because OMP never refreshes the name it registered, the active model's name is updated in place on selection and on load transitions, so the footer never shows a stale state. Pi keeps its `● Basalt · … · img · think` names.
+- **OMP model names carry the state and model ID**: OMP shows the model name in its footer and model rows and renders context, cost and capabilities itself, so OMP models are named `● Qwen4-pi`, `☾ asleep · Qwen4-pi`, `○ unloaded · Qwen4-pi` or `◐ loading · Qwen4-pi` (no capability summary). Configured `modelOverrides.<id>.name` values are kept during refreshes; non-overridden cached rows still register `? cached · <id>` until discovery settles. Because OMP never refreshes the name it registered, the active model's name is updated in place on selection and on load transitions, so the footer never shows a stale state. Pi keeps its `● Basalt · … · img · think` names.
 
 ### Changed
 
