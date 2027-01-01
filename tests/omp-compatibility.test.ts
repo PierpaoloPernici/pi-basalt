@@ -24,12 +24,14 @@ import {
   mapBasaltModels,
 } from "../src/mapper.ts";
 import { registerBasaltCommand } from "../src/register.ts";
+import { createLifecycle } from "../src/lifecycle.ts";
 import { reconcileRefreshedSession } from "../src/commands/shared.ts";
 import { handleInfo, handleRefresh } from "../src/commands/diagnostics.ts";
 import { createStatus } from "../src/status.ts";
 import {
   createRuntimeState,
   forgetServerState,
+  syncServer,
 } from "../src/sync.ts";
 import type {
   BasaltRuntimeState,
@@ -340,6 +342,46 @@ describe("OMP model mapping", () => {
     assert.equal(converted.models?.[0]?.samplingParamsByThinkingLevel, undefined);
     assert.deepEqual(mapBasaltModel(row, server), mapBasaltModel(row, server, [], "pi"));
   });
+
+  it("shows the state and the model id in the OMP display name", () => {
+    const server: BasaltServerConfig = {
+      name: "server-a",
+      baseUrl: "http://localhost:9000",
+    };
+    const loaded = mapBasaltModel(
+      { id: "model-a", reasoning: { supported_efforts: ["high"] } },
+      server,
+      [],
+      "omp",
+    );
+    assert.equal(loaded?.config.name, "\u25cf model-a");
+    const unloaded = mapBasaltModel(
+      { id: "model-b", status: { value: "unloaded" } },
+      server,
+      [],
+      "omp",
+    );
+    assert.equal(unloaded?.config.name, "\u25cb unloaded \u00b7 model-b");
+    const cached = mapBasaltModel(
+      { id: "model-c", status: { value: "cached" } },
+      server,
+      [],
+      "omp",
+    );
+    assert.equal(cached?.config.name, "? cached \u00b7 model-c");
+    const pi = mapBasaltModel(
+      { id: "model-a", reasoning: { supported_efforts: ["high"] } },
+      server,
+    );
+    assert.equal(pi?.config.name, "\u25cf Basalt \u00b7 32K \u00b7 think");
+    const overridden = mapBasaltModel(
+      { id: "model-a" },
+      { ...server, modelOverrides: { "model-a": { name: "Custom name" } } },
+      [],
+      "omp",
+    );
+    assert.equal(overridden?.config.name, "Custom name");
+  });
 });
 
 describe("OMP lifecycle and API guards", () => {
@@ -474,7 +516,7 @@ describe("review regressions", () => {
     await extension(pi);
     assert.equal(providers.length, 1);
     const model = providers[0]!.models![0]!;
-    assert.match(model.name, /^\? cached/);
+    assert.equal(model.name, "? cached \u00b7 model-a");
     assert.equal(model.type, undefined);
     assert.equal(model.thinkingLevelMap, undefined);
     assert.equal(model.samplingParamsByThinkingLevel, undefined);
@@ -646,6 +688,101 @@ describe("host and cwd propagation", () => {
     const ctx = createMockCtx({ mode: "print" });
     await handleInfo(state, ctx.ctx, "model-a", options);
     assert.equal(budgetReads, 0);
+  });
+});
+
+describe("OMP live model state", () => {
+  it("refreshes the active model name in place when the state changes on OMP", async () => {
+    const omp = statusSetup("omp");
+    await omp.handlers.get("session_start")!({}, omp.ctx);
+    assert.equal(omp.ctx.model?.name, "\u25cb unloaded \u00b7 model-a");
+
+    const model = omp.state.results.get(omp.server.name)!.models[0]!;
+    model.status = "asleep";
+    omp.monitor.refresh();
+    assert.equal(omp.ctx.model?.name, "\u263e asleep \u00b7 model-a");
+    model.status = "loaded";
+    model.asleep = false;
+    omp.monitor.refresh();
+    assert.equal(omp.ctx.model?.name, "\u25cf model-a");
+
+    // Pi refreshes names on re-registration, so its model objects stay untouched.
+    const pi = statusSetup("pi");
+    await pi.handlers.get("session_start")!({}, pi.ctx);
+    assert.equal(pi.ctx.model?.name, undefined);
+    pi.monitor.refresh();
+    assert.equal(pi.ctx.model?.name, undefined);
+  });
+
+  it("refreshes the active model name when a load transition updates the runtime state", async () => {
+    const state = createRuntimeState("omp");
+    const server: BasaltServerConfig = {
+      name: "server-a",
+      baseUrl: "http://localhost:9000",
+      timeoutMs: 5000,
+    };
+    const rows = (value: string) =>
+      Response.json({ data: [{ id: "model-a", status: { value } }] });
+    await syncServer(emptyApi(), server, state, { fetchImpl: async () => rows("unloaded") });
+    let transitions = 0;
+    const lifecycle = createLifecycle(emptyApi(), state, {
+      pollIntervalMs: 5,
+      onStateChange: () => { transitions += 1; },
+      fetchImpl: async (_url, init) =>
+        init?.method === "POST" ? Response.json({ status: "loaded" }) : rows("loaded"),
+    });
+    const ctx = createMockCtx({ mode: "print" }).ctx;
+    await lifecycle.load(server, "model-a", ctx);
+    assert.ok(transitions > 0);
+    assert.equal(state.results.get(server.name)?.models[0]?.status, "loaded");
+  });
+
+  it("labels a first-message watch as loading and settles on the final state", async () => {
+    const handlers = new Map<string, Parameters<PiExtensionAPI["on"]>[1]>();
+    const pi: PiExtensionAPI = {
+      on(event, handler) { handlers.set(event, handler); },
+      registerCommand() {},
+      registerProvider() {},
+      zod: { object() { return {}; } },
+    };
+    const state = createRuntimeState("omp");
+    const server: BasaltServerConfig = {
+      name: "server-a",
+      baseUrl: "http://localhost:9000",
+      timeoutMs: 5000,
+    };
+    const rows = (value: string) =>
+      Response.json({ data: [{ id: "model-a", status: { value } }] });
+    await syncServer(pi, server, state, { fetchImpl: async () => rows("unloaded") });
+    let monitor: ReturnType<typeof createStatus> | undefined;
+    const lifecycle = createLifecycle(pi, state, {
+      pollIntervalMs: 5,
+      fetchImpl: async () => rows("loaded"),
+      onStateChange: () => monitor?.refresh(),
+    });
+    monitor = createStatus(pi, state, lifecycle);
+    monitor.install();
+    const ctx: PiCommandContext = {
+      mode: "print",
+      model: { provider: server.name, id: "model-a" },
+      ui: {
+        notify() {},
+        async input() { return undefined; },
+        async confirm() { return false; },
+        async select() { return undefined; },
+      },
+    };
+    await handlers.get("session_start")!({}, ctx);
+    assert.equal(ctx.model?.name, "\u25cb unloaded \u00b7 model-a");
+    await handlers.get("before_agent_start")!({}, ctx);
+    assert.equal(ctx.model?.name, "\u25d0 loading \u00b7 model-a");
+    const deadline = Date.now() + 2000;
+    while (state.results.get(server.name)?.models[0]?.status !== "loaded" && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(state.results.get(server.name)?.models[0]?.status, "loaded");
+    assert.equal(ctx.model?.name, "\u25cf model-a");
   });
 });
 

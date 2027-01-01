@@ -42,6 +42,36 @@ export function formatContextLabel(contextWindow: number): string {
   return `${contextWindow}`;
 }
 
+/** State icon/label shared by both display-name formats. */
+function stateLabel(statusValue: string, asleep: boolean): string {
+  const status = sanitizeText(statusValue);
+  if (asleep || status === "asleep") return "☾ asleep";
+  if (status.length === 0 || status === "loaded") return "●";
+  const icon = status === "unloaded"
+    ? "○"
+    : status === "loading" || status === "starting"
+      ? "◐"
+      : status === "failed"
+        ? "✕"
+        : "?";
+  return `${icon} ${status}`;
+}
+
+/**
+ * oh-my-pi shows only the model name in its footer and model rows, so the name
+ * leads with the state icon/label and the model ID. Context and capabilities
+ * stay out: oh-my-pi renders them itself.
+ */
+export function formatOmpModelName(
+  id: string,
+  statusValue: string,
+  asleep: boolean,
+): string {
+  const prefix = stateLabel(statusValue, asleep);
+  const separator = prefix === "●" ? " " : " · ";
+  return `${prefix}${separator}${sanitizeText(id)}`;
+}
+
 export function formatModelDisplayName(params: {
   contextWindow: number;
   hasImage: boolean;
@@ -50,22 +80,7 @@ export function formatModelDisplayName(params: {
   status: string;
   asleep: boolean;
 }): string {
-  const status = sanitizeText(params.status);
-  let statePrefix: string;
-  if (params.asleep || status === "asleep") {
-    statePrefix = "☾ asleep";
-  } else if (status.length === 0 || status === "loaded") {
-    statePrefix = "●";
-  } else {
-    const icon = status === "unloaded"
-      ? "○"
-      : status === "loading" || status === "starting"
-        ? "◐"
-        : status === "failed"
-          ? "✕"
-          : "?";
-    statePrefix = `${icon} ${status}`;
-  }
+  const state = stateLabel(params.status, params.asleep);
   const parts = ["Basalt", formatContextLabel(params.contextWindow)];
   if (params.hasImage) {
     parts.push("img");
@@ -78,8 +93,8 @@ export function formatModelDisplayName(params: {
   }
   // The loaded icon sits directly before the name; labelled states keep the
   // middle-dot separator so the icon and label read as one prefix.
-  const separator = statePrefix === "●" ? " " : " · ";
-  return `${statePrefix}${separator}${parts.join(" · ")}`;
+  const separator = state === "●" ? " " : " · ";
+  return `${state}${separator}${parts.join(" · ")}`;
 }
 
 const THINKING_LEVEL_SCALE: readonly PiThinkingLevel[] = [
@@ -499,16 +514,21 @@ function buildMappedModel(
   const asleep = normalized.asleep === true;
   const config: PiProviderChatModelConfig = {
     id: normalized.id,
+    // oh-my-pi shows the model name in its footer and model rows without the
+    // ID, so its name is the state prefix plus the model ID. Pi renders the ID
+    // next to the name and keeps the state-prefixed capability summary.
     name:
       override?.name ??
-      formatModelDisplayName({
-        contextWindow,
-        hasImage,
-        hasVideo,
-        reasoning,
-        status,
-        asleep,
-      }),
+      (host === "omp"
+        ? formatOmpModelName(normalized.id, status, asleep)
+        : formatModelDisplayName({
+          contextWindow,
+          hasImage,
+          hasVideo,
+          reasoning,
+          status,
+          asleep,
+        })),
     ...(host === "pi" ? { type: "chat" as const } : {}),
     api,
     reasoning,

@@ -1,5 +1,5 @@
 import type { createLifecycle } from "./lifecycle.ts";
-import { formatProviderId } from "./mapper.ts";
+import { formatOmpModelName, formatProviderId } from "./mapper.ts";
 import type { BasaltRuntimeState, PiCommandContext, PiExtensionAPI } from "./types.ts";
 import { isTui } from "./ui.ts";
 
@@ -26,10 +26,36 @@ export function createStatus(
   }
 
   function refresh() {
+    refreshModelName();
     const current = target();
     if (!active || !current || current.running) return;
     if (current.status === "starting" || current.status === "loading") {
       lifecycle.watch(current.server, current.id, active.ctx);
+    }
+  }
+
+  /**
+   * oh-my-pi renders the name of the model object it selected and never
+   * refreshes it, so a state baked into the name would go stale. Update that
+   * name in place after a state change instead of reporting the state
+   * somewhere else. Pi refreshes the name on the next re-registration.
+   */
+  function refreshModelName() {
+    if (state.host !== "omp" || !active) return;
+    const current = target();
+    const live = (active.ctx.model ?? active.model) as { name?: string };
+    if (!current || !live) return;
+    // A running job only upgrades a model that still needs a load; once the
+    // server reports it ready the label follows the runtime state.
+    const needsLoad = current.asleep || current.status === "asleep" ||
+      current.status.length === 0 || current.status === "unloaded";
+    const status = current.running && needsLoad ? "loading" : current.status;
+    const name = formatOmpModelName(current.id, status, status === "loading" ? false : current.asleep);
+    if (live.name === name) return;
+    try {
+      live.name = name;
+    } catch {
+      // A host that freezes its model objects simply keeps the previous name.
     }
   }
 

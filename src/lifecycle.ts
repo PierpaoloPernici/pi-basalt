@@ -33,6 +33,8 @@ interface LifecycleOptions {
    * Production callers should leave this unset (defaults to 30s).
    */
   passiveIdleTimeoutMs?: number;
+  /** Called after the runtime state is refreshed at a load transition. */
+  onStateChange?: () => void;
 }
 
 /** Passive watch jobs stop after this long in an idle (unloaded/asleep) state. */
@@ -158,6 +160,7 @@ export function createLifecycle(
       statusKey,
     };
     jobs.set(key, job);
+    options.onStateChange?.();
     const { signal } = job.controller;
     const timeoutMs = server.loadTimeoutMs ?? 300_000;
     const started = performance.now();
@@ -373,6 +376,7 @@ export function createLifecycle(
     }).finally(() => {
       stopProgress();
       if (jobs.get(key) === job) jobs.delete(key);
+      options.onStateChange?.();
     });
     return job.done;
   }

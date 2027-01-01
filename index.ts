@@ -13,8 +13,14 @@ export default async function basaltExtension(
 ): Promise<void> {
   const host = detectHost(pi);
   const state = createRuntimeState(host, process.cwd());
-  const lifecycle = createLifecycle(pi, state);
+  // The status monitor is created after the lifecycle it reports into; the
+  // transition hook reaches it through a late-bound reference.
+  let monitor: ReturnType<typeof createStatus> | undefined;
+  const lifecycle = createLifecycle(pi, state, {
+    onStateChange: () => monitor?.refresh(),
+  });
   const status = createStatus(pi, state, lifecycle);
+  monitor = status;
   // Shutdown controller: aborting it cancels any in-flight discovery so a
   // session teardown never leaves stale sync requests racing shutdown.
   const shutdown = new AbortController();
@@ -61,7 +67,9 @@ export default async function basaltExtension(
     );
     if (!mapped.length) continue;
     for (const model of mapped) {
-      if (server.modelOverrides?.[model.config.id]?.name) {
+      // oh-my-pi keeps the model name it registered, so a provisional marker
+      // would stay on screen after discovery; Pi refreshes it on re-register.
+      if (host === "pi" && server.modelOverrides?.[model.config.id]?.name) {
         model.config.name = `? cached · ${model.config.name}`;
       }
     }
