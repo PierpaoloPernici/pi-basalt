@@ -11,6 +11,7 @@
 
 - **OMP limitations are explicit**: immediate `loadOnSelect` handling is unavailable on OMP, while explicit load controls and first-message watching remain available. `reasoningBudget` remains a Pi-only mapping and is not converted to OMP thinking budgets.
 - **OMP edit wizard**: `/basalt edit` skips the `loadOnSelect` question on oh-my-pi because immediate selection loading is unavailable there; the server's existing value is preserved.
+- **README on OMP**: update and removal instructions cover oh-my-pi alongside Pi, and the quick start names the OMP agent directory and first-message loading behaviour.
 
 ### Fixed
 

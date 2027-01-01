@@ -14,7 +14,7 @@ Connect [Pi](https://pi.dev) or [oh-my-pi (OMP)](https://omp.sh) to local or rem
 ## Features
 
 - Browse models across servers and see which ones are loaded, sleeping or available to load.
-- Switch models, load them in the background and track progress in Pi.
+- Switch models, load them in the background and track progress in the host.
 - Check GPU memory, temperature and utilization alongside model status.
 - Inspect context limits, image and video support, and reasoning options.
 - Reference credentials through environment variables or local commands.
@@ -46,11 +46,11 @@ The package declares extension entry points for both hosts. OMP uses its own age
 
 ## Quick start
 
-1. Start Pi and run `/basalt add`. Enter the server name and URL, for example `basalt` and `http://127.0.0.1:8080`. The wizard checks for authentication, validates the model list and saves the server.
+1. Start Pi (or `omp`) and run `/basalt add`. Enter the server name and URL, for example `basalt` and `http://127.0.0.1:8080`. The wizard checks for authentication, validates the model list and saves the server.
 2. Run `/basalt list` to check discovery.
-3. Run `/basalt use` or Pi’s `/model` to select a model. If the model is unloaded, Pi offers to load it now or on your first message.
+3. Run `/basalt use` or the host's `/model` to select a model. On Pi, an unloaded model offers to load now or on your first message; on OMP it loads on your first message, or run `/basalt load`.
 
-To try a local server without saving a configuration, start Pi from your terminal with this command.
+To try a local server without saving a configuration, start Pi or `omp` from your terminal with this command.
 
 ```bash
 BASALT_URL=http://127.0.0.1:8080 pi
@@ -102,7 +102,7 @@ Type `/basalt` followed by a space and press Tab for completions. Use `server/mo
 
 ## Configuration
 
-On Pi, the wizard saves servers in `~/.pi/agent/basalt.json` (or `$PI_CODING_AGENT_DIR/basalt.json` when set) with file permissions `0600`. On OMP, it uses the OMP agent directory and `<cwd>/.omp/basalt.json` for project overrides. You can also create the file yourself using this minimal example.
+On Pi, the wizard saves servers in `~/.pi/agent/basalt.json` (or `$PI_CODING_AGENT_DIR/basalt.json` when set) with file permissions `0600`. On OMP, it uses the OMP agent directory (`~/.omp/agent/basalt.json`, or the profile directory selected by `OMP_PROFILE`) and `<cwd>/.omp/basalt.json` for project overrides. You can also create the file yourself using this minimal example.
 
 ```json
 {
@@ -115,7 +115,7 @@ On Pi, the wizard saves servers in `~/.pi/agent/basalt.json` (or `$PI_CODING_AGE
 }
 ```
 
-After editing the file, run `/basalt refresh`. The server name becomes the provider ID in Pi. Per-model compaction thresholds (`reserveTokens`, `keepRecentTokens`) live in Pi's own `settings.json` under `compaction.modelOverrides`; see the [Configuration guide](https://github.com/PierpaoloPernici/pi-basalt/blob/main/docs/configuration.md#compaction-thresholds-per-model).
+After editing the file, run `/basalt refresh`. The server name becomes the provider ID in Pi and OMP. Per-model compaction thresholds (`reserveTokens`, `keepRecentTokens`) live in Pi's own `settings.json` under `compaction.modelOverrides`; see the [Configuration guide](https://github.com/PierpaoloPernici/pi-basalt/blob/main/docs/configuration.md#compaction-thresholds-per-model).
 
 **Keep credentials in the global configuration.** For remote servers, use HTTPS and reference an environment variable such as `"apiKey": "$BASALT_API_KEY"`. Project overrides in `.pi/basalt.json` (Pi) or `.omp/basalt.json` (OMP) cannot set API keys or headers.
 
@@ -129,6 +129,8 @@ After editing the file, run `/basalt refresh`. The server name becomes the provi
 For help, run `/basalt doctor` and [open an issue](https://github.com/PierpaoloPernici/pi-basalt/issues) with sensitive details removed. [Report vulnerabilities privately](https://github.com/PierpaoloPernici/pi-basalt/blob/main/SECURITY.md).
 
 ## Updates and removal
+
+### Pi
 
 | What to update | Command |
 | --- | --- |
@@ -145,6 +147,22 @@ To remove the extension, use the source you installed.
 pi remove npm:pi-basalt
 # or, if installed from GitHub:
 pi remove git:github.com/PierpaoloPernici/pi-basalt
+```
+
+### oh-my-pi (OMP)
+
+| What to update | Command |
+| --- | --- |
+| Only pi-basalt installed from npm | `omp plugin upgrade pi-basalt` |
+| A specific version | `omp plugin install pi-basalt@0.8.0` |
+| Marketplace plugins | `omp update --plugins` (`--check` lists what would change) |
+
+OMP loads extension code at startup, so restart `omp` after upgrading. `/plugins` shows the installed version, and `omp plugin list` prints the same list from your shell.
+
+To remove the extension:
+
+```bash
+omp plugin uninstall pi-basalt
 ```
 
 ## Contributing
