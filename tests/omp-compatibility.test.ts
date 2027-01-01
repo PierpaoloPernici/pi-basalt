@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import {
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   readdirSync,
   rmSync,
   writeFileSync,
@@ -957,6 +958,64 @@ describe("OMP live model state", () => {
     await assert.doesNotReject(lifecycle.load(server, "model-a", ctx));
     assert.equal(callbacks, 2);
     assert.equal(lifecycle.isRunning(server, "model-a"), false);
+  });
+});
+
+describe("OMP edit wizard", () => {
+  async function runEdit(loadOnSelect?: BasaltServerConfig["loadOnSelect"]) {
+    const paths = createTempPaths();
+    const server: BasaltServerConfig = {
+      name: "server-a",
+      baseUrl: "http://localhost:9000",
+      ...(loadOnSelect === undefined ? {} : { loadOnSelect }),
+    };
+    writeFileSync(paths.globalPath, JSON.stringify({ servers: [server] }));
+    writeFileSync(paths.projectPath, JSON.stringify({ servers: [] }));
+    const mock = createMockPi();
+    const state = createRuntimeState("omp");
+    registerBasaltCommand(mock.api, state, {
+      globalPath: paths.globalPath,
+      projectPath: paths.projectPath,
+      env: {},
+      fetchImpl: async () => Response.json({
+        data: [{ id: "model-a", status: { value: "loaded" } }],
+      }),
+    });
+    const ctx = createMockCtx({
+      mode: "tui",
+      inputs: ["", "", ""],
+      selects: ["openai-completions", "Yes", "No"],
+    });
+    await mock.commandHandler!("edit server-a", ctx.ctx);
+    const saved = JSON.parse(readFileSync(paths.globalPath, "utf8")) as {
+      servers: Record<string, unknown>[];
+    };
+    return { ctx, savedServer: saved.servers[0]! };
+  }
+
+  it("skips the loadOnSelect prompt and preserves an existing lazy value", async () => {
+    const { ctx, savedServer } = await runEdit("lazy");
+    assert.equal(
+      ctx.selectPrompts.some((prompt) => prompt.prompt === "Load model on select"),
+      false,
+    );
+    assert.deepEqual(ctx.selectPrompts.map((prompt) => prompt.prompt), [
+      "API protocol",
+      "Include unloaded models",
+      "Include video modality in Pi input",
+    ]);
+    assert.equal(savedServer.loadOnSelect, "lazy");
+    assert.match(ctx.notifications.at(-1)?.msg ?? "", /Updated Basalt server/);
+  });
+
+  it("leaves loadOnSelect unset when it was unset", async () => {
+    const { ctx, savedServer } = await runEdit();
+    assert.equal(
+      ctx.selectPrompts.some((prompt) => prompt.prompt === "Load model on select"),
+      false,
+    );
+    assert.equal(Object.hasOwn(savedServer, "loadOnSelect"), false);
+    assert.match(ctx.notifications.at(-1)?.msg ?? "", /Updated Basalt server/);
   });
 });
 
