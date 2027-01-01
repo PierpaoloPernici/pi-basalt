@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+### Added
+
+- **oh-my-pi (OMP) compatibility**: detect the host from the extension API, use OMP-native agent/project config and cache paths, emit OMP thinking metadata, and declare both Pi and OMP package entry points.
+
+### Changed
+
+- **OMP limitations are explicit**: immediate `loadOnSelect` handling is unavailable on OMP, while explicit load controls and first-message watching remain available. `reasoningBudget` remains a Pi-only mapping and is not converted to OMP thinking budgets.
+
+### Fixed
+
+- **OMP startup and completion resilience**: invalid profile environment values now fall back safely, explicit config paths avoid unnecessary resolution, and command handlers preserve the active session cwd.
+- **OMP command propagation**: full refreshes and failed-model details now honor the resolved host and cwd options.
+
 ## [0.8.0] - 2027-01-01
 
 _Session Affinity, Thinking Budgets & Answer Now_

@@ -4,9 +4,21 @@
 
 pi-basalt loads server settings from these sources, in order:
 
-1. Global configuration at `~/.pi/agent/basalt.json` (or `$PI_CODING_AGENT_DIR/basalt.json` when set; leading `~` is expanded), saved by the extension with `0600` permissions.
-2. Optional project configuration at `.pi/basalt.json`. Project entries merge with or override global servers by `name`.
+1. Global configuration in the host's agent directory: `~/.pi/agent/basalt.json` on Pi (or `$PI_CODING_AGENT_DIR/basalt.json` when set), and the OMP agent directory on OMP. Leading `~` is expanded, and the file is saved with `0600` permissions.
+2. Optional project configuration at `.pi/basalt.json` on Pi or `.omp/basalt.json` on OMP. Project entries merge with or override global servers by `name`.
 3. Environment fallback: when neither config file defines any servers and `BASALT_URL` is set, pi-basalt creates an in-memory server named `basalt`. `BASALT_API_KEY` is used only when it contains a nonblank value. Otherwise, discovery runs without an API key.
+
+There is no cross-host fallback: Pi reads and writes only Pi paths, and OMP reads and writes only OMP paths.
+
+## Host and directory resolution
+
+The host is detected once from the extension API. On OMP, the global agent directory is resolved in this order:
+
+1. `OMP_PROFILE` selects `<home config root>/profiles/<name>/agent` (by default `~/.omp/profiles/<name>/agent`); the legacy `PI_PROFILE` variable is used only when `OMP_PROFILE` is unset. An explicitly empty `OMP_PROFILE` selects the default profile.
+2. Otherwise, a non-empty `PI_CODING_AGENT_DIR` is used as the full agent directory.
+3. Otherwise, the default is `~/<PI_CONFIG_DIR || ".omp">/agent`.
+
+`PI_CONFIG_DIR` changes OMP's home config folder name. Project configuration always remains `<cwd>/.omp/basalt.json` on OMP; it does not become `.pi`. On Pi, `PI_CODING_AGENT_DIR` or `~/.pi/agent` is used, and the project file remains `<cwd>/.pi/basalt.json`.
 
 Keep credentials in the global file. Project files may add anonymous servers and override settings such as token limits. Discovery rejects project entries that set `apiKey` or `headers`, change the URL of a global server with credentials, or shadow a global provider by changing whitespace around its name. Move any existing project credentials to the global file before upgrading.
 
@@ -72,14 +84,14 @@ Per-server fields inside `servers[]`:
 | `webUrl` | `string` | `baseUrl` | Optional base URL of the Basalt web listener when the server runs with a separate `--web-port`. Model controls (`/v1/load`, `/v1/unload`, `/sleep`, `/wake`) are sent here, while discovery, `/metrics` and inference stay on `baseUrl`. Accepts the same URL rules as `baseUrl`; project overrides cannot change it for an authenticated server. |
 | `apiKey` | `string` | — | Literal key or secret reference (`$ENV_VAR`, `${ENV_VAR}`, `!command`). Global config only. |
 | `api` | `string` | `"openai-completions"` | API protocol: `openai-completions`, `openai-responses`, or `anthropic-messages`. |
-| `headers` | `object` | — | Extra request headers mapped to string values or secret references. Global config only. An `x-session-conversations: 1` header is added automatically for Pi inference requests unless this object provides one (case-insensitive); set it to `0` to opt out. |
+| `headers` | `object` | — | Extra request headers mapped to string values or secret references. Global config only. An `x-session-conversations: 1` header is added automatically for Pi and OMP inference requests unless this object provides one (case-insensitive); set it to `0` to opt out. |
 | `enabled` | `boolean` | `true` | Set to `false` to skip discovery and unregister the provider. Toggle it quickly from `/basalt` → **Manage servers** → **Enable/Disable server**; a project entry that sets `enabled` takes precedence and is edited in the project file. |
 | `includeUnloaded` | `boolean` | `true` | Include unloaded or sleeping models in discovery. |
 | `includeVideoModality` | `boolean` | `false` | Include the `video` input modality in Pi when reported by the model. |
 | `maxTokensCap` | `integer` | `32768` | Upper bound applied to each model's `maxTokens`. |
 | `timeoutMs` | `integer` | `5000` / `30000` / `15000` | Per-request timeout in milliseconds. When omitted, defaults to `5000` ms for discovery (`/v1/models`) and `/metrics`, `30000` ms for `/v1/load`, `/sleep` and `/wake`, and `15000` ms for `/v1/unload`. Setting `timeoutMs` overrides all per-request timeouts. |
 | `loadTimeoutMs` | `integer` | `300000` | Overall model load readiness deadline, in milliseconds. |
-| `loadOnSelect` | `string` | `"ask"` | Behavior when explicitly selecting an unloaded model: `ask`, `always`, or `lazy`. Editable from `/basalt edit`. |
+| `loadOnSelect` | `string` | `"ask"` | Behavior when explicitly selecting an unloaded model: `ask`, `always`, or `lazy`. Editable from `/basalt edit`. Immediate `ask`/`always` handling is not available on OMP; first-message watching and explicit `/basalt load` remain available. |
 | `modelOverrides` | `object` | — | Per-model overrides keyed by model ID (`maxTokens`, `contextWindow`, `reasoning`, `name`, `reasoningBudget`). |
 
 ## API key handling
@@ -88,7 +100,7 @@ The `apiKey` field and values in `headers` support three forms:
 
 - **`$ENV_VAR` or `${ENV_VAR}`** reads the secret from the environment (recommended).
 - **`!command`** executes a shell command, such as `!cat ~/.basalt-key`, and keeps its trimmed output in memory only.
-- **Literal string** is stored in the global `basalt.json` (`~/.pi/agent/basalt.json`, or `$PI_CODING_AGENT_DIR/basalt.json` when set) with `0600` permissions.
+- **Literal string** is stored in the host agent's global `basalt.json` (Pi: `~/.pi/agent/basalt.json` or `$PI_CODING_AGENT_DIR/basalt.json`; OMP: the resolved OMP agent directory) with `0600` permissions.
 
 Resolved API keys and literal header values are never printed by `/basalt list` or included in error messages. HTTP redirects are never followed, so configured credentials are not forwarded to a redirect target. Command references resolve asynchronously and are cached briefly per environment, so readiness polling does not spawn a shell for every request.
 
@@ -117,10 +129,10 @@ Omit `webUrl` when a single port serves everything; model controls then use `bas
 - **`contextWindow`** is read from `context_length` or `meta.n_ctx`, with a safe default fallback.
 - **`maxTokens`** is derived from `contextWindow` and capped by `maxTokensCap` (default `32768`), or set by `modelOverrides`.
 - **Modalities (`text`, `img`, `vid`)** always include `text`. The `image` modality is added when reported by Basalt. A reported `video` modality always appears in `/basalt list`, and is added to Pi's `input` array only when `includeVideoModality: true`.
-- **Reasoning and `thinkingLevelMap`** use the model’s `supported_efforts`. Standard Pi levels (`minimal`, `low`, `medium`, `high`, `xhigh`, `max`) appear only when advertised. `off` is available on reasoning models when Basalt reports `none` (or `off`). If a model lists only custom reasoning efforts, Pi exposes the first one as `high`.
-- **Thinking budget (`reasoningBudget`)** — on reasoning models, `modelOverrides.<id>.reasoningBudget` maps Pi thinking levels (`minimal`, `low`, `medium`, `high`, `xhigh`, `max`) to positive token budgets, sent as Basalt's `reasoning_budget_tokens` on `openai-completions` and `openai-responses`. Levels not listed keep Basalt's server budget and answer room. On `anthropic-messages`, Pi already sends `thinking.budget_tokens` from its own thinking budgets; per-model `reasoningBudget` overrides are not applied there. `reasoning_wrap_up` is a response-only usage field and is not configurable.
+- **Reasoning and thinking metadata** use the model’s `supported_efforts`. On Pi, `thinkingLevelMap` exposes standard levels (`minimal`, `low`, `medium`, `high`, `xhigh`, `max`) only when advertised; `off` is available when Basalt reports `none` (or `off`), and a model with only custom efforts exposes its first one as `high`. On OMP, the same advertised levels are emitted as top-level `thinking.efforts` and `thinking.effortMap`, with the same custom-effort fallback. OMP does not use Pi's `thinkingLevelMap` field.
+- **Thinking budget (`reasoningBudget`)** — on Pi, `modelOverrides.<id>.reasoningBudget` maps Pi thinking levels (`minimal`, `low`, `medium`, `high`, `xhigh`, `max`) to positive token budgets, sent as Basalt's `reasoning_budget_tokens` on `openai-completions` and `openai-responses`. Levels not listed keep Basalt's server budget and answer room. On `anthropic-messages`, Pi already sends `thinking.budget_tokens` from its own thinking budgets; per-model `reasoningBudget` overrides are not applied there. `reasoning_wrap_up` is a response-only usage field and is not configurable. **OMP does not map `reasoningBudget` to `thinking.effortBudgets`; this setting is Pi-only.**
 - **API protocols** default to `openai-completions`. Configure `openai-responses` or `anthropic-messages` per server.
-- **Session affinity** — Pi sends its stable session id to Basalt on inference requests (`x-session-affinity` on `openai-completions`/`anthropic-messages`, `session-id` on `openai-responses`), and Pi inference requests include `x-session-conversations: 1` unless overridden in `headers`. Basalt keeps each conversation on its own slot and preserves its KV prefix (useful with `--max-running` above 1); on models whose template pins a session date, this also keeps the date stable across midnight. The header only affects Pi inference requests, not discovery and management calls.
+- **Session affinity** — Pi sends its stable session id to Basalt on inference requests (`x-session-affinity` on `openai-completions`/`anthropic-messages`, `session-id` on `openai-responses`). Pi and OMP inference requests include the static `x-session-conversations: 1` header unless overridden in `headers`. OMP omits Pi's `sendSessionAffinityHeaders` compatibility flag and uses its own session-header handling; the static header does not affect discovery or management calls.
 - **Provider ID and display name in `/model`** use the configured server `name` directly as the provider ID (for example, `HOLODECK` becomes `[HOLODECK]`). Model names lead with the state icon/label and then a compact summary, for example `● Basalt · 256K · img · think`, `☾ asleep · Basalt · 256K · img · think`, or `○ unloaded · Basalt · 256K · img · think`; Pi's `/model` list orders ready models first, then loading/starting, asleep and unloaded. Set `modelOverrides.<id>.name` to override the display name.
 - **Statuses and adapters** — Failed models are excluded from `/basalt list`. Inspect them with `/basalt status` or `/basalt info <model>`. Adapters retain their own ID and reference the base model with `parent=<id>`. Run `/basalt refresh` to check a model marked `starting`.
 
@@ -157,9 +169,9 @@ Pi registers models from the local cache immediately and checks up to four enabl
 
 For servers without a usable cache, startup waits up to **300 ms** total. Requests continue in the background with their normal timeouts. Models discovered later may miss default model selection, session restore, `--model`, or `--list-models`.
 
-Successful discovery saves model IDs and capabilities under `~/.pi/agent/basalt-cache/` (or `$PI_CODING_AGENT_DIR/basalt-cache/` when set) with file mode `0600`. Entries expire after 24 hours and are ignored when the server endpoint, credential configuration or model settings change. Changing the value behind an unchanged credential reference does not invalidate the cache. You can delete this directory to clear all entries.
+Successful discovery saves model IDs and capabilities under the host agent's `basalt-cache/` directory (Pi: `~/.pi/agent/basalt-cache/` or `$PI_CODING_AGENT_DIR/basalt-cache/`; OMP: the resolved OMP agent directory) with file mode `0600`. Entries expire after 24 hours and are ignored when the server endpoint, credential configuration or model settings change. Changing the value behind an unchanged credential reference does not invalidate the cache. You can delete this directory to clear all entries.
 
-To customize this per machine, set the top-level `startupBudgetMs` field in the global `basalt.json` (`~/.pi/agent/basalt.json` or `$PI_CODING_AGENT_DIR/basalt.json`) or `.pi/basalt.json`:
+To customize this per machine, set the top-level `startupBudgetMs` field in the global `basalt.json` (the host agent's `basalt.json`) or the host project's `.pi/basalt.json` (Pi) / `.omp/basalt.json` (OMP):
 
 ```json
 {
