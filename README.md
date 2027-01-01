@@ -5,6 +5,7 @@
 # pi-basalt
 
 [![npm version](https://img.shields.io/npm/v/pi-basalt)](https://www.npmjs.com/package/pi-basalt)
+[![omp status](https://omppackages.com/badge/pi-basalt.svg)](https://omppackages.com/packages/pi-basalt)
 [![CI](https://github.com/PierpaoloPernici/pi-basalt/actions/workflows/ci.yml/badge.svg)](https://github.com/PierpaoloPernici/pi-basalt/actions/workflows/ci.yml)
 [![Node.js >= 22.18](https://img.shields.io/badge/node-%3E%3D22.18-brightgreen)](https://nodejs.org/)
 [![License: MITNC-1.0](https://img.shields.io/badge/license-MITNC--1.0-blue)](https://github.com/PierpaoloPernici/pi-basalt/blob/main/LICENSE)
@@ -23,7 +24,7 @@ Connect [Pi](https://pi.dev) or [oh-my-pi (OMP)](https://omp.sh) to local or rem
 
 You need [Pi](https://pi.dev) with Node.js **22.18 or later**, or [oh-my-pi (OMP)](https://omp.sh) with Bun **1.4.4 or later**, and a running Basalt server. The extension has no external runtime dependencies.
 
-Install the [npm package](https://www.npmjs.com/package/pi-basalt) from your terminal. You can also find it in the [Pi package directory](https://pi.dev/packages/pi-basalt).
+Install the [npm package](https://www.npmjs.com/package/pi-basalt) from your terminal. You can also find it in the [Pi package directory](https://pi.dev/packages/pi-basalt) and the [omp packages catalog](https://omppackages.com/packages/pi-basalt).
 
 ```bash
 pi install npm:pi-basalt
