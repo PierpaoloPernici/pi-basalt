@@ -5,7 +5,10 @@ import type {
   BasaltModelOverride,
   BasaltModelRow,
   BasaltServerConfig,
+  HostKind,
   MappedBasaltModel,
+  OmpThinkingConfig,
+  OmpThinkingEffort,
   PiModelInputModality,
   PiProviderChatModelConfig,
   PiProviderConfigInput,
@@ -88,6 +91,16 @@ const THINKING_LEVEL_SCALE: readonly PiThinkingLevel[] = [
   "max",
 ];
 
+const OMP_THINKING_LEVEL_SCALE: readonly OmpThinkingEffort[] = [
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+  "persistent",
+];
+
 export function computeMaxTokens(
   contextWindow: number,
   maxTokensCap?: number,
@@ -137,6 +150,30 @@ export function buildThinkingLevelMap(
   }
 
   return map;
+}
+
+/** Build omp's top-level thinking metadata without inventing token budgets. */
+export function buildOmpThinking(
+  supportedEfforts: string[],
+): OmpThinkingConfig | undefined {
+  const efforts = new Set(supportedEfforts.map((effort) => effort.trim().toLowerCase()));
+  const activeEfforts = [...efforts].filter((effort) => effort && effort !== "none" && effort !== "off");
+  if (activeEfforts.length === 0) {
+    return undefined;
+  }
+
+  const selected = OMP_THINKING_LEVEL_SCALE.filter((level) => efforts.has(level));
+  const effortMap: Partial<Record<OmpThinkingEffort, string>> = {};
+  for (const level of selected) {
+    effortMap[level] = level;
+  }
+  if (selected.length === 0) {
+    // Match the Pi fallback: a model with only custom efforts remains usable
+    // by exposing its first custom value as high.
+    selected.push("high");
+    effortMap.high = activeEfforts[0]!;
+  }
+  return { mode: "effort", efforts: selected, effortMap };
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -347,6 +384,16 @@ function buildSessionHeaders(server: BasaltServerConfig): Record<string, string>
   return headers;
 }
 
+/** Compatibility fields recognized by omp's OpenAI-compatible request builder. */
+function buildOmpModelCompat(
+  api: BasaltApiProtocol,
+): Record<string, unknown> | undefined {
+  if (api === "openai-completions") {
+    return { supportsStore: false, supportsDeveloperRole: true };
+  }
+  return undefined;
+}
+
 /**
  * Basalt session affinity: Pi sends the stable session id so Basalt keeps
  * the conversation on its own slot and, on dialects that pin a session date,
@@ -407,6 +454,7 @@ function buildReasoningBudgets(
 function buildMappedModel(
   normalized: BasaltModelRow,
   server: BasaltServerConfig,
+  host: HostKind = "pi",
 ): MappedBasaltModel {
   const status = normalized.status?.value ?? "loaded";
 
@@ -433,15 +481,18 @@ function buildMappedModel(
 
   const supportedEfforts = normalized.reasoning?.supported_efforts ?? [];
   const defaultEffort = normalized.reasoning?.default_effort ?? null;
-  const thinkingLevelMap = buildThinkingLevelMap(supportedEfforts);
+  const thinkingLevelMap = host === "pi" ? buildThinkingLevelMap(supportedEfforts) : undefined;
+  const ompThinking = host === "omp" ? buildOmpThinking(supportedEfforts) : undefined;
   const reasoning =
     override?.reasoning !== undefined
       ? override.reasoning
-      : thinkingLevelMap !== undefined;
+      : host === "pi"
+        ? thinkingLevelMap !== undefined
+        : ompThinking !== undefined;
 
   const api = server.api ?? DEFAULT_API_PROTOCOL;
-  const compat = buildModelCompat(api);
-  const samplingParamsByThinkingLevel = reasoning
+  const compat = host === "pi" ? buildModelCompat(api) : buildOmpModelCompat(api);
+  const samplingParamsByThinkingLevel = host === "pi" && reasoning
     ? buildReasoningBudgets(override, api)
     : undefined;
 
@@ -458,7 +509,7 @@ function buildMappedModel(
         status,
         asleep,
       }),
-    type: "chat",
+    ...(host === "pi" ? { type: "chat" as const } : {}),
     api,
     reasoning,
     input,
@@ -470,11 +521,15 @@ function buildMappedModel(
   if (compat) {
     config.compat = compat;
   }
-  if (reasoning && thinkingLevelMap) {
-    config.thinkingLevelMap = thinkingLevelMap;
-  }
-  if (samplingParamsByThinkingLevel) {
-    config.samplingParamsByThinkingLevel = samplingParamsByThinkingLevel;
+  if (host === "pi") {
+    if (reasoning && thinkingLevelMap) {
+      config.thinkingLevelMap = thinkingLevelMap;
+    }
+    if (samplingParamsByThinkingLevel) {
+      config.samplingParamsByThinkingLevel = samplingParamsByThinkingLevel;
+    }
+  } else if (reasoning && ompThinking) {
+    config.thinking = ompThinking;
   }
 
   return {
@@ -495,6 +550,7 @@ export function mapBasaltModel(
   row: unknown,
   server: BasaltServerConfig,
   secrets: string[] = [],
+  host: HostKind = "pi",
 ): MappedBasaltModel | null {
   const normalized = normalizeModelRow(row);
   if (normalized === null) return null;
@@ -511,7 +567,7 @@ export function mapBasaltModel(
   if ((status === "unloaded" || normalized.asleep === true) && server.includeUnloaded === false) {
     return null;
   }
-  return buildMappedModel(normalized, server);
+  return buildMappedModel(normalized, server, host);
 }
 
 /**
@@ -524,16 +580,18 @@ export function mapBasaltModel(
 export function mapBasaltModelForDetails(
   row: unknown,
   server: BasaltServerConfig,
+  host: HostKind = "pi",
 ): MappedBasaltModel | null {
   const normalized = normalizeModelRow(row);
   if (normalized === null) return null;
-  return buildMappedModel(normalized, server);
+  return buildMappedModel(normalized, server, host);
 }
 
 export function mapBasaltModels(
   rows: unknown[],
   server: BasaltServerConfig,
   secrets: string[] = [],
+  host: HostKind = "pi",
 ): {
   mapped: MappedBasaltModel[];
   skippedFailed: BasaltModelRow[];
@@ -561,7 +619,7 @@ export function mapBasaltModels(
     if (status === "starting") {
       hasStarting = true;
     }
-    mapped.push(buildMappedModel(normalized, server));
+    mapped.push(buildMappedModel(normalized, server, host));
   }
 
   return { mapped, skippedFailed, hasStarting };
@@ -597,19 +655,40 @@ export function compareModelsByState(
 export function buildProviderConfig(
   server: BasaltServerConfig,
   mapped: MappedBasaltModel[],
+  host: HostKind = "pi",
 ): PiProviderConfigInput {
   const base = normalizeBaseUrl(server.baseUrl);
   const api = server.api ?? DEFAULT_API_PROTOCOL;
   const baseUrl = api === "anthropic-messages" ? base : `${base}/v1`;
   const hasApiKey = Boolean(server.apiKey?.trim());
   // Keep the server's order within each state while surfacing ready models
-  // first in Pi's /model selector.
+  // first in the host's /model selector.
   const orderedModels = [...mapped]
     .sort(compareModelsByState)
-    .map((model) => model.config);
+    .map((model) => {
+      if (host === "pi") return model.config;
+      const {
+        type: _type,
+        thinkingLevelMap: _thinkingLevelMap,
+        samplingParamsByThinkingLevel: _samplingParams,
+        compat,
+        thinking: existingThinking,
+        ...config
+      } = model.config;
+      const ompCompat = compat ? { ...compat } : undefined;
+      if (ompCompat) delete ompCompat.sendSessionAffinityHeaders;
+      const thinking = existingThinking ?? (config.reasoning
+        ? buildOmpThinking(model.supportedEfforts)
+        : undefined);
+      return {
+        ...config,
+        ...(ompCompat && Object.keys(ompCompat).length > 0 ? { compat: ompCompat } : {}),
+        ...(thinking ? { thinking } : {}),
+      };
+    });
 
   return {
-    name: formatProviderId(server.name),
+    ...(host === "pi" ? { name: formatProviderId(server.name) } : {}),
     baseUrl,
     apiKey: hasApiKey ? server.apiKey : "basalt",
     api,

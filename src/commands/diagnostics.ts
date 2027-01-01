@@ -20,6 +20,7 @@ import type {
   BasaltMetricsResponse,
   BasaltRuntimeState,
   BasaltServerConfig,
+  HostKind,
   MappedBasaltModel,
   PiCommandContext,
   PiExtensionAPI,
@@ -1063,10 +1064,11 @@ export async function handleStatus(
 function findFailedModelDetails(
   result: ServerSyncResult,
   modelId: string,
+  host: HostKind = "pi",
 ): MappedBasaltModel | undefined {
   const row = result.skippedFailed.find((r) => r.id === modelId);
   if (!row) return undefined;
-  return mapBasaltModelForDetails(row, result.server) ?? undefined;
+  return mapBasaltModelForDetails(row, result.server, host) ?? undefined;
 }
 
 export async function handleInfo(
@@ -1109,7 +1111,7 @@ export async function handleInfo(
         );
         return;
       }
-      const failedModel = findFailedModelDetails(result, modelId);
+      const failedModel = findFailedModelDetails(result, modelId, options.host);
       if (failedModel) {
         notify(ctx, formatModelDetails(result.server, failedModel), "info");
         return;
@@ -1135,7 +1137,7 @@ export async function handleInfo(
         matches.push({ server: result.server, model, failed: false });
       }
     }
-    const failedModel = findFailedModelDetails(result, target);
+    const failedModel = findFailedModelDetails(result, target, options.host);
     if (failedModel) {
       matches.push({ server: result.server, model: failedModel, failed: true });
     }

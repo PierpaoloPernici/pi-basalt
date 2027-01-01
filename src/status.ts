@@ -39,8 +39,12 @@ export function createStatus(
   }
 
   function install() {
-    pi.on("session_start", (_, ctx) => select(ctx.model, ctx));
-    pi.on("model_select", async (event, ctx) => {
+    pi.on("session_start", (_, ctx) => {
+      state.cwd = ctx.cwd ?? ctx.sessionManager?.getCwd?.() ?? state.cwd;
+      select(ctx.model, ctx);
+    });
+    if (state.host !== "omp") {
+      pi.on("model_select", async (event, ctx) => {
       const { model, source } = event as { model: Model; source: "set" | "cycle" | "restore" };
       select(model, ctx);
       const selected = active;
@@ -59,12 +63,21 @@ export function createStatus(
       }
       // Pi posts its own model notification after this handler returns.
       setImmediate(() => {
-        if (active === selected && target()?.server.baseUrl === server.baseUrl) {
-          void lifecycle.load(server, id, ctx);
+        try {
+          if (active === selected && target()?.server.baseUrl === server.baseUrl) {
+            void lifecycle.load(server, id, ctx).catch(() => {
+              // Lifecycle owns load error reporting; deferred callbacks must not escape.
+            });
+          }
+        } catch {
+          // A deferred host callback must not terminate the session.
         }
       });
-    });
+      });
+    }
     pi.on("before_agent_start", (_, ctx) => {
+      state.cwd = ctx.cwd ?? ctx.sessionManager?.getCwd?.() ?? state.cwd;
+      if (state.host === "omp") select(ctx.model, ctx);
       const current = target();
       if (current && !current.running &&
           (current.status === "unloaded" || current.asleep)) {

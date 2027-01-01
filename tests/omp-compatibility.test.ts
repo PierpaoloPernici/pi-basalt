@@ -18,15 +18,28 @@ import {
   resolveConfigPaths,
 } from "../src/config.ts";
 import { readModelCache, writeModelCache } from "../src/cache.ts";
-import { mapBasaltModel } from "../src/mapper.ts";
+import {
+  buildProviderConfig,
+  mapBasaltModel,
+  mapBasaltModels,
+} from "../src/mapper.ts";
 import { registerBasaltCommand } from "../src/register.ts";
-import { handleRefresh } from "../src/commands/diagnostics.ts";
-import { createRuntimeState, forgetServerState } from "../src/sync.ts";
+import { reconcileRefreshedSession } from "../src/commands/shared.ts";
+import { handleInfo, handleRefresh } from "../src/commands/diagnostics.ts";
+import { createStatus } from "../src/status.ts";
+import {
+  createRuntimeState,
+  forgetServerState,
+} from "../src/sync.ts";
 import type {
   BasaltRuntimeState,
   BasaltServerConfig,
+  HostKind,
+  HostThinkingLevel,
+  PiCommandContext,
   PiExtensionAPI,
   PiProviderConfigInput,
+  ServerSyncResult,
 } from "../src/types.ts";
 import {
   cleanupTempDirs,
@@ -66,6 +79,59 @@ function captureConfirm(ctx: ReturnType<typeof createMockCtx>) {
 
 function failingFetch(): typeof fetch {
   return async () => Response.json({ error: "unavailable" }, { status: 500 });
+}
+
+function statusSetup(host: HostKind) {
+  const handlers = new Map<string, Parameters<PiExtensionAPI["on"]>[1]>();
+  const pi: PiExtensionAPI = {
+    on(event, handler) { handlers.set(event, handler); },
+    registerCommand() {},
+    registerProvider() {},
+  };
+  const state = createRuntimeState(host);
+  const server: BasaltServerConfig = {
+    name: "server-a",
+    baseUrl: "http://localhost:9000",
+    loadOnSelect: "always",
+  };
+  const { mapped } = mapBasaltModels([
+    { id: "model-a", status: { value: "unloaded" } },
+    { id: "model-b", status: { value: "unloaded" } },
+  ], server, [], host);
+  state.results.set(server.name, {
+    ok: true,
+    latencyMs: 1,
+    server,
+    models: mapped,
+    skippedFailed: [],
+    hasStarting: false,
+    registeredCount: mapped.length,
+    syncedAt: Date.now(),
+  });
+  const calls: string[] = [];
+  const lifecycle = {
+    isRunning: () => false,
+    async load() { calls.push("load"); },
+    watch(_server: BasaltServerConfig, id: string) { calls.push(`watch ${id}`); },
+    cancel() {},
+    cancelServer() {},
+    cancelServersExcept() {},
+    stop() {},
+  };
+  const monitor = createStatus(pi, state, lifecycle);
+  monitor.install();
+  const ctx: PiCommandContext = {
+    mode: "tui",
+    hasUI: true,
+    model: { provider: server.name, id: "model-a" },
+    ui: {
+      notify() {},
+      async input() { return undefined; },
+      async confirm() { return false; },
+      async select() { return undefined; },
+    },
+  };
+  return { handlers, state, ctx, calls, monitor, server };
 }
 
 const STARTUP_ENV_KEYS = [
@@ -197,7 +263,7 @@ describe("OMP host detection and paths", () => {
 
   it("writes and reads the cache under the OMP agent root", () => {
     const server: BasaltServerConfig = { name: "server-a", baseUrl: "http://localhost:9000" };
-    const mapped = mapBasaltModel({ id: "model-a" }, server);
+    const mapped = mapBasaltModel({ id: "model-a" }, server, [], "omp");
     assert.ok(mapped);
     writeModelCache(server, [mapped], [], {}, "omp");
     const ompCache = path.join(home, ".omp", "agent", "basalt-cache");
@@ -212,7 +278,86 @@ describe("OMP host detection and paths", () => {
   });
 });
 
+describe("OMP model mapping", () => {
+  it("emits OMP thinking metadata without Pi-only fields or budgets", () => {
+    const server: BasaltServerConfig = {
+      name: "server-a",
+      baseUrl: "http://localhost:9000",
+      modelOverrides: { "model-a": { reasoningBudget: { low: 512 } } },
+    };
+    const row = {
+      id: "model-a",
+      reasoning: { supported_efforts: ["low", "high", "custom-effort", "none"] },
+    };
+    const piMapped = mapBasaltModel(row, server);
+    const ompMapped = mapBasaltModel(row, server, [], "omp");
+    assert.ok(piMapped);
+    assert.ok(ompMapped);
+    assert.equal(piMapped.config.type, "chat");
+    assert.ok(piMapped.config.thinkingLevelMap);
+    assert.equal(ompMapped.config.type, undefined);
+    assert.equal(ompMapped.config.thinkingLevelMap, undefined);
+    assert.equal(ompMapped.config.samplingParamsByThinkingLevel, undefined);
+    assert.equal(ompMapped.config.compat?.sendSessionAffinityHeaders, undefined);
+    assert.deepEqual(ompMapped.config.thinking, {
+      mode: "effort",
+      efforts: ["low", "high"],
+      effortMap: { low: "low", high: "high" },
+    });
+    assert.equal(ompMapped.config.thinking?.effortBudgets, undefined);
+
+    const custom = mapBasaltModel(
+      { id: "model-a", reasoning: { supported_efforts: ["custom-effort"] } },
+      server,
+      [],
+      "omp",
+    );
+    assert.deepEqual(custom?.config.thinking, {
+      mode: "effort",
+      efforts: ["high"],
+      effortMap: { high: "custom-effort" },
+    });
+    const persistent = mapBasaltModel(
+      { id: "model-a", reasoning: { supported_efforts: ["persistent"] } },
+      server,
+      [],
+      "omp",
+    );
+    assert.deepEqual(persistent?.config.thinking?.efforts, ["persistent"]);
+
+    const provider = buildProviderConfig(server, [ompMapped], "omp");
+    assert.equal(provider.name, undefined);
+    assert.deepEqual(provider.headers, { "x-session-conversations": "1" });
+    assert.equal(provider.models?.[0]?.type, undefined);
+    assert.equal(provider.models?.[0]?.thinkingLevelMap, undefined);
+    assert.equal(provider.models?.[0]?.samplingParamsByThinkingLevel, undefined);
+    assert.equal(provider.models?.[0]?.compat?.sendSessionAffinityHeaders, undefined);
+
+    const converted = buildProviderConfig(server, [piMapped], "omp");
+    assert.deepEqual(converted.models?.[0]?.thinking, ompMapped.config.thinking);
+    assert.equal(converted.models?.[0]?.type, undefined);
+    assert.equal(converted.models?.[0]?.thinkingLevelMap, undefined);
+    assert.equal(converted.models?.[0]?.samplingParamsByThinkingLevel, undefined);
+    assert.deepEqual(mapBasaltModel(row, server), mapBasaltModel(row, server, [], "pi"));
+  });
+});
+
 describe("OMP lifecycle and API guards", () => {
+  it("skips model_select and refreshes the active model before agent start", async () => {
+    const omp = statusSetup("omp");
+    assert.equal(omp.handlers.has("model_select"), false);
+    assert.equal(omp.handlers.has("before_agent_start"), true);
+    await omp.handlers.get("session_start")!({}, omp.ctx);
+    omp.ctx.model = { provider: omp.server.name, id: "model-b" };
+    omp.ctx.cwd = path.join(home, "project");
+    await omp.handlers.get("before_agent_start")!({}, omp.ctx);
+    assert.deepEqual(omp.calls, ["watch model-b"]);
+    assert.equal(omp.state.cwd, omp.ctx.cwd);
+
+    const pi = statusSetup("pi");
+    assert.equal(pi.handlers.has("model_select"), true);
+  });
+
   it("cleans provider state when unregisterProvider is absent", () => {
     const state: BasaltRuntimeState = createRuntimeState();
     state.registeredProviders.add("server-a");
@@ -308,6 +453,35 @@ describe("review regressions", () => {
     assert.deepEqual(mock.getArgumentCompletions!(""), []);
   });
 
+  it("registers cached models with OMP-shaped provider config", async (t) => {
+    setupStartupDir(t);
+    const agentDir = path.join(home, ".omp", "agent");
+    mkdirSync(agentDir, { recursive: true });
+    const server: BasaltServerConfig = {
+      name: "server-a",
+      baseUrl: "http://localhost:9000",
+    };
+    writeFileSync(path.join(agentDir, "basalt.json"), JSON.stringify({ servers: [server] }));
+    const mapped = mapBasaltModel({ id: "model-a" }, server, [], "omp");
+    assert.ok(mapped);
+    writeModelCache(server, [mapped], [], {}, "omp");
+    process.env.PI_BASALT_STARTUP_MS = "0";
+    let resolveFetch!: (response: Response) => void;
+    const pending = new Promise<Response>((resolve) => { resolveFetch = resolve; });
+    t.mock.method(globalThis, "fetch", () => pending);
+    const { pi, providers } = startupApi();
+    const { default: extension } = await import("../index.ts");
+    await extension(pi);
+    assert.equal(providers.length, 1);
+    const model = providers[0]!.models![0]!;
+    assert.match(model.name, /^\? cached/);
+    assert.equal(model.type, undefined);
+    assert.equal(model.thinkingLevelMap, undefined);
+    assert.equal(model.samplingParamsByThinkingLevel, undefined);
+    resolveFetch(Response.json({ data: [] }));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  });
+
   it("reports config-load failure through session_start", async (t) => {
     setupStartupDir(t);
     const agentDir = path.join(home, ".omp", "agent");
@@ -324,6 +498,70 @@ describe("review regressions", () => {
     assert.ok(ctx.notifications.some((notification) =>
       notification.level === "warning" && notification.msg.includes("Startup sync failed")
     ));
+  });
+
+  it("handles inherit, persistent, undefined, and auto during reconciliation", () => {
+    const runReconciliation = (level: HostThinkingLevel | "auto" | undefined) => {
+      const state = createRuntimeState("omp");
+      const server: BasaltServerConfig = {
+        name: "server-a",
+        baseUrl: "http://localhost:9000",
+      };
+      const { mapped } = mapBasaltModels([{ id: "model-a" }], server, [], "omp");
+      const result: ServerSyncResult = {
+        ok: true,
+        latencyMs: 1,
+        server,
+        models: mapped,
+        skippedFailed: [],
+        hasStarting: false,
+        registeredCount: mapped.length,
+        syncedAt: Date.now(),
+      };
+      state.results.set(server.name, result);
+      const calls: HostThinkingLevel[] = [];
+      const pi = emptyApi();
+      pi.getThinkingLevel = () => level as HostThinkingLevel | undefined;
+      pi.setThinkingLevel = (next) => { calls.push(next); };
+      const ctx = createMockCtx({
+        mode: "print",
+        model: { provider: server.name, id: "model-a" },
+      }).ctx;
+      reconcileRefreshedSession(pi, state, ctx, [result]);
+      return calls;
+    };
+    assert.deepEqual(runReconciliation("inherit"), ["inherit"]);
+    assert.deepEqual(runReconciliation("persistent"), ["persistent"]);
+    assert.deepEqual(runReconciliation(undefined), []);
+    assert.deepEqual(runReconciliation("auto"), []);
+  });
+
+  it("omits thinking for empty, off-only, and none-only effort lists", () => {
+    const server: BasaltServerConfig = {
+      name: "server-a",
+      baseUrl: "http://localhost:9000",
+    };
+    for (const supportedEfforts of [[], ["off"], ["none"]]) {
+      const mapped = mapBasaltModel(
+        { id: "model-a", reasoning: { supported_efforts: supportedEfforts } },
+        server,
+        [],
+        "omp",
+      );
+      assert.equal(mapped?.config.reasoning, false);
+      assert.equal(mapped?.config.thinking, undefined);
+    }
+    const overridden = mapBasaltModel(
+      { id: "model-a", reasoning: { supported_efforts: ["off"] } },
+      {
+        ...server,
+        modelOverrides: { "model-a": { reasoning: true } },
+      },
+      [],
+      "omp",
+    );
+    assert.equal(overridden?.config.reasoning, true);
+    assert.equal(overridden?.config.thinking, undefined);
   });
 });
 
@@ -356,6 +594,58 @@ describe("host and cwd propagation", () => {
     await handleRefresh(emptyApi(), state, ctx.ctx, "", options);
     assert.equal(fetchCalls, 1);
     assert.equal(state.results.get(server.name)?.ok, true);
+  });
+
+  it("uses the resolved options host for failed-model details", async () => {
+    let budgetReads = 0;
+    const server: BasaltServerConfig = {
+      name: "server-a",
+      baseUrl: "http://localhost:9000",
+      modelOverrides: {
+        "model-a": {
+          get reasoningBudget() {
+            budgetReads += 1;
+            return { high: 512 };
+          },
+        },
+      },
+    };
+    const state = createRuntimeState("pi");
+    const result: ServerSyncResult = {
+      ok: false,
+      latencyMs: 1,
+      server,
+      models: [],
+      skippedFailed: [{
+        id: "model-a",
+        status: { value: "failed" },
+        reasoning: { supported_efforts: ["high"] },
+      }],
+      hasStarting: false,
+      registeredCount: 0,
+      syncedAt: Date.now(),
+    };
+    state.results.set(server.name, result);
+    const lifecycle = {
+      isRunning: () => false,
+      async load() {},
+      watch() {},
+      cancel() {},
+      cancelServer() {},
+      cancelServersExcept() {},
+      stop() {},
+    };
+    const options = {
+      host: "omp" as const,
+      cwd: home,
+      globalPath: path.join(home, "global.json"),
+      projectPath: path.join(home, "project.json"),
+      env: {},
+      lifecycle,
+    };
+    const ctx = createMockCtx({ mode: "print" });
+    await handleInfo(state, ctx.ctx, "model-a", options);
+    assert.equal(budgetReads, 0);
   });
 });
 
