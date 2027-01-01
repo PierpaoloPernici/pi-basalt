@@ -169,7 +169,21 @@ export interface BasaltConfigFile {
   startupBudgetMs?: number;
 }
 
-export type PiThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+export type HostKind = "pi" | "omp";
+
+export type PiThinkingLevel =
+  | "off"
+  | "minimal"
+  | "low"
+  | "medium"
+  | "high"
+  | "xhigh"
+  | "max"
+  | "inherit"
+  | "persistent";
+
+/** Thinking selectors exposed by the host extension APIs. */
+export type HostThinkingLevel = PiThinkingLevel;
 
 export type PiModelInputModality = "text" | "image" | "video";
 
@@ -215,8 +229,8 @@ export interface PiUiContext {
    * clears it. Optional: callers without it keep notification-based output.
    */
   setStatus?: (key: string, text: string | undefined) => void;
-  input(prompt: string, defaultValue?: string): Promise<string | undefined>;
-  confirm(prompt: string): Promise<boolean>;
+  input(prompt: string, placeholder?: string): Promise<string | undefined>;
+  confirm(title: string, message: string): Promise<boolean>;
   select(prompt: string, options: string[]): Promise<string | undefined>;
 }
 
@@ -232,20 +246,26 @@ export interface PiModelRegistry {
 
 export interface PiCommandContext {
   mode?: string;
-  readonly thinkingLevel?: PiThinkingLevel;
+  cwd?: string;
+  readonly thinkingLevel?: HostThinkingLevel;
   model?: { provider: string; id: string };
   hasUI?: boolean;
   ui: PiUiContext;
   modelRegistry?: PiModelRegistry;
-  readonly sessionManager?: { getSessionId(): string };
+  readonly sessionManager?: {
+    getSessionId?(): string;
+    getCwd?(): string;
+  };
 }
 
 export interface PiExtensionAPI {
+  /** Present on omp; used only for host feature detection. */
+  zod?: { object?: unknown };
   registerProvider(name: string, config: PiProviderConfigInput): void;
-  unregisterProvider(name: string): void;
+  unregisterProvider?(name: string): void;
   setModel?(model: unknown): Promise<boolean>;
-  getThinkingLevel?(): PiThinkingLevel;
-  setThinkingLevel?(level: PiThinkingLevel): void;
+  getThinkingLevel?(): HostThinkingLevel | undefined;
+  setThinkingLevel?(level: HostThinkingLevel): void;
   registerCommand(
     name: string,
     def: {
@@ -292,8 +312,12 @@ export interface ServerSyncResult {
 }
 
 export interface BasaltRuntimeState {
-  removeModels?: (name: string, env?: NodeJS.ProcessEnv) => void;
-  saveModels?: (server: BasaltServerConfig, models: MappedBasaltModel[], secrets: string[], env?: NodeJS.ProcessEnv) => void;
+  /** Defaults to Pi for structurally created legacy state objects. */
+  host?: HostKind;
+  /** Latest session cwd, used when no handler context is available. */
+  cwd?: string;
+  removeModels?: (name: string, env?: NodeJS.ProcessEnv, host?: HostKind) => void;
+  saveModels?: (server: BasaltServerConfig, models: MappedBasaltModel[], secrets: string[], env?: NodeJS.ProcessEnv, host?: HostKind) => void;
   syncTokens?: Map<string, symbol>;
   /** Base URL each pending sync token belongs to; an entry missing here means stale/unowned. */
   syncTokenBaseUrls?: Map<string, string>;

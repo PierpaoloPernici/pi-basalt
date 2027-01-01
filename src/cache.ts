@@ -1,11 +1,10 @@
 import { createHash, randomBytes, scryptSync } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
-import { getAgentDir } from "./config.ts";
-import type { BasaltModelRow, BasaltServerConfig, MappedBasaltModel } from "./types.ts";
+import { resolveBasaltPaths } from "./config.ts";
+import type { BasaltModelRow, BasaltServerConfig, HostKind, MappedBasaltModel } from "./types.ts";
 
 const TTL_MS = 24 * 60 * 60 * 1000;
-const CACHE_DIR = "basalt-cache";
 const CACHE_VERSION = 1;
 
 function identity(server: BasaltServerConfig): string {
@@ -24,9 +23,13 @@ function identity(server: BasaltServerConfig): string {
   });
 }
 
-function filePath(name: string, env: NodeJS.ProcessEnv = process.env): string {
+function filePath(
+  name: string,
+  env: NodeJS.ProcessEnv = process.env,
+  host: HostKind = "pi",
+): string {
   const key = createHash("sha256").update(name).digest("hex");
-  return join(getAgentDir(env), CACHE_DIR, `${key}.json`);
+  return join(resolveBasaltPaths({ host, env }).cacheDir, `${key}.json`);
 }
 
 function digest(config: string, salt: string, sensitive: boolean): string {
@@ -47,9 +50,10 @@ function validRows(value: unknown): value is BasaltModelRow[] {
 export function readModelCache(
   server: BasaltServerConfig,
   env: NodeJS.ProcessEnv = process.env,
+  host: HostKind = "pi",
 ): BasaltModelRow[] | undefined {
   try {
-    const data = JSON.parse(readFileSync(filePath(server.name, env), "utf8")) as Record<string, unknown>;
+    const data = JSON.parse(readFileSync(filePath(server.name, env, host), "utf8")) as Record<string, unknown>;
     if (data.version !== CACHE_VERSION || typeof data.savedAt !== "number" ||
       Date.now() - data.savedAt > TTL_MS || Date.now() < data.savedAt ||
       typeof data.salt !== "string" || typeof data.configDigest !== "string" ||
@@ -73,9 +77,13 @@ function cacheRow(model: MappedBasaltModel): BasaltModelRow {
   return row;
 }
 
-export function removeModelCache(name: string, env: NodeJS.ProcessEnv = process.env): void {
+export function removeModelCache(
+  name: string,
+  env: NodeJS.ProcessEnv = process.env,
+  host: HostKind = "pi",
+): void {
   try {
-    unlinkSync(filePath(name, env));
+    unlinkSync(filePath(name, env, host));
   } catch {
     // Missing or inaccessible cache files must not block server removal.
   }
@@ -86,6 +94,7 @@ export function writeModelCache(
   mapped: MappedBasaltModel[],
   secrets: string[],
   env: NodeJS.ProcessEnv = process.env,
+  host: HostKind = "pi",
 ): void {
   try {
     // Drop any cache row whose whitelisted values still contain a known secret.
@@ -94,12 +103,12 @@ export function writeModelCache(
       return !secrets.some((secret) => secret && values.some((value) => typeof value === "string" && value.includes(secret)));
     });
     if (rows.length === 0) {
-      return removeModelCache(server.name, env);
+      return removeModelCache(server.name, env, host);
     }
-    const path = filePath(server.name, env);
+    const path = filePath(server.name, env, host);
     const salt = randomBytes(16).toString("hex");
     const payload = JSON.stringify({ version: CACHE_VERSION, savedAt: Date.now(), salt, configDigest: digest(identity(server), salt, isSensitive(server)), rows });
-    const dir = join(getAgentDir(env), CACHE_DIR);
+    const dir = join(resolveBasaltPaths({ host, env }).cacheDir);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const temp = `${path}.${randomBytes(8).toString("hex")}.tmp`;
     try {

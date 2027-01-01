@@ -8,6 +8,7 @@ import {
   normalizeBaseUrl,
   parseSecretReference,
   readConfigFile,
+  withStatePathOptions,
 } from "../config.ts";
 import { formatProviderId, mapBasaltModelForDetails } from "../mapper.ts";
 import type { BasaltCommandOptions, CommandRuntime } from "../register.ts";
@@ -106,15 +107,12 @@ export async function handleRefresh(
   rest: string,
   options?: BasaltCommandOptions,
 ): Promise<void> {
+  options = withStatePathOptions(state, options);
   const target = rest.trim();
   if (target) {
     // Targeted refresh: resolve the server from a fresh config view so a
     // recently edited or removed entry is honored before any request goes out.
-    const config = loadConfig({
-      globalPath: options?.globalPath,
-      projectPath: options?.projectPath,
-      env: options?.env,
-    });
+    const config = loadConfig(options);
     const server = config.servers.find((s) => s.name === target);
     if (!server) {
       // Gone from the fresh config (removed or never configured): drop any
@@ -165,6 +163,8 @@ export async function handleRefresh(
     globalPath: options?.globalPath,
     projectPath: options?.projectPath,
     env: options?.env,
+    host: options?.host,
+    cwd: options?.cwd,
     fetchImpl: options?.fetchImpl,
     signal: options?.signal,
   });
@@ -419,12 +419,9 @@ function resolvePingServers(
   state: BasaltRuntimeState,
   options: CommandRuntime,
 ): BasaltServerConfig[] {
+  options = withStatePathOptions(state, options);
   try {
-    const config = loadConfig({
-      globalPath: options.globalPath,
-      projectPath: options.projectPath,
-      env: options.env,
-    });
+    const config = loadConfig(options);
     return config.servers.filter((server) => server.enabled !== false);
   } catch {
     return Array.from(state.results.values(), (result) => result.server)
@@ -766,10 +763,11 @@ async function renderDoctorServerSection(
   globalReport: ConfigFileReport,
   projectReport: ConfigFileReport,
 ): Promise<{ lines: string[]; failed: boolean }> {
+  options = withStatePathOptions(state, options);
   let servers: BasaltServerConfig[] | undefined;
   let serverListError = "";
   try {
-    servers = loadConfig({ globalPath, projectPath, env }).servers;
+    servers = loadConfig({ ...options, globalPath, projectPath, env }).servers;
   } catch (err) {
     // Parse/merge failures leave the server list unusable. These messages
     // contain paths and field names, never credential values.
@@ -855,9 +853,10 @@ export async function handleDoctor(
   ctx: PiCommandContext,
   options: CommandRuntime,
 ): Promise<void> {
+  options = withStatePathOptions(state, options);
   const env = options.env ?? process.env;
-  const globalPath = options.globalPath ?? getGlobalConfigPath(env);
-  const projectPath = options.projectPath ?? getProjectConfigPath();
+  const globalPath = options.globalPath ?? getGlobalConfigPath(env, options.host);
+  const projectPath = options.projectPath ?? getProjectConfigPath(options.cwd, options.host);
 
   const configSection = renderDoctorConfigSection(
     globalPath,
@@ -989,6 +988,7 @@ export async function handleStatus(
   rest: string,
   options: CommandRuntime,
 ): Promise<void> {
+  options = withStatePathOptions(state, options);
   const current = ctx.model;
   const target = rest.trim();
   if (target) {
@@ -998,11 +998,7 @@ export async function handleStatus(
     // anything and simply leaves the target unresolved.
     let configured: BasaltServerConfig | undefined;
     try {
-      const config = loadConfig({
-        globalPath: options.globalPath,
-        projectPath: options.projectPath,
-        env: options.env,
-      });
+      const config = loadConfig(options);
       configured = config.servers.find((s) => s.name === target);
     } catch {
       // An unreadable config cannot confirm the name; report it as unknown.
@@ -1079,6 +1075,7 @@ export async function handleInfo(
   rawTarget: string,
   options: CommandRuntime,
 ): Promise<void> {
+  options = withStatePathOptions(state, options);
   const target = rawTarget.trim();
   if (!target) {
     // Non-interactive by design: never fall back to the picker here.
