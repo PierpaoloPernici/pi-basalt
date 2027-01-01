@@ -325,6 +325,8 @@ export interface ServerSyncResult {
   latencyMs: number;
   models: MappedBasaltModel[];
   skippedFailed: BasaltModelRow[];
+  /** Rows hidden from public model lists by includeUnloaded: false. */
+  hidden?: BasaltModelRow[];
   hasStarting: boolean;
   registeredCount: number;
   syncedAt: number;

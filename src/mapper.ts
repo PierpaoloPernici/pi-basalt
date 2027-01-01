@@ -615,10 +615,12 @@ export function mapBasaltModels(
 ): {
   mapped: MappedBasaltModel[];
   skippedFailed: BasaltModelRow[];
+  hidden?: BasaltModelRow[];
   hasStarting: boolean;
 } {
   const mapped: MappedBasaltModel[] = [];
   const skippedFailed: BasaltModelRow[] = [];
+  const hidden: BasaltModelRow[] = [];
 
   let hasStarting = false;
   for (const entry of rows) {
@@ -634,6 +636,7 @@ export function mapBasaltModels(
       continue;
     }
     if ((status === "unloaded" || normalized.asleep === true) && server.includeUnloaded === false) {
+      hidden.push(normalized);
       continue;
     }
     if (status === "starting") {
@@ -642,7 +645,12 @@ export function mapBasaltModels(
     mapped.push(buildMappedModel(normalized, server, host));
   }
 
-  return { mapped, skippedFailed, hasStarting };
+  return {
+    mapped,
+    skippedFailed,
+    ...(hidden.length > 0 ? { hidden } : {}),
+    hasStarting,
+  };
 }
 
 /**

@@ -16,6 +16,8 @@
 
 - **OMP startup and completion resilience**: invalid profile environment values now fall back safely, explicit config paths avoid unnecessary resolution, and command handlers preserve the active session cwd.
 - **OMP command propagation**: full refreshes and failed-model details now honor the resolved host and cwd options.
+- **Project config follows the session cwd**: when OMP reports a different session directory, project configuration and provider discovery are reloaded for that directory, including repeated changes and invalid-config warnings.
+- **OMP model names track hidden states**: with `includeUnloaded: false`, active model names now follow unloaded and asleep rows while list/status/info output, registered provider models, and the model cache continue to exclude those models.
 
 ## [0.8.0] - 2027-01-01
 
