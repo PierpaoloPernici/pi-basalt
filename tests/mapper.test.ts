@@ -875,6 +875,64 @@ describe("buildProviderConfig", () => {
     });
   });
 
+  it("maps per-level reasoning budgets to samplingParamsByThinkingLevel for OpenAI-compatible APIs", () => {
+    const row = { id: "m1", reasoning: { supported_efforts: ["high", "low"] } };
+    const byApi = (api?: BasaltServerConfig["api"]) =>
+      mapBasaltModel(row, {
+        ...baseServer,
+        ...(api ? { api } : {}),
+        modelOverrides: {
+          m1: { reasoningBudget: { low: 512, high: 8192 } },
+        },
+      })?.config;
+
+    const completions = byApi();
+    assert.deepEqual(completions?.samplingParamsByThinkingLevel, {
+      low: { reasoning_budget_tokens: 512 },
+      high: { reasoning_budget_tokens: 8192 },
+    });
+    const responses = byApi("openai-responses");
+    assert.deepEqual(responses?.samplingParamsByThinkingLevel, {
+      low: { reasoning_budget_tokens: 512 },
+      high: { reasoning_budget_tokens: 8192 },
+    });
+    // anthropic-messages already receives Pi's thinking.budget_tokens.
+    assert.equal(byApi("anthropic-messages")?.samplingParamsByThinkingLevel, undefined);
+
+    const nonReasoning = mapBasaltModel(row, {
+      ...baseServer,
+      modelOverrides: {
+        m1: { reasoning: false, reasoningBudget: { low: 512, high: 8192 } },
+      },
+    })?.config;
+    assert.equal(nonReasoning?.reasoning, false);
+    assert.equal(nonReasoning?.samplingParamsByThinkingLevel, undefined);
+  });
+
+  it("ignores invalid reasoning budget entries defensively", () => {
+    const mapped = mapBasaltModel(
+      { id: "m1", reasoning: { supported_efforts: ["high", "low"] } },
+      {
+        ...baseServer,
+        modelOverrides: {
+          m1: {
+            reasoningBudget: {
+              low: 512,
+              high: 0,
+              medium: -1,
+              xhigh: Number.NaN,
+              // @ts-expect-error testing defensive handling of an invalid level
+              off: 128,
+            },
+          },
+        },
+      },
+    );
+    assert.deepEqual(mapped?.config.samplingParamsByThinkingLevel, {
+      low: { reasoning_budget_tokens: 512 },
+    });
+  });
+
   it("adds session affinity compat per API protocol", () => {
     const byApi = (api?: BasaltServerConfig["api"]) => {
       const server: BasaltServerConfig = {

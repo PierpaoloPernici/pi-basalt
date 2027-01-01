@@ -42,7 +42,11 @@ Example global configuration with a local and a remote server:
       "timeoutMs": 8000,
       "modelOverrides": {
         "qwen3": {
-          "maxTokens": 32768
+          "maxTokens": 32768,
+          "reasoningBudget": {
+            "low": 512,
+            "high": 8192
+          }
         }
       }
     }
@@ -76,7 +80,7 @@ Per-server fields inside `servers[]`:
 | `timeoutMs` | `integer` | `5000` / `30000` / `15000` | Per-request timeout in milliseconds. When omitted, defaults to `5000` ms for discovery (`/v1/models`) and `/metrics`, `30000` ms for `/v1/load`, `/sleep` and `/wake`, and `15000` ms for `/v1/unload`. Setting `timeoutMs` overrides all per-request timeouts. |
 | `loadTimeoutMs` | `integer` | `300000` | Overall model load readiness deadline, in milliseconds. |
 | `loadOnSelect` | `string` | `"ask"` | Behavior when explicitly selecting an unloaded model: `ask`, `always`, or `lazy`. |
-| `modelOverrides` | `object` | — | Per-model overrides keyed by model ID (`maxTokens`, `contextWindow`, `reasoning`, `name`). |
+| `modelOverrides` | `object` | — | Per-model overrides keyed by model ID (`maxTokens`, `contextWindow`, `reasoning`, `name`, `reasoningBudget`). |
 
 ## API key handling
 
@@ -114,6 +118,7 @@ Omit `webUrl` when a single port serves everything; model controls then use `bas
 - **`maxTokens`** is derived from `contextWindow` and capped by `maxTokensCap` (default `32768`), or set by `modelOverrides`.
 - **Modalities (`text`, `img`, `vid`)** always include `text`. The `image` modality is added when reported by Basalt. A reported `video` modality always appears in `/basalt list`, and is added to Pi's `input` array only when `includeVideoModality: true`.
 - **Reasoning and `thinkingLevelMap`** use the model’s `supported_efforts`. Standard Pi levels (`minimal`, `low`, `medium`, `high`, `xhigh`, `max`) appear only when advertised. `off` is available on reasoning models when Basalt reports `none` (or `off`). If a model lists only custom reasoning efforts, Pi exposes the first one as `high`.
+- **Thinking budget (`reasoningBudget`)** — on reasoning models, `modelOverrides.<id>.reasoningBudget` maps Pi thinking levels (`minimal`, `low`, `medium`, `high`, `xhigh`, `max`) to positive token budgets, sent as Basalt's `reasoning_budget_tokens` on `openai-completions` and `openai-responses`. Levels not listed keep Basalt's server budget and answer room. On `anthropic-messages`, Pi already sends `thinking.budget_tokens` from its own thinking budgets; per-model `reasoningBudget` overrides are not applied there. `reasoning_wrap_up` is a response-only usage field and is not configurable.
 - **API protocols** default to `openai-completions`. Configure `openai-responses` or `anthropic-messages` per server.
 - **Session affinity** — Pi sends its stable session id to Basalt on inference requests (`x-session-affinity` on `openai-completions`/`anthropic-messages`, `session-id` on `openai-responses`), and Pi inference requests include `x-session-conversations: 1` unless overridden in `headers`. Basalt keeps each conversation on its own slot and preserves its KV prefix (useful with `--max-running` above 1); on models whose template pins a session date, this also keeps the date stable across midnight. The header only affects Pi inference requests, not discovery and management calls.
 - **Provider ID and display name in `/model`** use the configured server `name` directly as the provider ID (for example, `HOLODECK` becomes `[HOLODECK]`). Model names lead with the state icon/label and then a compact summary, for example `● Basalt · 256K · img · think`, `☾ asleep · Basalt · 256K · img · think`, or `○ unloaded · Basalt · 256K · img · think`; Pi's `/model` list orders ready models first, then loading/starting, asleep and unloaded. Set `modelOverrides.<id>.name` to override the display name.

@@ -120,6 +120,19 @@
         "name": {
           "type": "string",
           "description": "Override the model display name."
+        },
+        "reasoningBudget": {
+          "type": "object",
+          "description": "Per-thinking-level token budgets sent as reasoning_budget_tokens on openai-completions and openai-responses. Unlisted levels keep the server budget/answer room.",
+          "properties": {
+            "minimal": { "type": "integer", "minimum": 1 },
+            "low": { "type": "integer", "minimum": 1 },
+            "medium": { "type": "integer", "minimum": 1 },
+            "high": { "type": "integer", "minimum": 1 },
+            "xhigh": { "type": "integer", "minimum": 1 },
+            "max": { "type": "integer", "minimum": 1 }
+          },
+          "additionalProperties": false
         }
       },
       "additionalProperties": true

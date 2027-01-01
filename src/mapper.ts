@@ -1,7 +1,8 @@
-import { normalizeBaseUrl } from "./config.ts";
+import { REASONING_BUDGET_LEVELS, normalizeBaseUrl } from "./config.ts";
 import { normalizeSecrets, redactSecrets, sanitizeText } from "./sanitize.ts";
 import type {
   BasaltApiProtocol,
+  BasaltModelOverride,
   BasaltModelRow,
   BasaltServerConfig,
   MappedBasaltModel,
@@ -369,6 +370,34 @@ function buildModelCompat(
 }
 
 /**
+ * Per-level native Basalt thinking budgets. Pi 1.12 merges these into the
+ * request body as-is (`Object.assign(params, samplingParams)`) for
+ * `openai-completions` and `openai-responses`, so `reasoning_budget_tokens`
+ * reaches Basalt unfiltered. `anthropic-messages` already carries Pi's
+ * thinking budget in `thinking.budget_tokens`.
+ */
+function buildReasoningBudgets(
+  override: BasaltModelOverride | undefined,
+  api: BasaltApiProtocol,
+): PiProviderChatModelConfig["samplingParamsByThinkingLevel"] | undefined {
+  if (api !== "openai-completions" && api !== "openai-responses") {
+    return undefined;
+  }
+  const configured = override?.reasoningBudget;
+  if (!configured) return undefined;
+  const byLevel: Partial<
+    Record<(typeof REASONING_BUDGET_LEVELS)[number], Record<string, unknown>>
+  > = {};
+  for (const level of REASONING_BUDGET_LEVELS) {
+    const tokens = configured[level];
+    if (typeof tokens === "number" && Number.isSafeInteger(tokens) && tokens > 0) {
+      byLevel[level] = { reasoning_budget_tokens: tokens };
+    }
+  }
+  return Object.keys(byLevel).length > 0 ? byLevel : undefined;
+}
+
+/**
  * Builds the mapped display model from an already-normalized (and, when the
  * caller redacted secrets, already-redacted) row. Pure mapping only: no
  * status filtering, no normalization and no redaction happen here, so
@@ -412,6 +441,9 @@ function buildMappedModel(
 
   const api = server.api ?? DEFAULT_API_PROTOCOL;
   const compat = buildModelCompat(api);
+  const samplingParamsByThinkingLevel = reasoning
+    ? buildReasoningBudgets(override, api)
+    : undefined;
 
   const asleep = normalized.asleep === true;
   const config: PiProviderChatModelConfig = {
@@ -440,6 +472,9 @@ function buildMappedModel(
   }
   if (reasoning && thinkingLevelMap) {
     config.thinkingLevelMap = thinkingLevelMap;
+  }
+  if (samplingParamsByThinkingLevel) {
+    config.samplingParamsByThinkingLevel = samplingParamsByThinkingLevel;
   }
 
   return {

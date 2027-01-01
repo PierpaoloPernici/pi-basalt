@@ -18,9 +18,18 @@ import type {
   BasaltApiProtocol,
   BasaltConfigFile,
   BasaltServerConfig,
+  PiReasoningBudgetLevel,
 } from "./types.ts";
 
 export const DEFAULT_STARTUP_BUDGET_MS = 300;
+export const REASONING_BUDGET_LEVELS: readonly PiReasoningBudgetLevel[] = [
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+];
 const MAX_TIMEOUT_MS = 2_147_483_647;
 
 /**
@@ -580,6 +589,26 @@ export function readConfigFile(
           throw new Error(
             `Invalid Basalt config file (${filePath}): servers[${i}].modelOverrides.${modelId}.name must be a string`,
           );
+        }
+        if (override.reasoningBudget !== undefined) {
+          const budget = override.reasoningBudget;
+          if (typeof budget !== "object" || budget === null || Array.isArray(budget)) {
+            throw new Error(
+              `Invalid Basalt config file (${filePath}): servers[${i}].modelOverrides.${modelId}.reasoningBudget must be an object of thinking-level budgets`,
+            );
+          }
+          for (const [level, tokens] of Object.entries(budget as Record<string, unknown>)) {
+            if (!(REASONING_BUDGET_LEVELS as readonly string[]).includes(level)) {
+              throw new Error(
+                `Invalid Basalt config file (${filePath}): servers[${i}].modelOverrides.${modelId}.reasoningBudget has an unknown level (use minimal, low, medium, high, xhigh, max)`,
+              );
+            }
+            if (typeof tokens !== "number" || !Number.isSafeInteger(tokens) || tokens < 1) {
+              throw new Error(
+                `Invalid Basalt config file (${filePath}): servers[${i}].modelOverrides.${modelId}.reasoningBudget.${level} must be a positive integer`,
+              );
+            }
+          }
         }
       }
     }

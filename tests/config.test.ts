@@ -899,6 +899,13 @@ describe("readConfigFile validation", () => {
         { qwen: { contextWindow: -1 } },
         { qwen: { reasoning: "yes" } },
         { qwen: { name: 7 } },
+        { qwen: { reasoningBudget: 100 } },
+        { qwen: { reasoningBudget: ["high"] } },
+        { qwen: { reasoningBudget: { ultra: 100 } } },
+        { qwen: { reasoningBudget: { high: 0 } } },
+        { qwen: { reasoningBudget: { high: -5 } } },
+        { qwen: { reasoningBudget: { high: 1.5 } } },
+        { qwen: { reasoningBudget: { high: "100" } } },
       ]) {
         assert.throws(() => read({ modelOverrides }), /modelOverrides/);
       }
@@ -919,7 +926,13 @@ describe("readConfigFile validation", () => {
         loadOnSelect: "lazy",
         loadTimeoutMs: 180000,
         modelOverrides: {
-          "qwen-3": { maxTokens: 1000, contextWindow: 32_000, reasoning: true, name: "Qwen 3" },
+          "qwen-3": {
+            maxTokens: 1000,
+            contextWindow: 32_000,
+            reasoning: true,
+            name: "Qwen 3",
+            reasoningBudget: { low: 512, medium: 2048, high: 8192, xhigh: 16384, max: 32768, minimal: 256 },
+          },
         },
       };
       writeFileSync(globalPath, JSON.stringify({ servers: [server] }));
@@ -1244,13 +1257,19 @@ describe("basalt config JSON Schema", () => {
       ["ask", "always", "lazy"],
     );
 
-    const overrideFields = ["maxTokens", "contextWindow", "reasoning", "name"];
+    const overrideFields = ["maxTokens", "contextWindow", "reasoning", "name", "reasoningBudget"];
     const overrideProperties = Object.keys(schema.$defs.modelOverride.properties);
     for (const field of overrideFields) {
       assert.ok(
         overrideProperties.includes(field),
         `schema is missing modelOverrides.<id>.${field}`,
       );
+    }
+    const budgetProperties = Object.keys(
+      schema.$defs.modelOverride.properties.reasoningBudget.properties,
+    );
+    for (const level of ["minimal", "low", "medium", "high", "xhigh", "max"]) {
+      assert.ok(budgetProperties.includes(level), `schema is missing reasoningBudget.${level}`);
     }
 
     // Schema patterns must match the runtime checks for trimmed names and base URLs.

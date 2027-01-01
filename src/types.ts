@@ -121,11 +121,20 @@ export interface BasaltMetricsResponse {
   [key: string]: unknown;
 }
 
+export type PiReasoningBudgetLevel =
+  | "minimal"
+  | "low"
+  | "medium"
+  | "high"
+  | "xhigh"
+  | "max";
+
 export interface BasaltModelOverride {
   maxTokens?: number;
   contextWindow?: number;
   reasoning?: boolean;
   name?: string;
+  reasoningBudget?: Partial<Record<PiReasoningBudgetLevel, number>>;
 }
 
 export interface BasaltServerConfig {
@@ -183,6 +192,9 @@ export interface PiProviderChatModelConfig {
   headers?: Record<string, string>;
   compat?: Record<string, unknown>;
   thinkingLevelMap?: Partial<Record<PiThinkingLevel, string | null>>;
+  samplingParamsByThinkingLevel?: Partial<
+    Record<PiReasoningBudgetLevel, Record<string, unknown>>
+  >;
 }
 
 export interface PiProviderConfigInput {
