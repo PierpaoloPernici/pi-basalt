@@ -2,6 +2,7 @@ PLAN.md
 fix.md
 node_modules/
 .pi/basalt.json
+.omp/basalt.json
 .env
 .env.*
 dist/
