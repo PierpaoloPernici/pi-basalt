@@ -332,6 +332,42 @@ function normalizeModelRow(value: unknown): BasaltModelRow | null {
   return row;
 }
 
+/** Header pinning each conversation to one Basalt slot (user override wins). */
+const SESSION_CONVERSATIONS_HEADER = "x-session-conversations";
+
+function buildSessionHeaders(server: BasaltServerConfig): Record<string, string> {
+  const headers: Record<string, string> = { ...(server.headers ?? {}) };
+  const hasOverride = Object.keys(headers).some(
+    (key) => key.toLowerCase() === SESSION_CONVERSATIONS_HEADER,
+  );
+  if (!hasOverride) {
+    headers[SESSION_CONVERSATIONS_HEADER] = "1";
+  }
+  return headers;
+}
+
+/**
+ * Basalt session affinity: Pi sends the stable session id so Basalt keeps
+ * the conversation on its own slot and, on dialects that pin a session date,
+ * preserves the date. openai-responses already sends `session-id`
+ * by default; openai-completions and anthropic-messages need the compat flag.
+ */
+function buildModelCompat(
+  api: BasaltApiProtocol,
+): Record<string, unknown> | undefined {
+  if (api === "openai-completions") {
+    return {
+      supportsStore: false,
+      supportsDeveloperRole: true,
+      sendSessionAffinityHeaders: true,
+    };
+  }
+  if (api === "anthropic-messages") {
+    return { sendSessionAffinityHeaders: true };
+  }
+  return undefined;
+}
+
 /**
  * Builds the mapped display model from an already-normalized (and, when the
  * caller redacted secrets, already-redacted) row. Pure mapping only: no
@@ -375,10 +411,7 @@ function buildMappedModel(
       : thinkingLevelMap !== undefined;
 
   const api = server.api ?? DEFAULT_API_PROTOCOL;
-  const compat =
-    api === "openai-completions"
-      ? { supportsStore: false, supportsDeveloperRole: true }
-      : undefined;
+  const compat = buildModelCompat(api);
 
   const asleep = normalized.asleep === true;
   const config: PiProviderChatModelConfig = {
@@ -545,7 +578,7 @@ export function buildProviderConfig(
     baseUrl,
     apiKey: hasApiKey ? server.apiKey : "basalt",
     api,
-    headers: server.headers,
+    headers: buildSessionHeaders(server),
     authHeader: hasApiKey,
     models: orderedModels,
   };

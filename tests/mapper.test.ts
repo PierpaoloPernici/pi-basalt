@@ -239,6 +239,7 @@ describe("mapBasaltModel", () => {
     assert.deepEqual(mapped.config.compat, {
       supportsStore: false,
       supportsDeveloperRole: true,
+      sendSessionAffinityHeaders: true,
     });
   });
 
@@ -821,6 +822,7 @@ describe("buildProviderConfig", () => {
     assert.equal(completions.apiKey, "basalt");
     assert.equal(completions.authHeader, false);
     assert.equal(completions.models?.length, 1);
+    assert.deepEqual(completions.headers, { "x-session-conversations": "1" });
 
     const responses = buildProviderConfig(
       {
@@ -836,7 +838,10 @@ describe("buildProviderConfig", () => {
     assert.equal(responses.api, "openai-responses");
     assert.equal(responses.apiKey, "secret-key");
     assert.equal(responses.authHeader, true);
-    assert.deepEqual(responses.headers, { "X-Custom": "1" });
+    assert.deepEqual(responses.headers, {
+      "X-Custom": "1",
+      "x-session-conversations": "1",
+    });
 
     const anthropic = buildProviderConfig(
       {
@@ -851,5 +856,51 @@ describe("buildProviderConfig", () => {
     assert.equal(anthropic.api, "anthropic-messages");
     assert.equal(anthropic.apiKey, "basalt");
     assert.equal(anthropic.authHeader, false);
+    assert.deepEqual(anthropic.headers, { "x-session-conversations": "1" });
+  });
+
+  it("keeps an explicit x-session-conversations header override case-insensitively", () => {
+    const mapped = mapBasaltModels([{ id: "m1" }], baseServer).mapped;
+    const config = buildProviderConfig(
+      {
+        name: "s1",
+        baseUrl: "http://host:8080",
+        headers: { "X-Session-Conversations": "0", "X-Custom": "yes" },
+      },
+      mapped,
+    );
+    assert.deepEqual(config.headers, {
+      "X-Session-Conversations": "0",
+      "X-Custom": "yes",
+    });
+  });
+
+  it("adds session affinity compat per API protocol", () => {
+    const byApi = (api?: BasaltServerConfig["api"]) => {
+      const server: BasaltServerConfig = {
+        ...baseServer,
+        name: "s",
+        baseUrl: "http://host:8080",
+        ...(api ? { api } : {}),
+      };
+      const mapped = mapBasaltModels([{ id: "m1" }], server).mapped;
+      return buildProviderConfig(server, mapped).models?.[0]?.compat;
+    };
+
+    assert.deepEqual(byApi(), {
+      supportsStore: false,
+      supportsDeveloperRole: true,
+      sendSessionAffinityHeaders: true,
+    });
+    assert.deepEqual(byApi("openai-completions"), {
+      supportsStore: false,
+      supportsDeveloperRole: true,
+      sendSessionAffinityHeaders: true,
+    });
+    assert.deepEqual(byApi("anthropic-messages"), {
+      sendSessionAffinityHeaders: true,
+    });
+    // openai-responses already sends the session-id header by default.
+    assert.equal(byApi("openai-responses"), undefined);
   });
 });
