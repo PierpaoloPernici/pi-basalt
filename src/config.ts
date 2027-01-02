@@ -1,3 +1,4 @@
+import { BASALT_REASONING_BUDGET_LEVELS } from "basalt-typescript-sdk";
 import { exec, execSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
@@ -20,18 +21,9 @@ import type {
   BasaltServerConfig,
   HostKind,
   PiExtensionAPI,
-  PiReasoningBudgetLevel,
 } from "./types.ts";
 
 export const DEFAULT_STARTUP_BUDGET_MS = 300;
-export const REASONING_BUDGET_LEVELS: readonly PiReasoningBudgetLevel[] = [
-  "minimal",
-  "low",
-  "medium",
-  "high",
-  "xhigh",
-  "max",
-];
 const MAX_TIMEOUT_MS = 2_147_483_647;
 
 /**
@@ -713,7 +705,7 @@ export function readConfigFile(
             );
           }
           for (const [level, tokens] of Object.entries(budget as Record<string, unknown>)) {
-            if (!(REASONING_BUDGET_LEVELS as readonly string[]).includes(level)) {
+            if (!(BASALT_REASONING_BUDGET_LEVELS as readonly string[]).includes(level)) {
               throw new Error(
                 `Invalid Basalt config file (${filePath}): servers[${i}].modelOverrides.${modelId}.reasoningBudget has an unknown level (use minimal, low, medium, high, xhigh, max)`,
               );

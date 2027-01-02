@@ -70,6 +70,6 @@
     "pack:check": "node scripts/check-pack.mjs"
   },
   "dependencies": {
-    "basalt-typescript-sdk": "^0.1.2"
+    "basalt-typescript-sdk": "^0.1.3"
   }
 }

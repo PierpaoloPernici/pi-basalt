@@ -9,6 +9,7 @@
 - **Safer error and mutation handling**: errors map from the SDK taxonomy with opt-in sanitized/redacted `onErrorDetail` diagnostics; mutating requests that lose confirmation surface `outcome: "unknown"` with no automatic retries; incomplete discovery snapshots preserve unconfirmed previously known models while complete empty lists clear them.
 - **Async snapshot cache with stale-write protection**: disk caching uses the SDK's snapshot cache over an atomic private (`0700`/`0600`) filesystem store with an opaque hashed namespace. Provisional cache reads run asynchronously within `startupBudgetMs` and never overwrite fresher live discovery results.
 - **Progress messages during explicit loads**: explicit loads opt into sanitized SDK progress messages from `/health` and use `waitForModel` (with fallback to list polling when an adapter or alias requires it).
+- **Host request helpers from the SDK**: session affinity headers, per-level reasoning budgets, and OpenAI/Anthropic compatibility flags now come from `basalt-typescript-sdk` 0.1.3 instead of local copies in the mapper.
 
 ## [0.9.0] - 2027-01-01
 

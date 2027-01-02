@@ -1,4 +1,12 @@
-import { REASONING_BUDGET_LEVELS, normalizeBaseUrl } from "./config.ts";
+import {
+  BASALT_REASONING_BUDGET_LEVELS,
+  type BasaltReasoningBudgetLevel,
+  type BasaltReasoningBudgetMap,
+  providerCompat,
+  reasoningBudgetParams,
+  sessionAffinityHeaders,
+} from "basalt-typescript-sdk";
+import { normalizeBaseUrl } from "./config.ts";
 import { normalizeSecrets, redactSecrets, sanitizeText } from "./sanitize.ts";
 import type {
   BasaltApiProtocol,
@@ -322,78 +330,22 @@ function ensureBasaltModel(value: unknown): BasaltModel | null {
   return value as unknown as BasaltModel;
 }
 
-/** Header pinning each conversation to one Basalt slot (user override wins). */
-const SESSION_CONVERSATIONS_HEADER = "x-session-conversations";
-
-function buildSessionHeaders(server: BasaltServerConfig): Record<string, string> {
-  const headers: Record<string, string> = { ...(server.headers ?? {}) };
-  const hasOverride = Object.keys(headers).some(
-    (key) => key.toLowerCase() === SESSION_CONVERSATIONS_HEADER,
-  );
-  if (!hasOverride) {
-    headers[SESSION_CONVERSATIONS_HEADER] = "1";
-  }
-  return headers;
-}
-
-/** Compatibility fields recognized by omp's OpenAI-compatible request builder. */
-function buildOmpModelCompat(
-  api: BasaltApiProtocol,
-): Record<string, unknown> | undefined {
-  if (api === "openai-completions") {
-    return { supportsStore: false, supportsDeveloperRole: true };
-  }
-  return undefined;
-}
-
-/**
- * Basalt session affinity: Pi sends the stable session id so Basalt keeps
- * the conversation on its own slot and, on dialects that pin a session date,
- * preserves the date. openai-responses already sends `session-id`
- * by default; openai-completions and anthropic-messages need the compat flag.
- */
-function buildModelCompat(
-  api: BasaltApiProtocol,
-): Record<string, unknown> | undefined {
-  if (api === "openai-completions") {
-    return {
-      supportsStore: false,
-      supportsDeveloperRole: true,
-      sendSessionAffinityHeaders: true,
-    };
-  }
-  if (api === "anthropic-messages") {
-    return { sendSessionAffinityHeaders: true };
-  }
-  return undefined;
-}
-
-/**
- * Per-level native Basalt thinking budgets. Pi 1.12 merges these into the
- * request body as-is (`Object.assign(params, samplingParams)`) for
- * `openai-completions` and `openai-responses`, so `reasoning_budget_tokens`
- * reaches Basalt unfiltered. `anthropic-messages` already carries Pi's
- * thinking budget in `thinking.budget_tokens`.
- */
-function buildReasoningBudgets(
+/** Keep only valid positive integer budgets; config validation is the strict gate. */
+function sanitizeReasoningBudget(
   override: BasaltModelOverride | undefined,
-  api: BasaltApiProtocol,
-): PiProviderChatModelConfig["samplingParamsByThinkingLevel"] | undefined {
-  if (api !== "openai-completions" && api !== "openai-responses") {
-    return undefined;
-  }
+): BasaltReasoningBudgetMap | undefined {
   const configured = override?.reasoningBudget;
   if (!configured) return undefined;
-  const byLevel: Partial<
-    Record<(typeof REASONING_BUDGET_LEVELS)[number], Record<string, unknown>>
-  > = {};
-  for (const level of REASONING_BUDGET_LEVELS) {
+  const kept: Partial<Record<BasaltReasoningBudgetLevel, number>> = {};
+  let count = 0;
+  for (const level of BASALT_REASONING_BUDGET_LEVELS) {
     const tokens = configured[level];
     if (typeof tokens === "number" && Number.isSafeInteger(tokens) && tokens > 0) {
-      byLevel[level] = { reasoning_budget_tokens: tokens };
+      kept[level] = tokens;
+      count += 1;
     }
   }
-  return Object.keys(byLevel).length > 0 ? byLevel : undefined;
+  return count > 0 ? kept : undefined;
 }
 
 /**
@@ -450,9 +402,9 @@ function buildMappedModel(
         : ompThinking !== undefined;
 
   const api = server.api ?? DEFAULT_API_PROTOCOL;
-  const compat = host === "pi" ? buildModelCompat(api) : buildOmpModelCompat(api);
+  const compat = providerCompat(api, { sessionAffinity: host === "pi" });
   const samplingParamsByThinkingLevel = host === "pi" && reasoning
-    ? buildReasoningBudgets(override, api)
+    ? reasoningBudgetParams(sanitizeReasoningBudget(override), { protocol: api })
     : undefined;
 
   const asleep = options?.cached ? false : model.asleep === true;
@@ -675,7 +627,7 @@ export function buildProviderConfig(
     baseUrl,
     apiKey: hasApiKey ? server.apiKey : "basalt",
     api,
-    headers: buildSessionHeaders(server),
+    headers: { ...sessionAffinityHeaders(server.headers) },
     authHeader: hasApiKey,
     models: orderedModels,
   };
