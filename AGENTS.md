@@ -4,7 +4,7 @@ Project conventions and release rules for `pi-basalt`.
 
 ## Architecture & Runtime
 
-- **Zero external runtime dependencies**: use only Node built-ins (`node:fs`, `node:path`, `node:os`, `node:child_process`, native `fetch`, `AbortSignal.timeout`).
+- **Minimal runtime dependencies**: depend only on `basalt-typescript-sdk` (itself zero-dependency ESM) and Node built-ins (`node:fs`, `node:path`, `node:os`, `node:crypto`, `node:timers/promises`, native `fetch`, `AbortSignal.timeout`).
 - **Node native TypeScript + Pi `jiti` compatibility**:
   - Always include `.ts` extensions in relative imports (e.g. `import { foo } from "./types.ts"`).
   - Always use `import type` / `export type` for type-only imports and exports.
