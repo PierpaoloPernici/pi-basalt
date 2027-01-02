@@ -1,4 +1,4 @@
-import { BasaltClientError, fetchHealth, fetchMetrics } from "../client.ts";
+import { BasaltClientError, fetchHealth, fetchMetrics, fetchStatus } from "../client.ts";
 import {
   formatSafeBaseUrl,
   getGlobalConfigPath,
@@ -213,6 +213,12 @@ async function probeServerHealth(
 /** Short, secret-free description of a health probe failure. */
 function formatProbeErrorText(err: unknown): string {
   if (err instanceof BasaltClientError) {
+    if (err.sdkKind === "input") {
+      return "invalid configuration";
+    }
+    if (err.outcome === "unknown") {
+      return "outcome unknown";
+    }
     switch (err.code) {
       case "timeout":
         return "timeout";
@@ -234,74 +240,44 @@ function formatProbeErrorText(err: unknown): string {
 }
 
 /**
- * Tolerant view of a /health body: malformed or non-object payloads become
- * an empty object so callers can read optional fields without throwing.
+ * Extracts sanitized loaded model names from canonical `BasaltHealth.loadedModels`.
  */
-function asHealthResponse(value: unknown): BasaltHealthResponse {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? (value as BasaltHealthResponse)
-    : {};
-}
-
-/**
- * Extracts loaded model names from `loaded_models`: accepts plain strings and
- * objects with a non-empty string `id` or `name`. Invalid entries are
- * skipped, sanitized values are capped at ECHO_MAX_LENGTH.
- */
-function healthLoadedModelNames(value: unknown): string[] {
+function healthLoadedModelNames(value: readonly string[] | null): string[] {
   if (!Array.isArray(value)) return [];
   const names: string[] = [];
   for (const entry of value) {
-    let raw: unknown;
-    if (typeof entry === "string") {
-      raw = entry;
-    } else if (
-      typeof entry === "object" &&
-      entry !== null &&
-      !Array.isArray(entry)
-    ) {
-      const record = entry as Record<string, unknown>;
-      raw = typeof record.id === "string" && record.id.trim().length > 0
-        ? record.id
-        : typeof record.name === "string" && record.name.trim().length > 0
-          ? record.name
-          : undefined;
-    }
-    const name = sanitizeText(raw, ECHO_MAX_LENGTH);
+    const name = sanitizeText(entry, ECHO_MAX_LENGTH);
     if (name.length > 0) names.push(name);
   }
   return names;
 }
 
 /**
- * Compact start-up detail from the Basalt `startup` payload
- * ({ state, total, checked, failed }) or a plain string, sanitized and capped.
+ * Compact start-up detail from the canonical `BasaltStartup` payload,
+ * sanitized and capped.
  */
-function healthStartupDetail(value: unknown, status: string): string {
-  if (typeof value === "string") {
-    return sanitizeText(value, ECHO_MAX_LENGTH);
-  }
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    return "";
-  }
-  const record = value as Record<string, unknown>;
+function healthStartupDetail(
+  startup: BasaltHealthResponse["startup"],
+  status: string,
+): string {
+  if (!startup) return "";
   const parts: string[] = [];
-  const checked = typeof record.checked === "number" && Number.isFinite(record.checked)
-    ? Math.trunc(record.checked)
+  const checked = typeof startup.checked === "number" && Number.isFinite(startup.checked)
+    ? Math.trunc(startup.checked)
     : undefined;
-  const total = typeof record.total === "number" && Number.isFinite(record.total)
-    ? Math.trunc(record.total)
+  const total = typeof startup.total === "number" && Number.isFinite(startup.total)
+    ? Math.trunc(startup.total)
     : undefined;
   if (total !== undefined && total > 0 && checked !== undefined && checked >= 0) {
     parts.push(`checking ${Math.min(checked, total)}/${total}`);
   }
-  if (Array.isArray(record.failed) && record.failed.length > 0) {
-    parts.push(`${record.failed.length} failed`);
+  if (Array.isArray(startup.failed) && startup.failed.length > 0) {
+    parts.push(`${startup.failed.length} failed`);
   }
   if (parts.length > 0) {
     return sanitizeText(parts.join(" · "), ECHO_MAX_LENGTH);
   }
-  const state = sanitizeText(record.state, ECHO_MAX_LENGTH);
+  const state = sanitizeText(startup.state, ECHO_MAX_LENGTH);
   return state.length > 0 && state !== status ? state : "";
 }
 
@@ -317,12 +293,11 @@ function healthActivityDetail(health: BasaltHealthResponse, status: string): str
 }
 
 /**
- * True only while the /health `swap` field describes an in-progress swap
- * (Basalt reports { from, to, phase, elapsed_s, waiting }, with phase
- * "unloading" or "loading"); null, false and idle/static values are ignored.
+ * True only while the canonical `BasaltSwap` object describes an in-progress
+ * swap; null and idle/static phases are ignored.
  */
-function healthSwapInProgress(value: unknown): boolean {
-  if (value === true) return true;
+function healthSwapInProgress(swap: BasaltHealthResponse["swap"]): boolean {
+  if (!swap) return false;
   const idlePhases = new Set([
     "idle",
     "none",
@@ -333,21 +308,11 @@ function healthSwapInProgress(value: unknown): boolean {
     "false",
     "0",
   ]);
-  if (typeof value === "string") {
-    const phase = value.trim().toLowerCase();
-    return phase.length > 0 && !idlePhases.has(phase);
-  }
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    return false;
-  }
-  const record = value as Record<string, unknown>;
-  if (record.active === false) return false;
-  if (record.active === true) return true;
-  const phase = typeof record.phase === "string"
-    ? record.phase.trim().toLowerCase()
+  const phase = typeof swap.phase === "string"
+    ? swap.phase.trim().toLowerCase()
     : "";
   if (phase.length > 0) return !idlePhases.has(phase);
-  return typeof record.to === "string" && record.to.trim().length > 0;
+  return typeof swap.to === "string" && swap.to.trim().length > 0;
 }
 
 interface HealthSummary {
@@ -363,7 +328,7 @@ function summarizeHealth(health: BasaltHealthResponse): HealthSummary {
   const status = sanitizeText(health.status, ECHO_MAX_LENGTH);
   return {
     status,
-    loadedModels: healthLoadedModelNames(health.loaded_models),
+    loadedModels: healthLoadedModelNames(health.loadedModels),
     paused: health.paused === true,
     swapping: healthSwapInProgress(health.swap),
     detail: healthActivityDetail(health, status),
@@ -374,7 +339,7 @@ function formatPingLine(
   server: BasaltServerConfig,
   probe: HealthProbeResult,
 ): string {
-  const health = asHealthResponse(probe.health);
+  const health = probe.health;
   const summary = summarizeHealth(health);
   const parts: string[] = [];
   // A successful probe is "ok" unless the server reports a different status.
@@ -674,7 +639,7 @@ function renderDoctorServerEntry(
         doctorServerRow("Health", `✕ ${formatProbeErrorText(probe.error)}`),
       );
     } else {
-      const health = asHealthResponse(probe.health);
+      const health = probe.health;
       const summary = summarizeHealth(health);
       // ok/loading/starting are healthy states; anything else fails.
       const healthy = summary.status.length === 0 ||
@@ -934,20 +899,32 @@ async function collectServerStatusExtras(
   }
 
   await mapWithConcurrency(servers, METRICS_CONCURRENCY, async (server) => {
-    try {
-      const metrics = await fetchMetrics(server, {
-        env: options.env,
-        fetchImpl: options.fetchImpl,
-        // Cap the request timeout: discovery timeouts must not stall status.
-        timeoutMs: Math.min(server.timeoutMs ?? 5000, METRICS_TIMEOUT_CAP_MS),
-        ...(options.signal ? { signal: options.signal } : {}),
+    const requestOptions = {
+      env: options.env,
+      fetchImpl: options.fetchImpl,
+      // Cap the request timeout: discovery timeouts must not stall status.
+      timeoutMs: Math.min(server.timeoutMs ?? 5000, METRICS_TIMEOUT_CAP_MS),
+      ...(options.signal ? { signal: options.signal } : {}),
+    };
+    const [metricsResult, statusResult] = await Promise.allSettled([
+      fetchMetrics(server, requestOptions),
+      fetchStatus(server, requestOptions),
+    ]);
+    if (options.signal?.aborted) return;
+    if (metricsResult.status === "fulfilled") {
+      extras.set(server.name, {
+        metrics: metricsResult.value,
+        ...(statusResult.status === "fulfilled" ? { status: statusResult.value } : {}),
       });
-      extras.set(server.name, { metrics });
-    } catch (err) {
-      // An abort during the requests is cancelled work, not a VRAM failure:
-      // do not record an error entry for it.
-      if (options.signal?.aborted) return;
-      extras.set(server.name, { metricsError: formatProbeErrorText(err) });
+    } else if (statusResult.status === "fulfilled") {
+      extras.set(server.name, {
+        status: statusResult.value,
+        metricsError: formatProbeErrorText(metricsResult.reason),
+      });
+    } else {
+      extras.set(server.name, {
+        metricsError: formatProbeErrorText(metricsResult.reason),
+      });
     }
   });
   if (options.signal?.aborted) {

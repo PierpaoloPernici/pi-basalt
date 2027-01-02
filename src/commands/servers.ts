@@ -119,7 +119,7 @@ export async function handleAdd(
     // Health endpoint check is best-effort before API key prompt.
   }
 
-  const keyPrompt = health?.api_key === true
+  const keyPrompt = health?.apiKey === true
     ? "API key (required by server; literal, $ENV_VAR, or !command)"
     : "API key (optional; literal, $ENV_VAR, or !command)";
   const rawApiKey = await ctx.ui.input(keyPrompt, "");

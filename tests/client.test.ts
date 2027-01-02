@@ -4,18 +4,23 @@ import { createServer, type Server } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
+import { BasaltError, type BasaltErrorDetailEvent } from "basalt-typescript-sdk";
 import {
   BasaltClientError,
+  adaptBasaltError,
   answerNow,
   buildAuthHeaders,
+  createServerBasaltClient,
   fetchHealth,
   fetchMetrics,
   fetchModels,
+  fetchStatus,
   loadModel,
   sleepModel,
   unloadModel,
   wakeModel,
 } from "../src/client.ts";
+import { formatClientError } from "../src/commands/shared.ts";
 import type { BasaltServerConfig } from "../src/types.ts";
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -66,20 +71,25 @@ describe("fetchHealth", () => {
     let calledUrl = "";
     const fetchImpl: typeof fetch = async (input) => {
       calledUrl = String(input);
-      return jsonResponse({ status: "ok", loaded: true, model: "llama-3" });
+      return jsonResponse({ status: "ok", service: "basalt", loaded: true, model: "llama-3" });
     };
 
     const result = await fetchHealth("https://gpu.example.com/basalt/v1/", {
       fetchImpl,
     });
     assert.equal(calledUrl, "https://gpu.example.com/basalt/health");
-    assert.deepEqual(result, { status: "ok", loaded: true, model: "llama-3" });
+    assert.equal(result.status, "ok");
+    assert.equal(result.service, "basalt");
+    assert.equal(result.httpStatus, 200);
+    assert.equal(result.loaded, true);
+    assert.equal(result.model, "llama-3");
   });
 
   it("accepts 503 loading and starting health payloads", async () => {
     const loading = await fetchHealth("http://localhost:8080", {
       fetchImpl: async () => jsonResponse({
         status: "loading",
+        service: "basalt",
         loading: true,
         percent: 42,
         progress: 0.42,
@@ -87,6 +97,8 @@ describe("fetchHealth", () => {
       }, 503),
     });
     assert.equal(loading.status, "loading");
+    assert.equal(loading.service, "basalt");
+    assert.equal(loading.httpStatus, 503);
     assert.equal(loading.progress, 0.42);
     assert.equal(loading.message, "loading the model's weights");
 
@@ -94,6 +106,8 @@ describe("fetchHealth", () => {
       fetchImpl: async () => jsonResponse({ status: "starting", service: "basalt" }, 503),
     });
     assert.equal(starting.status, "starting");
+    assert.equal(starting.service, "basalt");
+    assert.equal(starting.httpStatus, 503);
   });
 
   it("throws BasaltClientError(http) on non-2xx responses", async () => {
@@ -137,35 +151,49 @@ describe("fetchHealth", () => {
     );
   });
 
-  it("throws BasaltClientError(timeout) on TimeoutError or AbortError", async () => {
-    const timeoutErr = new DOMException("timed out", "TimeoutError");
+  it("throws BasaltClientError(timeout) on real deadline or caller abort", async () => {
+    const stallingFetch: typeof fetch = async (_input, init) => {
+      await new Promise<void>((resolve, reject) => {
+        if (init?.signal?.aborted) {
+          reject(init.signal.reason);
+          return;
+        }
+        const timer = setTimeout(resolve, 5_000);
+        init?.signal?.addEventListener("abort", () => {
+          clearTimeout(timer);
+          reject(init.signal?.reason);
+        }, { once: true });
+      });
+      return jsonResponse({ status: "ok", service: "basalt" });
+    };
+
     await assert.rejects(
       () =>
         fetchHealth("http://localhost:8080", {
-          timeoutMs: 100,
-          fetchImpl: async () => {
-            throw timeoutErr;
-          },
+          timeoutMs: 25,
+          fetchImpl: stallingFetch,
         }),
       (err: unknown) => {
         assert.ok(err instanceof BasaltClientError);
         assert.equal(err.code, "timeout");
+        assert.equal(err.sdkKind, "timeout");
         return true;
       },
     );
 
-    const abortErr = new DOMException("aborted", "AbortError");
+    const controller = new AbortController();
+    const pending = fetchHealth("http://localhost:8080", {
+      timeoutMs: 5_000,
+      signal: controller.signal,
+      fetchImpl: stallingFetch,
+    });
+    setTimeout(() => controller.abort(), 15);
     await assert.rejects(
-      () =>
-        fetchHealth("http://localhost:8080", {
-          timeoutMs: 100,
-          fetchImpl: async () => {
-            throw abortErr;
-          },
-        }),
+      () => pending,
       (err: unknown) => {
         assert.ok(err instanceof BasaltClientError);
         assert.equal(err.code, "timeout");
+        assert.equal(err.sdkKind, "aborted");
         return true;
       },
     );
@@ -188,29 +216,52 @@ describe("fetchHealth", () => {
   });
 
   it("classifies timeout errors raised while reading the body as timeout", async () => {
-    const makeResponse = (error: DOMException): Response =>
+    const makeStallingBodyResponse = (signal: AbortSignal | null | undefined): Response =>
       ({
         ok: true,
         status: 200,
-        text: async () => {
-          throw error;
-        },
+        headers: new Headers({ "Content-Type": "application/json" }),
+        body: new ReadableStream<Uint8Array>({
+          start(controller) {
+            signal?.addEventListener("abort", () => {
+              controller.error(signal.reason);
+            }, { once: true });
+          },
+        }),
       }) as unknown as Response;
 
-    for (const name of ["TimeoutError", "AbortError"]) {
-      await assert.rejects(
-        () =>
-          fetchHealth("http://localhost:8080", {
-            timeoutMs: 100,
-            fetchImpl: async () => makeResponse(new DOMException("timed out", name)),
-          }),
-        (err: unknown) => {
-          assert.ok(err instanceof BasaltClientError);
-          assert.equal(err.code, "timeout");
-          return true;
-        },
-      );
-    }
+    await assert.rejects(
+      () =>
+        fetchHealth("http://localhost:8080", {
+          timeoutMs: 25,
+          fetchImpl: async (_input, init) => makeStallingBodyResponse(init?.signal),
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof BasaltClientError);
+        assert.equal(err.code, "timeout");
+        assert.equal(err.sdkKind, "timeout");
+        return true;
+      },
+    );
+
+    const controller = new AbortController();
+    const pending = fetchHealth("http://localhost:8080", {
+      timeoutMs: 5_000,
+      signal: controller.signal,
+      fetchImpl: async (_input, init) => {
+        setTimeout(() => controller.abort(), 15);
+        return makeStallingBodyResponse(init?.signal);
+      },
+    });
+    await assert.rejects(
+      () => pending,
+      (err: unknown) => {
+        assert.ok(err instanceof BasaltClientError);
+        assert.equal(err.code, "timeout");
+        assert.equal(err.sdkKind, "aborted");
+        return true;
+      },
+    );
   });
 
   it("rejects oversized response bodies with invalid_response", async () => {
@@ -308,15 +359,43 @@ describe("signal option", () => {
     const seenSignals: (AbortSignal | undefined)[] = [];
     const fetchImpl: typeof fetch = async (_input, init) => {
       seenSignals.push(init?.signal ?? undefined);
-      return jsonResponse({ status: "ok", data: [], loaded: true, unloaded: true });
+      return jsonResponse({ status: "ok", service: "basalt", data: [], loaded: true, unloaded: true });
     };
 
-    await fetchHealth("http://localhost:8080", { fetchImpl, signal: controller.signal });
+    // fetchHealth uses the SDK transport, which detaches its internal signal
+    // listener in `finally` once the request completes; verify abort propagation
+    // while the request is in flight, and verify the remaining helpers still
+    // share the caller signal directly.
+    const inFlightController = new AbortController();
+    let inFlightSignal: AbortSignal | undefined;
+    let inFlightAborted = false;
+    await assert.rejects(
+      () =>
+        fetchHealth("http://localhost:8080", {
+          signal: inFlightController.signal,
+          fetchImpl: async (_input, init) => {
+            inFlightSignal = init?.signal ?? undefined;
+            assert.ok(inFlightSignal);
+            assert.equal(inFlightSignal.aborted, false);
+            inFlightController.abort();
+            inFlightAborted = inFlightSignal.aborted;
+            return jsonResponse({ status: "ok", service: "basalt" });
+          },
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof BasaltClientError);
+        assert.equal(err.code, "timeout");
+        assert.equal(err.sdkKind, "aborted");
+        return true;
+      },
+    );
+    assert.equal(inFlightAborted, true);
+
     await fetchModels(server, { env, fetchImpl, signal: controller.signal });
     await loadModel(server, "m", { env, fetchImpl, signal: controller.signal });
     await unloadModel(server, "m", { env, fetchImpl, signal: controller.signal });
 
-    assert.equal(seenSignals.length, 4);
+    assert.equal(seenSignals.length, 3);
     // The caller signal is combined with the timeout signal, so the request
     // signal aborts when the caller signal does.
     for (const signal of seenSignals) {
@@ -460,7 +539,7 @@ describe("redirect hardening", () => {
           }),
         (err: unknown) => {
           assert.ok(err instanceof BasaltClientError);
-          assert.equal(err.code, "network");
+          assert.equal(err.code, "http");
           return true;
         },
       );
@@ -686,16 +765,30 @@ describe("fetchMetrics", () => {
     let seenUrl = "";
     let seenMethod = "";
     const payload = {
-      vram: { total: 24576 },
-      machine: {
-        gpu: {
-          name: "RTX 4090",
-          used_mib: 1024,
-          total_mib: 24576,
-          util_pct: 35,
-          temp_c: 61,
-          power_w: 120.5,
+      engine: {
+        model: "qwen-3",
+        vram_free_mib: 12000,
+        vram_elastic: true,
+        vram: {
+          reserve_mib: 512,
+          vram_free_mib: 12000,
+          expert_slots: 16,
+          expert_cache_mib: 8192,
+          expert_cache_full_mib: 16384,
         },
+      },
+      hardware: {
+        gpus: [
+          {
+            index: 0,
+            name: "RTX 4090",
+            mem_used: 1024 * 1024 * 1024,
+            mem_total: 24 * 1024 * 1024 * 1024,
+            util: 35,
+            temp: 61,
+            power: 120.5,
+          },
+        ],
       },
     };
 
@@ -711,15 +804,21 @@ describe("fetchMetrics", () => {
     // normalizeBaseUrl strips the trailing /v1 segment, as for other endpoints.
     assert.equal(seenUrl, "https://gpu.example.com/proxy/metrics");
     assert.equal(seenMethod, "GET");
-    assert.deepEqual(result, payload);
-    assert.equal(result.machine?.gpu?.name, "RTX 4090");
+    assert.equal(result.hardware?.gpus.length, 1);
+    assert.equal(result.hardware?.gpus[0]?.name, "RTX 4090");
+    assert.equal(result.hardware?.gpus[0]?.utilizationPercent, 35);
+    assert.equal(result.hardware?.gpus[0]?.temperatureCelsius, 61);
+    assert.equal(result.hardware?.gpus[0]?.powerWatts, 120.5);
+    assert.equal(result.engine?.vram?.reserveMib, 512);
+    assert.equal(result.engine?.vram?.freeMib, 12000);
+    assert.equal(result.engine?.vramElastic, true);
   });
 
   it("requests per-model metrics with an encoded model query parameter", async () => {
     const seenUrls: string[] = [];
     const fetchImpl: typeof fetch = async (input) => {
       seenUrls.push(String(input));
-      return jsonResponse({});
+      return jsonResponse({ engine: { model: "qwen/40b" } });
     };
 
     await fetchMetrics(server, {
@@ -746,12 +845,12 @@ describe("fetchMetrics", () => {
       env: { TEST_API_KEY: "secret-abc" },
       fetchImpl: async (_input, init) => {
         seenHeaders = new Headers(init?.headers);
-        return jsonResponse({});
+        return jsonResponse({ engine: { model: "qwen-3" } });
       },
     });
 
     assert.equal(seenHeaders.get("authorization"), "Bearer secret-abc");
-    assert.equal(seenHeaders.get("accept"), null);
+    assert.equal(seenHeaders.get("accept"), "application/json");
   });
 
   it("throws BasaltClientError(auth) on 401 without leaking the API key", async () => {
@@ -773,18 +872,27 @@ describe("fetchMetrics", () => {
     );
   });
 
-  it("throws BasaltClientError(timeout) on TimeoutError", async () => {
+  it("throws BasaltClientError(timeout) when request deadline elapses", async () => {
     await assert.rejects(
       () =>
         fetchMetrics(server, {
           env: {},
-          fetchImpl: async () => {
-            throw new DOMException("timed out", "TimeoutError");
+          timeoutMs: 25,
+          fetchImpl: async (_input, init) => {
+            await new Promise<void>((resolve, reject) => {
+              const timer = setTimeout(resolve, 5_000);
+              init?.signal?.addEventListener("abort", () => {
+                clearTimeout(timer);
+                reject(init.signal?.reason);
+              }, { once: true });
+            });
+            return jsonResponse({ engine: { model: "qwen-3" } });
           },
         }),
       (err: unknown) => {
         assert.ok(err instanceof BasaltClientError);
         assert.equal(err.code, "timeout");
+        assert.equal(err.sdkKind, "timeout");
         return true;
       },
     );
@@ -1440,5 +1548,268 @@ describe("HTTP error detail extraction", () => {
         return true;
       },
     );
+  });
+});
+
+
+describe("createServerBasaltClient", () => {
+  it("gives explicit Authorization header precedence over apiKey", async () => {
+    let seenHeaders = new Headers();
+    const { client } = await createServerBasaltClient(
+      {
+        name: "gpu",
+        baseUrl: "https://gpu.example.com/v1",
+        apiKey: "ignored-key",
+        headers: {
+          Authorization: "Bearer explicit-token",
+          "X-Trace": "t-1",
+        },
+      },
+      {
+        env: {},
+        fetchImpl: async (_input, init) => {
+          seenHeaders = new Headers(init?.headers);
+          return jsonResponse({ service: "basalt" });
+        },
+      },
+    );
+
+    await client.status();
+    assert.equal(seenHeaders.get("authorization"), "Bearer explicit-token");
+    assert.equal(seenHeaders.get("x-trace"), "t-1");
+  });
+
+  it("passes explicit webAuth/webHeaders for cross-origin webUrl and omits duplicates for same-origin", async () => {
+    const seen: Array<{ url: string; auth: string | null; trace: string | null }> = [];
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const headers = new Headers(init?.headers);
+      seen.push({
+        url: String(input),
+        auth: headers.get("authorization"),
+        trace: headers.get("x-trace"),
+      });
+      return jsonResponse({
+        status: String(input).endsWith("/unload") ? "unloaded" : "ok",
+        service: "basalt",
+        loaded: false,
+      });
+    };
+
+    const cross = await createServerBasaltClient(
+      {
+        name: "gpu",
+        baseUrl: "https://api.example.com/v1",
+        webUrl: "https://web.example.com",
+        apiKey: "shared-key",
+        headers: { "X-Trace": "cross" },
+      },
+      { env: {}, fetchImpl },
+    );
+    await cross.client.status();
+    await cross.client.unload({ model: "m" });
+
+    const same = await createServerBasaltClient(
+      {
+        name: "gpu",
+        baseUrl: "https://same.example.com/api/v1",
+        webUrl: "https://same.example.com/web",
+        apiKey: "same-key",
+        headers: { "X-Trace": "same" },
+      },
+      { env: {}, fetchImpl },
+    );
+    await same.client.status();
+    await same.client.unload({ model: "m" });
+
+    assert.deepEqual(seen, [
+      { url: "https://api.example.com/v1/status", auth: "Bearer shared-key", trace: "cross" },
+      { url: "https://web.example.com/v1/unload", auth: "Bearer shared-key", trace: "cross" },
+      { url: "https://same.example.com/api/v1/status", auth: "Bearer same-key", trace: "same" },
+      { url: "https://same.example.com/web/v1/unload", auth: "Bearer same-key", trace: "same" },
+    ]);
+  });
+
+  it("adapts invalid SDK input into BasaltClientError(invalid_response) with sdkKind input", async () => {
+    await assert.rejects(
+      () =>
+        createServerBasaltClient(
+          {
+            name: "gpu",
+            baseUrl: "https://gpu.example.com",
+            apiKey: "bad token with spaces",
+          },
+          { env: {}, fetchImpl: async () => jsonResponse({ status: "ok", service: "basalt" }) },
+        ),
+      (err: unknown) => {
+        assert.ok(err instanceof BasaltClientError);
+        assert.equal(err.code, "invalid_response");
+        assert.equal(err.sdkKind, "input");
+        return true;
+      },
+    );
+
+    await assert.rejects(
+      () =>
+        createServerBasaltClient(
+          {
+            name: "gpu",
+            baseUrl: "https://gpu.example.com",
+            headers: { host: "evil.example.com" },
+          },
+          { env: {}, fetchImpl: async () => jsonResponse({ status: "ok", service: "basalt" }) },
+        ),
+      (err: unknown) => {
+        assert.ok(err instanceof BasaltClientError);
+        assert.equal(err.code, "invalid_response");
+        assert.equal(err.sdkKind, "input");
+        return true;
+      },
+    );
+  });
+});
+
+describe("onErrorDetail", () => {
+  it("populates sanitized & redacted detail on fetchHealth, fetchMetrics and fetchStatus without crashing on callback errors", async () => {
+    const events: BasaltErrorDetailEvent[] = [];
+    const secret = "sk-on-error-detail-secret";
+    const errorFetch: typeof fetch = async () =>
+      jsonResponse({ error: { message: `denied for ${secret}` } }, 500);
+
+    await assert.rejects(
+      () =>
+        fetchHealth("http://localhost:8080", {
+          fetchImpl: errorFetch,
+          onErrorDetail: (event) => {
+            events.push(event);
+            throw new Error("callback boom");
+          },
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof BasaltClientError);
+        assert.equal(err.code, "http");
+        assert.equal(err.status, 500);
+        assert.match(err.detail ?? "", /denied for/);
+        return true;
+      },
+    );
+
+    for (const fn of [fetchMetrics, fetchStatus]) {
+      await assert.rejects(
+        () =>
+          fn(
+            { name: "gpu", baseUrl: "https://gpu.example.com", apiKey: secret },
+            {
+              env: {},
+              fetchImpl: errorFetch,
+              onErrorDetail: (event) => {
+                events.push(event);
+                throw new Error("callback boom");
+              },
+            },
+          ),
+        (err: unknown) => {
+          assert.ok(err instanceof BasaltClientError);
+          assert.equal(err.code, "http");
+          assert.equal(err.status, 500);
+          assert.equal((err.detail ?? "").includes(secret), false);
+          assert.match(err.detail ?? "", /\[REDACTED\]/);
+          return true;
+        },
+      );
+    }
+
+    assert.deepEqual(
+      events.map((event) => event.operation),
+      ["health", "metrics", "v1Status"],
+    );
+    assert.equal(events[1]?.detail.includes(secret), false);
+    assert.equal(events[2]?.detail.includes(secret), false);
+  });
+});
+
+describe("fetchStatus", () => {
+  it("fetches /v1/status and normalizes vram and machine.gpu", async () => {
+    let seenUrl = "";
+    let seenAuth: string | null = null;
+
+    const status = await fetchStatus(
+      {
+        name: "gpu",
+        baseUrl: "https://gpu.example.com/proxy/v1/",
+        apiKey: "$STATUS_KEY",
+      },
+      {
+        env: { STATUS_KEY: "status-tok" },
+        fetchImpl: async (input, init) => {
+          seenUrl = String(input);
+          seenAuth = new Headers(init?.headers).get("authorization");
+          return jsonResponse({
+            service: "basalt",
+            model: "qwen-3",
+            loaded: true,
+            vram: {
+              elastic: true,
+              pending: { reserve_mib: 1024 },
+              applied: { reserve_mib: 512, at: 1700000000 },
+            },
+            machine: {
+              at: 1700000001,
+              gpu: {
+                name: "RTX 4090",
+                used_mib: 4096,
+                total_mib: 24576,
+                util_pct: 48,
+                temp_c: 64,
+                power_w: 210.5,
+              },
+            },
+          });
+        },
+      },
+    );
+
+    assert.equal(seenUrl, "https://gpu.example.com/proxy/v1/status");
+    assert.equal(seenAuth, "Bearer status-tok");
+    assert.equal(status.service, "basalt");
+    assert.equal(status.model, "qwen-3");
+    assert.deepEqual(status.vram, {
+      elastic: true,
+      pendingReserveMib: 1024,
+      appliedReserveMib: 512,
+      appliedAt: 1700000000,
+    });
+    assert.deepEqual(status.machine?.gpu, {
+      name: "RTX 4090",
+      usedMib: 4096,
+      totalMib: 24576,
+      utilizationPercent: 48,
+      temperatureCelsius: 64,
+      powerWatts: 210.5,
+    });
+  });
+});
+
+describe("adaptBasaltError outcome unknown", () => {
+  it("preserves outcome unknown and appends guidance in formatClientError", () => {
+    const sdkErr = new BasaltError({
+      kind: "http",
+      operation: "loadModel",
+      surface: "web",
+      status: 502,
+      outcome: "unknown",
+    });
+
+    const adapted = adaptBasaltError(sdkErr, [], "gateway reset");
+    assert.ok(adapted instanceof BasaltClientError);
+    assert.equal(adapted.code, "http");
+    assert.equal(adapted.status, 502);
+    assert.equal(adapted.sdkKind, "http");
+    assert.equal(adapted.outcome, "unknown");
+    assert.equal(adapted.detail, "gateway reset");
+
+    const formatted = formatClientError(adapted, {});
+    assert.match(formatted, /Basalt server returned HTTP 502: gateway reset/);
+    assert.match(formatted, /outcome unknown/);
+    assert.match(formatted, /check status before retrying/);
   });
 });

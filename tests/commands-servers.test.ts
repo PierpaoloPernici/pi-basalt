@@ -1162,6 +1162,7 @@ describe("PI_CODING_AGENT_DIR propagation in add, edit, and remove", () => {
         projectPath,
         env: injectedEnv,
         fetchImpl: async () => jsonResponse({
+          service: "basalt",
           status: "ok",
           api_key: false,
           data: [{ id: "qwen", status: { value: "loaded" }, context_length: 32768 }],
@@ -1242,6 +1243,7 @@ describe("PI_CODING_AGENT_DIR propagation in add, edit, and remove", () => {
         projectPath,
         env: { PI_CODING_AGENT_DIR: agentDir },
         fetchImpl: async () => jsonResponse({
+          service: "basalt",
           status: "ok",
           data: [{ id: "qwen", status: { value: "loaded" }, context_length: 32768 }],
         }),

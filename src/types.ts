@@ -1,4 +1,11 @@
+import type {
+  BasaltHealth,
+  BasaltMetrics,
+  BasaltStatus,
+} from "basalt-typescript-sdk";
 import type { BasaltClientErrorCode } from "./client.ts";
+
+export type { BasaltHealth, BasaltMetrics, BasaltStatus };
 
 export type BasaltApiProtocol =
   | "openai-completions"
@@ -44,82 +51,9 @@ export interface BasaltModelsResponse {
   models?: BasaltModelRow[];
 }
 
-export interface BasaltHealthResponse {
-  status?: string;
-  model?: string;
-  max_context?: number;
-  images?: boolean;
-  api_key?: boolean;
-  loaded?: boolean;
-  loading?: boolean;
-  percent?: number | null;
-  progress?: number | null;
-  message?: string | null;
-  /** True while the server is paused (POST /pause). */
-  paused?: boolean;
-  /** Loaded model names when the server allows several loaded models at once. */
-  loaded_models?: unknown;
-  /** Start-up registration progress: { state, total, checked, failed }. */
-  startup?: unknown;
-  /** Active swap description while one is in progress, absent or null otherwise. */
-  swap?: unknown;
-}
+export type BasaltHealthResponse = BasaltHealth;
 
-export interface BasaltMetricsResponse {
-  vram?: Record<string, unknown>;
-  /** Live model activity, including tok_s, prefill rate and slot counts. */
-  live?: {
-    state?: string | null;
-    tok_s?: number | null;
-    prefill_tok_s_mean?: number | null;
-    queued?: number | null;
-    slots?: {
-      total?: number | null;
-      active?: number | null;
-      queue_depth?: number | null;
-    } | null;
-    [key: string]: unknown;
-  } | null;
-  machine?: {
-    gpu?: {
-      name?: string | null;
-      used_mib?: number | null;
-      total_mib?: number | null;
-      util_pct?: number | null;
-      temp_c?: number | null;
-      power_w?: number | null;
-    } | null;
-  } | null;
-  /** Console snapshot hardware block: GPU readings in bytes and percent. */
-  hardware?: {
-    gpus?: Array<{
-      index?: number | null;
-      util?: number | null;
-      mem_used?: number | null;
-      mem_total?: number | null;
-      temp?: number | null;
-      power?: number | null;
-    }> | null;
-    /** Host RAM readings and breakdown in bytes. */
-    ram_used?: number | null;
-    ram_total?: number | null;
-    ram_parts?: {
-      experts?: number | null;
-      page_cache?: number | null;
-      other?: number | null;
-    } | null;
-    [key: string]: unknown;
-  } | null;
-  /** Engine facts, including VRAM reserve/free figures in MiB when reported. */
-  engine?: {
-    vram_free_mib?: number | null;
-    vram_elastic?: boolean | null;
-    ram_experts_mib?: number | null;
-    resident_budget_requested_bytes?: number | null;
-    [key: string]: unknown;
-  } | null;
-  [key: string]: unknown;
-}
+export type BasaltMetricsResponse = BasaltMetrics;
 
 export type PiReasoningBudgetLevel =
   | "minimal"

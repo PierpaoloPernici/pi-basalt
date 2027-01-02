@@ -10,6 +10,7 @@ import type {
   BasaltMetricsResponse,
   BasaltRuntimeState,
   BasaltServerConfig,
+  BasaltStatus,
   MappedBasaltModel,
   PiCommandContext,
   ServerSyncResult,
@@ -42,6 +43,7 @@ function isActiveModel(
 
 export interface ServerStatusExtras {
   metrics?: BasaltMetricsResponse;
+  status?: BasaltStatus;
   metricsError?: string;
 }
 
@@ -167,18 +169,18 @@ function formatModelMetricsLine(
         const totalInt = Math.trunc(total);
         const activeInt = Math.min(Math.trunc(active), totalInt);
         let slotText = `slots ${activeInt}/${totalInt}`;
-        const queued = finiteNumber(slots.queue_depth) ?? finiteNumber(live?.queued);
+        const queued = finiteNumber(slots.queueDepth) ?? finiteNumber(live?.queued);
         if (queued !== undefined && queued > 0) {
           slotText += ` (${Math.trunc(queued)} queued)`;
         }
         parts.push(slotText);
       }
     }
-    const decode = finiteNumber(live?.tok_s);
+    const decode = finiteNumber(live?.tokensPerSecond);
     if (decode !== undefined && decode >= 0) {
       parts.push(`${formatTokenRate(decode)} tok/s`);
     }
-    const prefill = finiteNumber(live?.prefill_tok_s_mean);
+    const prefill = finiteNumber(live?.prefillTokensPerSecondMean);
     if (prefill !== undefined && prefill > 0) {
       parts.push(`prefill ${formatTokenRate(prefill)} tok/s`);
     }
@@ -200,17 +202,17 @@ function formatModelMemoryLine(
     const parts: string[] = [];
     const hw = metrics.hardware;
     if (hw && typeof hw === "object") {
-      const used = finiteNumber(hw.ram_used);
-      const total = finiteNumber(hw.ram_total);
+      const used = finiteNumber(hw.ramUsedBytes);
+      const total = finiteNumber(hw.ramTotalBytes);
       if (used !== undefined && used >= 0 && total !== undefined && total > 0) {
         parts.push(`RAM ${formatBytesGib(used)}/${formatBytesGib(total)} GiB`);
       }
     }
-    const expertsMib = finiteNumber(metrics.engine?.ram_experts_mib);
+    const expertsMib = finiteNumber(metrics.engine?.ramExpertsMib);
     if (expertsMib !== undefined && expertsMib > 0) {
       parts.push(`experts ${formatGiB(expertsMib)} GiB`);
     } else {
-      const expertsBytes = finiteNumber(metrics.hardware?.ram_parts?.experts);
+      const expertsBytes = finiteNumber(metrics.hardware?.ramPartsBytes?.experts);
       if (expertsBytes !== undefined && expertsBytes > 0) {
         parts.push(`experts ${formatBytesGib(expertsBytes)} GiB`);
       }
@@ -624,17 +626,17 @@ function widthOf(values: string[]): number {
   return values.reduce((max, value) => Math.max(max, displayWidth(value)), 0);
 }
 
-// Reads the GPU memory reserve from tolerant metrics.vram shapes
-// (reserve_mib / reserve at the top level, or applied.reserve_mib).
-function readReserveMib(metrics: BasaltMetricsResponse): number | undefined {
-  const vram = metrics.vram;
-  if (typeof vram !== "object" || vram === null) return undefined;
-  const vramRecord = vram as Record<string, unknown>;
-  const applied =
-    typeof vramRecord.applied === "object" && vramRecord.applied !== null
-      ? (vramRecord.applied as Record<string, unknown>)
-      : undefined;
-  const candidates = [vramRecord.reserve_mib, vramRecord.reserve, applied?.reserve_mib];
+// Reads the GPU memory reserve from canonical /v1/status (applied or pending)
+// with fallback to /metrics engine.vram.reserveMib.
+function readReserveMib(
+  metrics: BasaltMetricsResponse | undefined,
+  status: BasaltStatus | undefined,
+): number | undefined {
+  const candidates = [
+    status?.vram?.appliedReserveMib,
+    status?.vram?.pendingReserveMib,
+    metrics?.engine?.vram?.reserveMib,
+  ];
   for (const candidate of candidates) {
     const value = finiteNumber(candidate);
     if (value !== undefined) return value;
@@ -655,21 +657,24 @@ function bytesToMib(value: unknown): number | undefined {
 }
 
 /**
- * Reads GPU usage from either metrics shape: the compact `machine.gpu` block
- * (MiB and percent) or the console `hardware.gpus[]` snapshot (bytes and
+ * Reads GPU usage preferring canonical `/v1/status` `machine.gpu` (MiB and
+ * percent) and falling back to `/metrics` `hardware.gpus[0]` (bytes and
  * percent). Missing fields fall back to the other shape when available.
  */
-function readGpuReading(metrics: BasaltMetricsResponse): GpuReading {
-  const machineGpu = metrics.machine?.gpu;
-  const hwGpus = metrics.hardware?.gpus;
+function readGpuReading(
+  metrics: BasaltMetricsResponse | undefined,
+  status: BasaltStatus | undefined,
+): GpuReading {
+  const machineGpu = status?.machine?.gpu;
+  const hwGpus = metrics?.hardware?.gpus;
   const hwGpu = Array.isArray(hwGpus) && typeof hwGpus[0] === "object" && hwGpus[0] !== null
     ? hwGpus[0]
     : undefined;
   return {
-    usedMib: finiteNumber(machineGpu?.used_mib) ?? bytesToMib(hwGpu?.mem_used),
-    totalMib: finiteNumber(machineGpu?.total_mib) ?? bytesToMib(hwGpu?.mem_total),
-    tempC: finiteNumber(machineGpu?.temp_c) ?? finiteNumber(hwGpu?.temp),
-    utilPct: finiteNumber(machineGpu?.util_pct) ?? finiteNumber(hwGpu?.util),
+    usedMib: finiteNumber(machineGpu?.usedMib) ?? bytesToMib(hwGpu?.memoryUsedBytes),
+    totalMib: finiteNumber(machineGpu?.totalMib) ?? bytesToMib(hwGpu?.memoryTotalBytes),
+    tempC: finiteNumber(machineGpu?.temperatureCelsius) ?? finiteNumber(hwGpu?.temperatureCelsius),
+    utilPct: finiteNumber(machineGpu?.utilizationPercent) ?? finiteNumber(hwGpu?.utilizationPercent),
   };
 }
 
@@ -712,8 +717,8 @@ function formatRamLine(
   if (extras.metrics === undefined) return undefined;
   try {
     const hw = extras.metrics.hardware;
-    const used = finiteNumber(hw?.ram_used);
-    const total = finiteNumber(hw?.ram_total);
+    const used = finiteNumber(hw?.ramUsedBytes);
+    const total = finiteNumber(hw?.ramTotalBytes);
     if (used === undefined || used < 0 || total === undefined || total <= 0) {
       return undefined;
     }
@@ -741,15 +746,17 @@ function formatVramLine(
   width?: number,
 ): string | undefined {
   const error = extras.metricsError;
-  if (typeof error === "string" && error.trim() !== "") {
-    return clampPlain(`  VRAM unavailable (${sanitizeText(error)})`, width);
+  if (extras.metrics === undefined && extras.status === undefined) {
+    if (typeof error === "string" && error.trim() !== "") {
+      return clampPlain(`  VRAM unavailable (${sanitizeText(error)})`, width);
+    }
+    return undefined;
   }
-  if (extras.metrics === undefined) return undefined;
 
   try {
     const plainParts: string[] = [];
     const coloredParts: string[] = [];
-    const gpu = readGpuReading(extras.metrics);
+    const gpu = readGpuReading(extras.metrics, extras.status);
     const used = gpu.usedMib;
     const total = gpu.totalMib;
     if (used !== undefined && used >= 0 && total !== undefined && total > 0) {
@@ -764,7 +771,7 @@ function formatVramLine(
       plainParts.push(gib);
       coloredParts.push(gib);
     }
-    const reserve = readReserveMib(extras.metrics);
+    const reserve = readReserveMib(extras.metrics, extras.status);
     if (reserve !== undefined && reserve >= 0) {
       const text = `reserve ${reserve} MiB`;
       plainParts.push(text);

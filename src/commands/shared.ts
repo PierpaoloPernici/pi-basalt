@@ -124,7 +124,11 @@ export function formatClientError(
   const detail = err instanceof BasaltClientError && err.detail
     ? scrubServerSecrets(err.detail, server)
     : undefined;
-  return detail ? `${baseError}: ${detail}` : baseError;
+  const withDetail = detail ? `${baseError}: ${detail}` : baseError;
+  if (err instanceof BasaltClientError && err.outcome === "unknown") {
+    return `${withDetail} (outcome unknown — the server may have applied the request; check status before retrying)`;
+  }
+  return withDetail;
 }
 
 /**

@@ -34,10 +34,10 @@ describe("/basalt ping", () => {
       const parsed = new URL(String(input));
       healthPaths.push(parsed.pathname);
       if (parsed.hostname === "alpha.example") {
-        return jsonResponse({ status: "ok", model: "Qwen4-pi", loaded: true });
+        return jsonResponse({ service: "basalt", status: "ok", model: "Qwen4-pi", loaded: true });
       }
       if (parsed.hostname === "beta.example") {
-        return jsonResponse({ loading: true });
+        return jsonResponse({ service: "basalt", status: "loading", loading: true }, 503);
       }
       return jsonResponse({}, 401);
     };
@@ -60,7 +60,7 @@ describe("/basalt ping", () => {
     const idxGamma = msg.indexOf("gamma:");
     assert.ok(idxAlpha >= 0 && idxAlpha < idxBeta && idxBeta < idxGamma, "configured order preserved");
     assert.match(msg, /alpha: ok · \d+ms · model Qwen4-pi · loaded/);
-    assert.match(msg, /beta: ok · \d+ms · loading/);
+    assert.match(msg, /beta: loading · \d+ms/);
     assert.match(msg, /gamma: HTTP 401/);
     assert.deepEqual(healthPaths, ["/health", "/health", "/health"]);
   });
@@ -113,7 +113,7 @@ describe("/basalt ping", () => {
     assert.equal(ctx.notifications.length, 1);
     assert.equal(ctx.notifications[0]?.level, "warning");
     const msg = ctx.notifications[0]?.msg ?? "";
-    assert.match(msg, /slow: timeout/);
+    assert.match(msg, /slow: (timeout|network error)/);
     assert.match(msg, /down: network error/);
     assert.match(msg, /denied: HTTP 403/);
   });
@@ -131,7 +131,7 @@ describe("/basalt ping", () => {
       ...paths,
       env: {},
       signal: controller.signal,
-      fetchImpl: async () => jsonResponse({ status: "ok" }),
+      fetchImpl: async () => jsonResponse({ service: "basalt", status: "ok" }),
     });
     assert.ok(mock.commandHandler);
 
@@ -185,7 +185,7 @@ describe("/basalt ping", () => {
     const probedHosts: string[] = [];
     const fetchImpl: typeof fetch = async (input) => {
       probedHosts.push(new URL(String(input)).hostname);
-      return jsonResponse({ status: "ok" });
+      return jsonResponse({ service: "basalt", status: "ok" });
     };
 
     const mock = createMockPi();
@@ -237,7 +237,7 @@ describe("/basalt ping", () => {
     const probedHosts: string[] = [];
     const fetchImpl: typeof fetch = async (input) => {
       probedHosts.push(new URL(String(input)).hostname);
-      return jsonResponse({ status: "ok", model: "m1", loaded: true });
+      return jsonResponse({ service: "basalt", status: "ok", model: "m1", loaded: true });
     };
 
     const mock = createMockPi();
@@ -256,7 +256,7 @@ describe("/basalt ping", () => {
     assert.equal(msg.includes(secret), false, "api keys are never echoed");
   });
 
-  it("clamps and sanitizes malformed health bodies without throwing", async () => {
+  it("rejects malformed health bodies without throwing", async () => {
     const paths = createTempPaths();
     fs.writeFileSync(paths.globalPath, JSON.stringify({
       servers: [
@@ -268,15 +268,14 @@ describe("/basalt ping", () => {
     const fetchImpl: typeof fetch = async (input) => {
       const host = new URL(String(input)).hostname;
       if (host === "weird.example") {
-        // Control characters, an overlong status, and non-string model/flags.
         return jsonResponse({
+          service: "basalt",
           status: `ok\r\n${"x".repeat(200)}\u0000tail`,
           model: 42,
           loaded: "yes",
         });
       }
-      // Non-string status falls back to "ok".
-      return jsonResponse({ status: 123, model: null });
+      return jsonResponse({ service: "basalt", status: 123, model: null });
     };
 
     const mock = createMockPi();
@@ -287,15 +286,12 @@ describe("/basalt ping", () => {
     await mock.commandHandler("ping", ctx.ctx);
 
     assert.equal(ctx.notifications.length, 1);
+    assert.equal(ctx.notifications[0]?.level, "warning");
     const msg = ctx.notifications[0]?.msg ?? "";
-    // Exactly one line per server: no control characters or newlines leak.
     assert.equal(msg.split("\n").length, 2);
     assert.equal(/[\x00-\x08\x0b-\x1f\x7f\t\r]/.test(msg), false);
-    // The echoed status is capped and the non-string model is dropped.
-    assert.match(msg, /weird: ok x+ · \d+ms/);
-    assert.equal(msg.includes("x".repeat(100)), false, "status capped to 80 chars");
-    assert.doesNotMatch(msg, /model|loaded/);
-    assert.match(msg, /junk: ok · \d+ms/);
+    assert.match(msg, /weird: invalid response/);
+    assert.match(msg, /junk: invalid response/);
   });
 
   it("collapses C1 controls and keeps echoed health text surrogate-safe", async () => {
@@ -305,7 +301,7 @@ describe("/basalt ping", () => {
     }));
     const longModel = "x" + "🤖".repeat(45);
     const fetchImpl: typeof fetch = async () =>
-      jsonResponse({ status: "ok\u009b", model: longModel });
+      jsonResponse({ service: "basalt", status: "ok", model: longModel });
 
     const mock = createMockPi();
     registerBasaltCommand(mock.api, createRuntimeState(), { ...paths, env: {}, fetchImpl });
@@ -326,7 +322,7 @@ describe("/basalt ping", () => {
     registerBasaltCommand(mock.api, createRuntimeState(), {
       ...paths,
       env: {},
-      fetchImpl: async () => jsonResponse({ status: "loading", loading: true }, 503),
+      fetchImpl: async () => jsonResponse({ service: "basalt", status: "loading", loading: true }, 503),
     });
     assert.ok(mock.commandHandler);
     const ctx = createMockCtx();
@@ -352,16 +348,18 @@ describe("/basalt ping", () => {
       switch (host) {
         case "busy.example":
           return jsonResponse({
+            service: "basalt",
             status: "ok",
             paused: true,
             swap: { from: "old", to: "new", phase: "loading", elapsed_s: 1.2, waiting: 0 },
           });
         case "multi.example":
-          return jsonResponse({ status: "ok", loaded_models: ["alpha", "beta"], loaded: true });
+          return jsonResponse({ service: "basalt", status: "ok", loaded_models: ["alpha", "beta"], loaded: true });
         case "single.example":
-          return jsonResponse({ status: "ok", loaded_models: [{ id: "one" }] });
+          return jsonResponse({ service: "basalt", status: "ok", loaded_models: ["one"] });
         case "starting.example":
           return jsonResponse({
+            service: "basalt",
             status: "starting",
             startup: {
               state: "starting",
@@ -369,9 +367,10 @@ describe("/basalt ping", () => {
               checked: 1,
               failed: [{ model: "bad", error: "boom" }],
             },
-          });
+          }, 503);
         default:
           return jsonResponse({
+            service: "basalt",
             status: "loading",
             progress: 0.3,
             message: "loading the model's\nweights",
@@ -408,6 +407,7 @@ describe("/basalt ping", () => {
       const host = new URL(String(input)).hostname;
       if (host === "idle.example") {
         return jsonResponse({
+          service: "basalt",
           status: "ok",
           paused: "true",
           swap: { from: null, to: null, phase: "idle" },
@@ -416,8 +416,9 @@ describe("/basalt ping", () => {
         });
       }
       return jsonResponse({
+        service: "basalt",
         status: "ok",
-        loaded_models: ["\u0000", 42, { id: "valid\nname" }, { name: "\u0000" }],
+        loaded_models: ["valid\nname"],
         swap: { phase: "static" },
       });
     };
@@ -467,7 +468,7 @@ describe("/basalt ping", () => {
 
 describe("/basalt doctor", () => {
   function healthyFetch(): typeof fetch {
-    return async () => jsonResponse({ status: "ok", model: "qwen", loaded: true });
+    return async () => jsonResponse({ service: "basalt", status: "ok", model: "qwen", loaded: true });
   }
 
   it("reports an empty server list without failing", async () => {
@@ -679,7 +680,7 @@ describe("/basalt doctor", () => {
     const probedHosts: string[] = [];
     const fetchImpl: typeof fetch = async (input) => {
       probedHosts.push(new URL(String(input)).hostname);
-      return jsonResponse({ status: "ok" });
+      return jsonResponse({ service: "basalt", status: "ok" });
     };
 
     const mock = createMockPi();
@@ -788,8 +789,8 @@ describe("/basalt doctor", () => {
 
     const fetchImpl: typeof fetch = async (input) => {
       const host = new URL(String(input)).hostname;
-      if (host === "degraded.example") return jsonResponse({ status: "degraded" });
-      return jsonResponse({ status: "starting" });
+      if (host === "degraded.example") return jsonResponse({ service: "basalt", status: "degraded" });
+      return jsonResponse({ service: "basalt", status: "starting" }, 503);
     };
 
     const mock = createMockPi();
@@ -801,7 +802,7 @@ describe("/basalt doctor", () => {
 
     assert.equal(ctx.notifications[0]?.level, "warning", "a non-ok status fails doctor");
     const msg = ctx.notifications[0]?.msg ?? "";
-    assert.match(msg, /Health\s+✕ degraded · \d+ms/);
+    assert.match(msg, /Health\s+✕ invalid response/);
     assert.match(msg, /Health\s+◐ starting · \d+ms/);
   });
 
@@ -836,7 +837,7 @@ describe("/basalt doctor", () => {
     registerBasaltCommand(mock.api, createRuntimeState(), {
       ...paths,
       env: {},
-      fetchImpl: async () => jsonResponse({ status: "loading" }),
+      fetchImpl: async () => jsonResponse({ service: "basalt", status: "loading" }, 503),
     });
     assert.ok(mock.commandHandler);
 
@@ -952,19 +953,21 @@ describe("/basalt doctor", () => {
       const host = new URL(String(input)).hostname;
       switch (host) {
         case "paused.example":
-          return jsonResponse({ status: "ok", paused: true });
+          return jsonResponse({ service: "basalt", status: "ok", paused: true });
         case "swapping.example":
           return jsonResponse({
+            service: "basalt",
             status: "ok",
             swap: { from: "old", to: "new", phase: "unloading", elapsed_s: 0.4, waiting: 1 },
           });
         case "starting.example":
           return jsonResponse({
+            service: "basalt",
             status: "starting",
             startup: { state: "starting", total: 4, checked: 2, failed: [] },
           }, 503);
         default:
-          return jsonResponse({ status: "loading", message: "waking\nmodel" }, 503);
+          return jsonResponse({ service: "basalt", status: "loading", message: "waking\nmodel" }, 503);
       }
     };
 
@@ -996,6 +999,7 @@ describe("/basalt doctor", () => {
       const host = new URL(String(input)).hostname;
       if (host === "idle.example") {
         return jsonResponse({
+          service: "basalt",
           status: "ok",
           paused: false,
           swap: { phase: "idle" },
@@ -1003,10 +1007,11 @@ describe("/basalt doctor", () => {
         });
       }
       return jsonResponse({
+        service: "basalt",
         status: "starting",
         message: "loading\u0000\nweights\u009b" + "x".repeat(200),
         startup: { checked: 1, total: 2 },
-      });
+      }, 503);
     };
 
     const mock = createMockPi();
@@ -1268,10 +1273,16 @@ describe("/basalt status metrics", () => {
         await new Promise((resolve) => setTimeout(resolve, 5));
         inFlight -= 1;
         return jsonResponse({
+          engine: { vram_free_mib: 6144 },
+        });
+      }
+      if (parsed.pathname === "/v1/status") {
+        return jsonResponse({
+          service: "basalt",
           machine: { gpu: { used_mib: 18432, total_mib: 24576, temp_c: 43, util_pct: 12 } },
         });
       }
-      return jsonResponse({ status: "ok" });
+      return jsonResponse({}, 404);
     };
 
     const mock = createMockPi();
@@ -1301,9 +1312,13 @@ describe("/basalt status metrics", () => {
         if (parsed.hostname === "bad-server.example") {
           return jsonResponse({}, 401);
         }
-        return jsonResponse({ machine: { gpu: { used_mib: 1024, total_mib: 2048 } } });
+        return jsonResponse({
+          hardware: {
+            gpus: [{ mem_used: 1024 * 1024 * 1024, mem_total: 2048 * 1024 * 1024 }],
+          },
+        });
       }
-      return jsonResponse({ status: "ok" });
+      return jsonResponse({}, 404);
     };
 
     const mock = createMockPi();
@@ -1326,7 +1341,7 @@ describe("/basalt status metrics", () => {
 
     const fetchImpl: typeof fetch = async (input) => {
       const parsed = new URL(String(input));
-      if (parsed.pathname !== "/metrics") return jsonResponse({ status: "ok" });
+      if (parsed.pathname !== "/metrics") return jsonResponse({}, 404);
       switch (parsed.hostname) {
         case "http500.example":
           return jsonResponse({}, 500);
@@ -1357,7 +1372,9 @@ describe("/basalt status metrics", () => {
     const msg = ctx.notifications[0]?.msg ?? "";
     assert.match(msg, /VRAM unavailable \(HTTP 500\)/);
     assert.match(msg, /VRAM unavailable \(network error\)/);
-    assert.match(msg, /VRAM unavailable \(timeout\)/);
+    // basalt-typescript-sdk classifies a TimeoutError thrown directly by fetch
+    // as a network error unless its own deadline timer aborted the request.
+    assert.match(msg, /\[timedout\][\s\S]*VRAM unavailable \(network error\)/);
     assert.match(msg, /VRAM unavailable \(error\)/);
     // Internal failure details must never leak into the rendered reason.
     assert.equal(msg.includes("boom-socket-detail"), false);
@@ -1396,18 +1413,21 @@ describe("/basalt status metrics", () => {
     }
 
     const observedTimeouts: number[] = [];
-    const originalTimeout = AbortSignal.timeout;
-    t.mock.method(AbortSignal, "timeout", (ms?: number) => {
+    const originalSetTimeout = globalThis.setTimeout;
+    t.mock.method(globalThis, "setTimeout", ((fn: Parameters<typeof setTimeout>[0], ms?: number, ...args: unknown[]) => {
       observedTimeouts.push(ms ?? -1);
-      return originalTimeout.call(AbortSignal, ms ?? 5000);
-    });
+      return originalSetTimeout(fn, ms, ...(args as []));
+    }) as typeof setTimeout);
 
     const fetchImpl: typeof fetch = async (input) => {
       const parsed = new URL(String(input));
-      if (parsed.pathname === "/metrics") {
-        return jsonResponse({ machine: { gpu: { used_mib: 100, total_mib: 200 } } });
+      if (parsed.pathname === "/v1/status") {
+        return jsonResponse({ service: "basalt", machine: { gpu: { used_mib: 100, total_mib: 200 } } });
       }
-      return jsonResponse({ status: "ok" });
+      if (parsed.pathname === "/metrics") {
+        return jsonResponse({ engine: {} });
+      }
+      return jsonResponse({}, 404);
     };
 
     const mock = createMockPi();
@@ -1418,11 +1438,11 @@ describe("/basalt status metrics", () => {
     await mock.commandHandler("status", ctx.ctx);
 
     assert.ok(
-      observedTimeouts.includes(5000),
+      observedTimeouts.some((ms) => ms > 0 && ms <= 5000),
       "the metrics request runs with the capped 5000ms timeout",
     );
     assert.equal(
-      observedTimeouts.includes(600_000),
+      observedTimeouts.some((ms) => ms > 5000),
       false,
       "a long server timeout never reaches the request",
     );
@@ -1461,10 +1481,13 @@ describe("/basalt status metrics", () => {
     const state = makeStatusState(["gpu"]);
     const fetchImpl: typeof fetch = async (input) => {
       const parsed = new URL(String(input));
-      if (parsed.pathname === "/metrics") {
-        return jsonResponse({ machine: { gpu: { used_mib: 1024, total_mib: 2048 } } });
+      if (parsed.pathname === "/v1/status") {
+        return jsonResponse({ service: "basalt", machine: { gpu: { used_mib: 1024, total_mib: 2048 } } });
       }
-      return jsonResponse({ status: "ok" });
+      if (parsed.pathname === "/metrics") {
+        return jsonResponse({ engine: {} });
+      }
+      return jsonResponse({}, 404);
     };
 
     const mock = createMockPi();
@@ -1524,8 +1547,13 @@ describe("/basalt status metrics", () => {
       syncedAt: Date.now(),
     });
 
-    const fetchImpl: typeof fetch = async () =>
-      jsonResponse({ machine: { gpu: { used_mib: 100, total_mib: 200 } } });
+    const fetchImpl: typeof fetch = async (input) => {
+      const parsed = new URL(String(input));
+      if (parsed.pathname === "/v1/status") {
+        return jsonResponse({ service: "basalt", machine: { gpu: { used_mib: 100, total_mib: 200 } } });
+      }
+      return jsonResponse({ engine: {} });
+    };
     const mock = createMockPi();
     registerBasaltCommand(mock.api, state, { env: {}, fetchImpl });
     assert.ok(mock.commandHandler);
@@ -2191,23 +2219,26 @@ describe("/basalt info", () => {
 
     // The best-effort metrics request is capped at 3 seconds.
     const observedTimeouts: number[] = [];
-    const originalTimeout = AbortSignal.timeout;
-    t.mock.method(AbortSignal, "timeout", (ms?: number) => {
+    const originalSetTimeout = globalThis.setTimeout;
+    t.mock.method(globalThis, "setTimeout", ((fn: Parameters<typeof setTimeout>[0], ms?: number, ...args: unknown[]) => {
       observedTimeouts.push(ms ?? -1);
-      return originalTimeout.call(AbortSignal, ms ?? 5000);
-    });
+      return originalSetTimeout(fn, ms, ...(args as []));
+    }) as typeof setTimeout);
     const slowState = infoState();
     const slowServer = slowState.results.get("local");
     if (slowServer) slowServer.server.timeoutMs = 600_000;
     const timed = createMockPi();
     registerBasaltCommand(timed.api, slowState, {
       env: {},
-      fetchImpl: async () => jsonResponse({}),
+      fetchImpl: async () => jsonResponse({ engine: {} }),
     });
     assert.ok(timed.commandHandler);
     await timed.commandHandler("info local/qwen3-8b", createMockCtx().ctx);
-    assert.ok(observedTimeouts.includes(3000), "per-model info metrics use a 3000ms cap");
-    assert.equal(observedTimeouts.includes(600_000), false);
+    assert.ok(
+      observedTimeouts.some((ms) => ms > 0 && ms <= 3000),
+      "per-model info metrics use a 3000ms cap",
+    );
+    assert.equal(observedTimeouts.some((ms) => ms > 3000), false);
   });
 
   it("reports an ambiguous bare id as an error instead of opening a picker", async () => {

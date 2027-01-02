@@ -535,7 +535,7 @@ describe("registerBasaltCommand", () => {
       const url = typeof input === "string" ? input : input.toString();
       const parsed = new URL(url);
       if (parsed.pathname === "/health") {
-        return jsonResponse({ status: "ok", api_key: true });
+        return jsonResponse({ status: "ok", service: "basalt", api_key: true });
       }
       if (parsed.pathname === "/v1/models") {
         const headers = new Headers(init?.headers);

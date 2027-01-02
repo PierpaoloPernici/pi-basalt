@@ -66,8 +66,8 @@ describe("integration: redirects", () => {
       () => fetchHealth(`http://127.0.0.1:${sourcePort}/redirect`, { fetchImpl: globalThis.fetch }),
       (err: unknown) => {
         assert.ok(err instanceof BasaltClientError);
-        // redirect: "error" surfaces as a network error, never a redirect follow.
-        assert.equal(err.code, "network");
+        // redirect: "error" rejects redirects as an http error without status.
+        assert.equal(err.code, "http");
         return true;
       },
     );
@@ -226,16 +226,25 @@ describe("integration: metrics", () => {
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(
           JSON.stringify({
-            vram: { total: 24576 },
-            machine: {
-              gpu: {
-                name: "RTX 4090",
-                used_mib: 1024,
-                total_mib: 24576,
-                util_pct: 12,
-                temp_c: 55,
-                power_w: 120.5,
+            engine: {
+              model: "qwen-3",
+              vram: {
+                reserve_mib: 512,
+                vram_free_mib: 12000,
               },
+            },
+            hardware: {
+              gpus: [
+                {
+                  index: 0,
+                  name: "RTX 4090",
+                  mem_used: 1024 * 1024 * 1024,
+                  mem_total: 24576 * 1024 * 1024,
+                  util: 12,
+                  temp: 55,
+                  power: 120.5,
+                },
+              ],
             },
           }),
         );
@@ -254,9 +263,9 @@ describe("integration: metrics", () => {
       { env: {}, fetchImpl: globalThis.fetch },
     );
 
-    assert.equal(metrics.machine?.gpu?.name, "RTX 4090");
-    assert.equal(metrics.machine?.gpu?.util_pct, 12);
-    assert.deepEqual(metrics.vram, { total: 24576 });
+    assert.equal(metrics.hardware?.gpus[0]?.name, "RTX 4090");
+    assert.equal(metrics.hardware?.gpus[0]?.utilizationPercent, 12);
+    assert.equal(metrics.engine?.vram?.reserveMib, 512);
     assert.equal(seenAuth, "Bearer integration-key");
   });
 
@@ -318,7 +327,7 @@ describe("integration: happy path", () => {
     const port = await start((req, res) => {
       if (req.url === "/health") {
         res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ status: "ok", loaded: false }));
+        res.end(JSON.stringify({ status: "ok", service: "basalt", loaded: false }));
         return;
       }
       if (req.url === "/v1/models") {

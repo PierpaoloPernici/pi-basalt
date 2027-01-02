@@ -4,6 +4,7 @@ import type {
   BasaltMetricsResponse,
   BasaltRuntimeState,
   BasaltServerConfig,
+  BasaltStatus,
   MappedBasaltModel,
   PiCommandContext,
   ServerSyncResult,
@@ -87,6 +88,213 @@ function makeState(results: ServerSyncResult[]): BasaltRuntimeState {
   return {
     results: map,
     registeredProviders: new Set(),
+  };
+}
+
+type DeepPartial<T> = {
+  [K in keyof T]?: T[K] extends readonly (infer U)[]
+    ? readonly DeepPartial<U>[]
+    : T[K] extends object | null
+      ? DeepPartial<Exclude<T[K], null>> | null
+      : T[K];
+};
+
+function makeMetrics(overrides: DeepPartial<BasaltMetricsResponse> = {}): BasaltMetricsResponse {
+  const live = overrides.live;
+  const hw = overrides.hardware;
+  const hwStatic = overrides.hardwareStatic;
+  const engine = overrides.engine;
+  return {
+    observedAt: overrides.observedAt ?? "2027-01-01T00:00:00.000Z",
+    engine: engine
+      ? {
+          model: engine.model ?? null,
+          maxContext: engine.maxContext ?? null,
+          version: engine.version ?? null,
+          commit: engine.commit ?? null,
+          kv: engine.kv ?? null,
+          gpus: engine.gpus ?? null,
+          expertSlots: engine.expertSlots ?? null,
+          expertTotal: engine.expertTotal ?? null,
+          spill: engine.spill
+            ? {
+                experts: engine.spill.experts ?? null,
+                total: engine.spill.total ?? null,
+                bytes: engine.spill.bytes ?? null,
+              }
+            : null,
+          ramExpertsMib: engine.ramExpertsMib ?? null,
+          residentBudgetRequestedBytes: engine.residentBudgetRequestedBytes ?? null,
+          vramFreeMib: engine.vramFreeMib ?? null,
+          vramElastic: engine.vramElastic ?? null,
+          vram: engine.vram
+            ? {
+                reserveMib: engine.vram.reserveMib ?? null,
+                freeMib: engine.vram.freeMib ?? null,
+                expertSlots: engine.vram.expertSlots ?? null,
+                expertCacheMib: engine.vram.expertCacheMib ?? null,
+                expertCacheFullMib: engine.vram.expertCacheFullMib ?? null,
+              }
+            : null,
+        }
+      : null,
+    live: live
+      ? {
+          state: live.state ?? null,
+          promptTokens: live.promptTokens ?? null,
+          generated: live.generated ?? null,
+          elapsedSeconds: live.elapsedSeconds ?? null,
+          tokensPerSecond: live.tokensPerSecond ?? null,
+          phase: live.phase ?? null,
+          prefillTokensPerSecondMean: live.prefillTokensPerSecondMean ?? null,
+          load: live.load
+            ? {
+                kind: live.load.kind ?? null,
+                percent: live.load.percent ?? null,
+                gib: live.load.gib ?? null,
+              }
+            : null,
+          queued: live.queued ?? null,
+          slots: live.slots
+            ? {
+                total: live.slots.total ?? null,
+                active: live.slots.active ?? null,
+                queueDepth: live.slots.queueDepth ?? null,
+              }
+            : null,
+          kv: live.kv
+            ? {
+                usedTokens: live.kv.usedTokens ?? null,
+                capacityTokens: live.kv.capacityTokens ?? null,
+              }
+            : null,
+          preempted: live.preempted ?? null,
+        }
+      : null,
+    totals: null,
+    conversation: null,
+    hardware: hw
+      ? {
+          gpus: (hw.gpus ?? []).map((gpu) => ({
+            index: gpu.index ?? null,
+            name: gpu.name ?? null,
+            bus: gpu.bus ?? null,
+            memoryUsedBytes: gpu.memoryUsedBytes ?? null,
+            memoryTotalBytes: gpu.memoryTotalBytes ?? null,
+            utilizationPercent: gpu.utilizationPercent ?? null,
+            temperatureCelsius: gpu.temperatureCelsius ?? null,
+            powerWatts: gpu.powerWatts ?? null,
+            expertSlots: gpu.expertSlots ?? null,
+            pcieGen: gpu.pcieGen ?? null,
+            pcieWidth: gpu.pcieWidth ?? null,
+            vramPartsBytes: gpu.vramPartsBytes
+              ? {
+                  experts: gpu.vramPartsBytes.experts ?? null,
+                  kv: gpu.vramPartsBytes.kv ?? null,
+                  other: gpu.vramPartsBytes.other ?? null,
+                }
+              : null,
+          })),
+          cpuPercent: hw.cpuPercent ?? null,
+          ramUsedBytes: hw.ramUsedBytes ?? null,
+          ramTotalBytes: hw.ramTotalBytes ?? null,
+          ramPartsBytes: hw.ramPartsBytes
+            ? {
+                experts: hw.ramPartsBytes.experts ?? null,
+                pageCache: hw.ramPartsBytes.pageCache ?? null,
+                other: hw.ramPartsBytes.other ?? null,
+              }
+            : null,
+          diskReadMb: hw.diskReadMb ?? null,
+        }
+      : null,
+    hardwareStatic: hwStatic
+      ? {
+          cpuName: hwStatic.cpuName ?? null,
+          cores: hwStatic.cores ?? null,
+          threads: hwStatic.threads ?? null,
+          driver: hwStatic.driver ?? null,
+          cuda: hwStatic.cuda ?? null,
+          gpus: (hwStatic.gpus ?? []).map((gpu) => ({
+            index: gpu.index ?? null,
+            name: gpu.name ?? null,
+            bus: gpu.bus ?? null,
+          })),
+        }
+      : null,
+    models: null,
+    modelIssues: [],
+    swap: null,
+    startup: null,
+    build: null,
+    started: overrides.started ?? null,
+    loadedModels: null,
+    queueLimits: null,
+    paused: overrides.paused ?? false,
+  };
+}
+
+function makeStatus(overrides: DeepPartial<BasaltStatus> = {}): BasaltStatus {
+  const vram = overrides.vram;
+  const machine = overrides.machine;
+  const gpu = machine?.gpu;
+  const ram = machine?.ram;
+  return {
+    observedAt: overrides.observedAt ?? "2027-01-01T00:00:00.000Z",
+    service: "basalt",
+    model: overrides.model ?? null,
+    loaded: overrides.loaded ?? null,
+    loading: overrides.loading ?? null,
+    load: null,
+    asleep: overrides.asleep ?? null,
+    autoLoad: overrides.autoLoad ?? null,
+    externalSleep: overrides.externalSleep ?? null,
+    started: overrides.started ?? null,
+    uptimeSeconds: overrides.uptimeSeconds ?? null,
+    cacheMaxTokens: overrides.cacheMaxTokens ?? null,
+    context: null,
+    concurrency: null,
+    dialects: null,
+    vision: null,
+    structuredOutput: null,
+    activity: null,
+    engine: overrides.engine ?? null,
+    models: null,
+    modelIssues: [],
+    swap: null,
+    startup: null,
+    vram: vram
+      ? {
+          elastic: vram.elastic ?? null,
+          pendingReserveMib: vram.pendingReserveMib ?? null,
+          appliedReserveMib: vram.appliedReserveMib ?? null,
+          appliedAt: vram.appliedAt ?? null,
+        }
+      : null,
+    machine: machine
+      ? {
+          at: machine.at ?? null,
+          gpu: gpu
+            ? {
+                name: gpu.name ?? null,
+                usedMib: gpu.usedMib ?? null,
+                totalMib: gpu.totalMib ?? null,
+                utilizationPercent: gpu.utilizationPercent ?? null,
+                temperatureCelsius: gpu.temperatureCelsius ?? null,
+                powerWatts: gpu.powerWatts ?? null,
+              }
+            : null,
+          ram: ram
+            ? {
+                usedGib: ram.usedGib ?? null,
+                totalGib: ram.totalGib ?? null,
+              }
+            : null,
+        }
+      : null,
+    loadedModels: null,
+    queueLimits: null,
+    paused: overrides.paused ?? false,
   };
 }
 
@@ -284,18 +492,18 @@ describe("formatModelDetails", () => {
 
   it("shows compact per-model metrics when provided and omits them on bad data", () => {
     const withMetrics = formatModelDetails(makeServer(), makeModel(), {
-      metrics: {
+      metrics: makeMetrics({
         live: {
-          tok_s: 42.14,
-          prefill_tok_s_mean: 1234.5,
-          slots: { total: 4.9, active: 1.9, queue_depth: 2 },
+          tokensPerSecond: 42.14,
+          prefillTokensPerSecondMean: 1234.5,
+          slots: { total: 4.9, active: 1.9, queueDepth: 2 },
         },
         hardware: {
-          ram_used: 4 * 1024 ** 3,
-          ram_total: 16 * 1024 ** 3,
+          ramUsedBytes: 4 * 1024 ** 3,
+          ramTotalBytes: 16 * 1024 ** 3,
         },
-        engine: { ram_experts_mib: 1024 },
-      },
+        engine: { ramExpertsMib: 1024 },
+      }),
     });
     assert.equal(
       withMetrics.split("\n").find((line) => line.startsWith("  Metrics")),
@@ -308,24 +516,24 @@ describe("formatModelDetails", () => {
 
     // Activity-only and memory-only payloads keep just their own row.
     const metricsOnly = formatModelDetails(makeServer(), makeModel(), {
-      metrics: { live: { tok_s: 7 } },
+      metrics: makeMetrics({ live: { tokensPerSecond: 7 } }),
     });
     assert.ok(metricsOnly.includes("  Metrics     7 tok/s"));
     assert.equal(metricsOnly.includes("Memory"), false);
     const memoryOnly = formatModelDetails(makeServer(), makeModel(), {
-      metrics: { hardware: { ram_used: 2 * 1024 ** 3, ram_total: 8 * 1024 ** 3 } },
+      metrics: makeMetrics({ hardware: { ramUsedBytes: 2 * 1024 ** 3, ramTotalBytes: 8 * 1024 ** 3 } }),
     });
     assert.ok(memoryOnly.includes("  Memory      RAM 2.0/8.0 GiB"));
     assert.equal(memoryOnly.includes("Metrics"), false);
 
     const badMetrics = formatModelDetails(makeServer(), makeModel(), {
-      metrics: {
+      metrics: makeMetrics({
         live: {
-          tok_s: Number.NaN,
-          slots: { total: 0, active: 1, queue_depth: -2 },
+          tokensPerSecond: Number.NaN,
+          slots: { total: 0, active: 1, queueDepth: -2 },
         },
-        hardware: { ram_used: -1, ram_total: 0 },
-      },
+        hardware: { ramUsedBytes: -1, ramTotalBytes: 0 },
+      }),
     });
     assert.equal(badMetrics.includes("Metrics"), false);
     assert.equal(badMetrics.includes("Memory"), false);
@@ -357,7 +565,7 @@ describe("formatModelDetails", () => {
         basalt: { gpus: 1, gpu_ids: [0], kv: "int8", slots: 8 },
       },
     }), {
-      metrics: { live: { slots: { total: 8, active: 0, queue_depth: 0 } } },
+      metrics: makeMetrics({ live: { slots: { total: 8, active: 0, queueDepth: 0 } } }),
     });
     assert.equal(
       withMetrics.split("\n").find((line) => line.startsWith("  Basalt")),
@@ -843,7 +1051,7 @@ describe("formatServerList colors", () => {
 describe("VRAM usage bar", () => {
   function metricsFor(usedMib: number, totalMib: number): Map<string, ServerStatusExtras> {
     const map = new Map<string, ServerStatusExtras>();
-    map.set("gpu", { metrics: { machine: { gpu: { used_mib: usedMib, total_mib: totalMib } } } });
+    map.set("gpu", { status: makeStatus({ machine: { gpu: { usedMib, totalMib } } }) });
     return map;
   }
   function stateWithNoModels(): BasaltRuntimeState {
@@ -907,12 +1115,12 @@ describe("VRAM usage bar", () => {
   it("shows an aligned RAM line with percentage, dim color and width clamping", () => {
     const extras = new Map<string, ServerStatusExtras>();
     extras.set("gpu", {
-      metrics: {
+      metrics: makeMetrics({
         hardware: {
-          ram_used: 4 * 1024 ** 3,
-          ram_total: 16 * 1024 ** 3,
+          ramUsedBytes: 4 * 1024 ** 3,
+          ramTotalBytes: 16 * 1024 ** 3,
         },
-      },
+      }),
     });
     const output = formatServerList(stateWithNoModels(), extras);
     const lines = output.split("\n");
@@ -1191,9 +1399,13 @@ describe("formatServerList with metrics extras", () => {
     ]);
   }
 
-  function extrasFor(metrics?: BasaltMetricsResponse, metricsError?: string): Map<string, ServerStatusExtras> {
+  function extrasFor(
+    metrics?: BasaltMetricsResponse,
+    metricsError?: string,
+    status?: BasaltStatus,
+  ): Map<string, ServerStatusExtras> {
     const map = new Map<string, ServerStatusExtras>();
-    map.set("gpu", { metrics, metricsError });
+    map.set("gpu", { metrics, metricsError, status });
     return map;
   }
 
@@ -1204,7 +1416,7 @@ describe("formatServerList with metrics extras", () => {
     assert.equal(plain.startsWith(header), true);
 
     const otherExtras = new Map<string, ServerStatusExtras>();
-    otherExtras.set("elsewhere", { metrics: { machine: { gpu: { used_mib: 100, total_mib: 200 } } } });
+    otherExtras.set("elsewhere", { status: makeStatus({ machine: { gpu: { usedMib: 100, totalMib: 200 } } }) });
     assert.equal(formatServerList(singleState(), otherExtras), plain);
 
     const emptyMetricsExtras = new Map<string, ServerStatusExtras>();
@@ -1215,10 +1427,10 @@ describe("formatServerList with metrics extras", () => {
   it("renders the full VRAM line with all fields present", () => {
     const output = formatServerList(
       singleState(),
-      extrasFor({
-        vram: { reserve_mib: 512 },
-        machine: { gpu: { used_mib: 18636.8, total_mib: 24576, util_pct: 12, temp_c: 43 } },
-      }),
+      extrasFor(undefined, undefined, makeStatus({
+        vram: { appliedReserveMib: 512 },
+        machine: { gpu: { usedMib: 18636.8, totalMib: 24576, utilizationPercent: 12, temperatureCelsius: 43 } },
+      })),
     );
     const lines = output.split("\n");
     assert.equal(lines[0], header);
@@ -1230,20 +1442,20 @@ describe("formatServerList with metrics extras", () => {
     // byte counts and percent readings, no machine.gpu or vram block.
     const output = formatServerList(
       singleState(),
-      extrasFor({
+      extrasFor(makeMetrics({
         hardware: {
           gpus: [{
             index: 0,
-            util: 0,
-            mem_used: 27486650368,
-            mem_total: 34190917632,
-            temp: 27,
-            power: 9.734,
+            utilizationPercent: 0,
+            memoryUsedBytes: 27486650368,
+            memoryTotalBytes: 34190917632,
+            temperatureCelsius: 27,
+            powerWatts: 9.734,
           }],
         },
-        hardware_static: { gpus: [{ index: 0, name: "NVIDIA GeForce RTX 5090" }] },
-        engine: { vram_free_mib: 6450, vram_elastic: true },
-      }),
+        hardwareStatic: { gpus: [{ index: 0, name: "NVIDIA GeForce RTX 5090" }] },
+        engine: { vramFreeMib: 6450, vramElastic: true },
+      })),
     );
     const lines = output.split("\n");
     assert.equal(lines[0], header);
@@ -1253,10 +1465,15 @@ describe("formatServerList with metrics extras", () => {
   it("prefers machine.gpu fields and falls back to hardware.gpus for the rest", () => {
     const output = formatServerList(
       singleState(),
-      extrasFor({
-        machine: { gpu: { used_mib: 1024, total_mib: 2048 } },
-        hardware: { gpus: [{ mem_used: 1, mem_total: 2, temp: 40, util: 33 }] },
-      }),
+      extrasFor(
+        makeMetrics({
+          hardware: { gpus: [{ memoryUsedBytes: 1, memoryTotalBytes: 2, temperatureCelsius: 40, utilizationPercent: 33 }] },
+        }),
+        undefined,
+        makeStatus({
+          machine: { gpu: { usedMib: 1024, totalMib: 2048 } },
+        }),
+      ),
     );
     assert.equal(
       output.split("\n")[1],
@@ -1266,75 +1483,81 @@ describe("formatServerList with metrics extras", () => {
 
   it("omits missing, zero, or invalid used/total and temp/util parts", () => {
     // No gpu object at all: only reserve shows.
-    const noGpu = formatServerList(singleState(), extrasFor({ vram: { reserve: 256 } }));
+    const noGpu = formatServerList(singleState(), extrasFor(undefined, undefined, makeStatus({ vram: { pendingReserveMib: 256 } })));
     assert.equal(noGpu.split("\n")[1], "  VRAM reserve 256 MiB");
 
     // Zero/invalid used or total: used/total part omitted, rest kept.
     const junk = formatServerList(
       singleState(),
-      extrasFor({
-        machine: { gpu: { used_mib: 0, total_mib: Number.NaN, temp_c: 55, util_pct: 80 } },
-      }),
+      extrasFor(undefined, undefined, makeStatus({
+        machine: { gpu: { usedMib: 0, totalMib: Number.NaN, temperatureCelsius: 55, utilizationPercent: 80 } },
+      })),
     );
     assert.equal(junk.split("\n")[1], "  VRAM 55°C · 80% util");
 
     // Everything missing/invalid: no VRAM line at all.
     const nothing = formatServerList(
       singleState(),
-      extrasFor({ machine: { gpu: { used_mib: null, total_mib: null, temp_c: null, util_pct: null } } }),
+      extrasFor(undefined, undefined, makeStatus({ machine: { gpu: { usedMib: null, totalMib: null, temperatureCelsius: null, utilizationPercent: null } } })),
     );
     assert.equal(nothing, header);
 
     // Completely empty metrics: no VRAM line.
-    assert.equal(formatServerList(singleState(), extrasFor({})), header);
+    assert.equal(formatServerList(singleState(), extrasFor(makeMetrics())), header);
   });
 
   it("validates metric ranges and drops out-of-range values", () => {
     // util outside 0..100 and temp outside -100..200 are dropped.
     const outOfRange = formatServerList(
       singleState(),
-      extrasFor({ machine: { gpu: { used_mib: 1000, total_mib: 2000, temp_c: 250, util_pct: 140 } } }),
+      extrasFor(undefined, undefined, makeStatus({ machine: { gpu: { usedMib: 1000, totalMib: 2000, temperatureCelsius: 250, utilizationPercent: 140 } } })),
     );
     assert.equal(outOfRange.split("\n")[1], "  VRAM [█████░░░░░] 50% · 1.0/2.0 GiB");
 
     // Negative temp below -100 is dropped entirely.
-    const coldJunk = formatServerList(singleState(), extrasFor({ machine: { gpu: { temp_c: -150 } } }));
+    const coldJunk = formatServerList(singleState(), extrasFor(undefined, undefined, makeStatus({ machine: { gpu: { temperatureCelsius: -150 } } })));
     assert.equal(coldJunk, header);
 
     // Boundaries are inclusive.
     const boundaries = formatServerList(
       singleState(),
-      extrasFor({ vram: { reserve_mib: 0 }, machine: { gpu: { temp_c: -100, util_pct: 100 } } }),
+      extrasFor(undefined, undefined, makeStatus({ vram: { appliedReserveMib: 0 }, machine: { gpu: { temperatureCelsius: -100, utilizationPercent: 100 } } })),
     );
     assert.equal(boundaries.split("\n")[1], "  VRAM reserve 0 MiB · -100°C · 100% util");
 
     // A negative reserve is dropped.
-    const negativeReserve = formatServerList(singleState(), extrasFor({ vram: { reserve_mib: -5 } }));
+    const negativeReserve = formatServerList(singleState(), extrasFor(undefined, undefined, makeStatus({ vram: { appliedReserveMib: -5 } })));
     assert.equal(negativeReserve, header);
 
     // util exactly 0 is still valid.
-    const zeroUtil = formatServerList(singleState(), extrasFor({ machine: { gpu: { util_pct: 0 } } }));
+    const zeroUtil = formatServerList(singleState(), extrasFor(undefined, undefined, makeStatus({ machine: { gpu: { utilizationPercent: 0 } } })));
     assert.equal(zeroUtil.split("\n")[1], "  VRAM 0% util");
   });
 
-  it("reads reserve from tolerant vram shapes", () => {
+  it("reads reserve from status applied/pending and metrics engine.vram fallback", () => {
     const applied = formatServerList(
       singleState(),
-      extrasFor({ vram: { applied: { reserve_mib: 1024 } } }),
+      extrasFor(undefined, undefined, makeStatus({ vram: { appliedReserveMib: 1024 } })),
     );
     assert.equal(applied.split("\n")[1], "  VRAM reserve 1024 MiB");
 
+    const fallback = formatServerList(
+      singleState(),
+      extrasFor(makeMetrics({ engine: { vram: { reserveMib: 768 } } })),
+    );
+    assert.equal(fallback.split("\n")[1], "  VRAM reserve 768 MiB");
+
     const bad = formatServerList(
       singleState(),
-      extrasFor({ vram: { reserve_mib: "lots", applied: "nonsense" } }),
+      extrasFor(makeMetrics({ engine: { vram: { reserveMib: Number.NaN } } })),
     );
     assert.equal(bad, header);
   });
 
-  it("shows the error placeholder instead of VRAM data and never throws", () => {
+  it("shows the error placeholder when metrics and status are absent and never throws", () => {
     const output = formatServerList(
       singleState(),
-      extrasFor({ machine: { gpu: { used_mib: 100, total_mib: 200 } } }, "timeout"),
+      extrasFor(undefined, "timeout"),
     );
     assert.equal(output.split("\n")[1], "  VRAM unavailable (timeout)");
 
@@ -1359,7 +1582,7 @@ describe("formatServerList with metrics extras", () => {
     ]);
     const output = formatServerList(
       state,
-      extrasFor({ machine: { gpu: { name: secret, used_mib: 1024, total_mib: 2048 } } }),
+      extrasFor(undefined, undefined, makeStatus({ machine: { gpu: { name: secret, usedMib: 1024, totalMib: 2048 } } })),
     );
     assert.equal(output.includes(secret), false);
     assert.equal(output.includes("apiKey"), false);
@@ -1769,7 +1992,7 @@ describe("width and sanitization robustness", () => {
     const state = stateWith([]);
     const extras = new Map<string, ServerStatusExtras>([[
       "gpu",
-      { metrics: { machine: { gpu: { used_mib: 1024, total_mib: 2048, temp_c: 40, util_pct: 50 } } } },
+      { status: makeStatus({ machine: { gpu: { usedMib: 1024, totalMib: 2048, temperatureCelsius: 40, utilizationPercent: 50 } } }) },
     ]]);
     const out = formatServerList(state, extras, { width: 20 });
     const vramLine = out.split("\n").find((line) => line.startsWith("  VRAM"));
@@ -1780,7 +2003,7 @@ describe("width and sanitization robustness", () => {
 
     const negative = new Map<string, ServerStatusExtras>([[
       "gpu",
-      { metrics: { machine: { gpu: { used_mib: -1, total_mib: 1024, temp_c: 40 } } } },
+      { status: makeStatus({ machine: { gpu: { usedMib: -1, totalMib: 1024, temperatureCelsius: 40 } } }) },
     ]]);
     const negativeOut = formatServerList(state, negative);
     const negativeLine = negativeOut.split("\n").find((line) => line.startsWith("  VRAM"));

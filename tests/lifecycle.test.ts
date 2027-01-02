@@ -162,7 +162,7 @@ describe("model lifecycle", () => {
         if (String(url).includes("/health")) {
           const percent = percents[Math.min(healthCalls, percents.length - 1)];
           healthCalls += 1;
-          return Response.json({ status: "loading", loading: true, percent });
+          return Response.json({ service: "basalt", status: "loading", loading: true, percent }, { status: 503 });
         }
         polls += 1;
         return models(polls >= 6 ? "loaded" : "unloaded");
@@ -198,7 +198,7 @@ describe("model lifecycle", () => {
           if (init?.method === "POST") return Response.json({ status: "loading" });
           if (host.includes("/health")) {
             newProgressSeen = true;
-            return Response.json({ status: "loading", loading: true, percent: 40 });
+            return Response.json({ service: "basalt", status: "loading", loading: true, percent: 40 }, { status: 503 });
           }
           newPolls += 1;
           return models(newPolls >= 6 ? "loaded" : "unloaded");
@@ -206,7 +206,7 @@ describe("model lifecycle", () => {
         // The old host answers slowly so the stale job is still in flight
         // when the URL change and the new load begin.
         if (init?.method === "POST") return Response.json({ status: "loading" });
-        if (host.includes("/health")) return Response.json({ percent: 10 });
+        if (host.includes("/health")) return Response.json({ service: "basalt", status: "loading", percent: 10 }, { status: 503 });
         oldFetchInFlight = true;
         await delay(60);
         oldFetchInFlight = false;
@@ -254,12 +254,17 @@ describe("model lifecycle", () => {
   });
 
   it("cancels a running load silently and clears its progress status", async () => {
-    let signal: AbortSignal | undefined;
+    const signals: AbortSignal[] = [];
     const { lifecycle, server, ctx, notices, statusUpdates } = await setup(
       async (url, init) => {
-        signal = init?.signal ?? undefined;
+        if (init?.signal) signals.push(init.signal);
         if (init?.method === "POST") return Response.json({ status: "loading" });
-        if (String(url).includes("/health")) return Response.json({ percent: 25 });
+        if (String(url).includes("/health")) {
+          if (statusUpdates.length > 0) {
+            await delay(5000, undefined, { signal: init?.signal ?? undefined });
+          }
+          return Response.json({ service: "basalt", status: "loading", percent: 25 }, { status: 503 });
+        }
         return models("unloaded");
       },
       { pollIntervalMs: 10, withStatus: true },
@@ -278,7 +283,7 @@ describe("model lifecycle", () => {
     assert.equal(notices.length, 1);
     assert.match(notices[0], /Loading/);
     assert.equal(lifecycle.isRunning(server, "base"), false);
-    assert.ok(signal?.aborted);
+    assert.ok(signals.some((s) => s.aborted), "expected an in-flight request signal to be aborted");
     // The progress status key was cleared for the cancelled job.
     assert.equal(statusUpdates[statusUpdates.length - 1]?.text, undefined);
   });
@@ -410,7 +415,7 @@ describe("model lifecycle", () => {
         if (init?.method === "POST") return Response.json({ status: "loaded" });
         // Health probes carry no progress here and must not disturb the
         // recorded readiness poll timings.
-        if (String(url).includes("/health")) return Response.json({});
+        if (String(url).includes("/health")) return Response.json({ service: "basalt", status: "ok" });
         pollTimes.push(performance.now());
         return models("unloaded");
       },
@@ -439,7 +444,7 @@ describe("model lifecycle", () => {
         if (String(url).includes("/health")) {
           const percent = percents[Math.min(healthCalls, percents.length - 1)];
           healthCalls += 1;
-          return Response.json({ status: "loading", loading: true, loaded: false, percent });
+          return Response.json({ service: "basalt", status: "loading", loading: true, loaded: false, percent }, { status: 503 });
         }
         polls += 1;
         return models(polls >= 6 ? "loaded" : "unloaded");
@@ -466,6 +471,7 @@ describe("model lifecycle", () => {
         if (init?.method === "POST") return Response.json({ status: "loading" });
         if (String(url).includes("/health")) {
           return Response.json({
+            service: "basalt",
             status: "loading",
             loading: true,
             percent: null,
@@ -496,7 +502,7 @@ describe("model lifecycle", () => {
           healthCalls += 1;
           // Every probe reports a new percentage; the default 5000ms throttle
           // window must still admit only the first one within this short load.
-          return Response.json({ percent: 5 + healthCalls * 10 });
+          return Response.json({ service: "basalt", status: "loading", percent: 5 + healthCalls * 10 }, { status: 503 });
         }
         return models("unloaded");
       },
@@ -512,7 +518,7 @@ describe("model lifecycle", () => {
     assert.match(notices[notices.length - 1], /Could not confirm readiness/);
   });
 
-  it("clamps out-of-range health percentages and never emits 0%", async () => {
+  it("drops out-of-range health percentages and never emits 0%", async () => {
     const percents = [-5, 0, 150, 150];
     let healthCalls = 0;
     let polls = 0;
@@ -522,7 +528,7 @@ describe("model lifecycle", () => {
         if (String(url).includes("/health")) {
           const percent = percents[Math.min(healthCalls, percents.length - 1)];
           healthCalls += 1;
-          return Response.json({ status: "loading", loading: true, loaded: false, percent });
+          return Response.json({ service: "basalt", status: "loading", loading: true, loaded: false, percent }, { status: 503 });
         }
         polls += 1;
         return models(polls >= 6 ? "loaded" : "unloaded");
@@ -531,13 +537,9 @@ describe("model lifecycle", () => {
     );
     await lifecycle.load(server, "base", ctx);
     const progress = notices.filter((n) => /… \d+%$/.test(n));
-    // -5 and 0 must never produce a progress line; 150 clamps to 100 once
-    // and the repeated 150 is not strictly increasing.
-    assert.deepEqual(
-      progress.map((n) => Number(n.match(/… (\d+)%$/)?.[1])),
-      [100],
-    );
-    for (const n of progress) assert.match(n, /Loading "local\/base"… \d+%$/);
+    // SDK parsePercent drops values outside 0..100 (so -5 and 150 become null),
+    // and 0 never emits a progress line.
+    assert.deepEqual(progress, []);
     assert.match(notices[notices.length - 1], /Ready in \d+\.\ds/);
   });
 
@@ -556,7 +558,7 @@ describe("model lifecycle", () => {
             if (signal?.aborted) reject(new Error("aborted"));
             else signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
           });
-          return Response.json({ percent: 50 });
+          return Response.json({ service: "basalt", status: "loading", percent: 50 }, { status: 503 });
         }
         polls += 1;
         return models(polls >= 3 ? "loaded" : "unloaded");
@@ -583,7 +585,7 @@ describe("model lifecycle", () => {
       if (init?.method === "POST") throw new Error("passive watch must not POST");
       if (String(url).includes("/health")) {
         healthRequests += 1;
-        return Response.json({ percent: 42 });
+        return Response.json({ service: "basalt", status: "loading", percent: 42 }, { status: 503 });
       }
       return models("loaded");
     }, { pollIntervalMs: 5 });
@@ -624,7 +626,7 @@ describe("model lifecycle", () => {
         // The probe resolves only after the readiness poll has already
         // confirmed the model: its late result must stay silent.
         return await new Promise<Response>((resolve) => {
-          setTimeout(() => resolve(Response.json({ status: "loading", percent: 60 })), 80);
+          setTimeout(() => resolve(Response.json({ service: "basalt", status: "loading", percent: 60 }, { status: 503 })), 80);
         });
       }
       polls += 1;
@@ -739,7 +741,7 @@ describe("model lifecycle", () => {
     const { lifecycle, server, ctx, notices } = await setup(
       async (url, init) => {
         if (init?.method === "POST") return Response.json({ status: "loaded" });
-        if (String(url).includes("/health")) return Response.json({});
+        if (String(url).includes("/health")) return Response.json({ service: "basalt", status: "ok" });
         if (String(url).includes("/v1/models")) getModelStarts.push(performance.now());
         return models("unloaded");
       },
@@ -805,7 +807,7 @@ describe("model lifecycle", () => {
     const { lifecycle, server, ctx, notices, statusUpdates } = await setup(
       async (url, init) => {
         if (init?.method === "POST") return Response.json({ status: "loading" });
-        if (String(url).includes("/health")) return Response.json({ percent: 25 });
+        if (String(url).includes("/health")) return Response.json({ service: "basalt", status: "loading", percent: 25 }, { status: 503 });
         return models(ready ? "loaded" : "unloaded");
       },
       { pollIntervalMs: 10, withStatus: true },
