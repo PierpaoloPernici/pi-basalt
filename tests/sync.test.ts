@@ -742,6 +742,47 @@ describe("abort-aware sync", () => {
     assert.ok(peak >= 2, "discovery should actually run in parallel");
   });
 
+  it("does not block other servers while resolving a slow command apiKey", async () => {
+    const tmp = makeTempConfigPath();
+    tempDirs.push(tmp.dir);
+    writeConfig(tmp.globalPath, {
+      servers: [
+        { name: "slow-key", baseUrl: "http://slow-key:8080", apiKey: "!sleep 0.25 && printf key1" },
+        { name: "fast", baseUrl: "http://fast:8080" },
+      ],
+    });
+
+    const mock = createMockPi();
+    const state = createRuntimeState();
+    const events: string[] = [];
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = String(input);
+      const serverName = url.includes("slow-key") ? "slow-key" : "fast";
+      const kind = url.endsWith("/health") ? "health" : "models";
+      events.push(`start:${serverName}:${kind}`);
+      const response = discoveryResponse(input, { data: [{ id: `${serverName}-model` }] });
+      events.push(`done:${serverName}:${kind}`);
+      return response;
+    };
+
+    const results = await syncAllServers(mock.pi, state, {
+      globalPath: tmp.globalPath,
+      projectPath: tmp.projectPath,
+      fetchImpl,
+    });
+
+    assert.deepEqual(results.map((r) => r.server.name), ["slow-key", "fast"]);
+    assert.ok(results.every((r) => r.ok));
+    const fastDoneIndex = events.indexOf("done:fast:models");
+    const slowStartIndex = events.findIndex((event) => event.startsWith("start:slow-key:"));
+    assert.ok(fastDoneIndex >= 0, `expected fast models discovery to finish, got: ${events.join(", ")}`);
+    assert.ok(slowStartIndex >= 0, `expected slow-key discovery to start, got: ${events.join(", ")}`);
+    assert.ok(
+      fastDoneIndex < slowStartIndex,
+      `expected fast discovery to finish before slow-key started, got: ${events.join(", ")}`,
+    );
+  });
+
   it("does not register servers from an outdated snapshot after a newer refresh removes them", async () => {
     const tmp = makeTempConfigPath();
     tempDirs.push(tmp.dir);

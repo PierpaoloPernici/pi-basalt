@@ -118,6 +118,7 @@ export default async function basaltExtension(
   };
 
   const pending = new Set<string>();
+  const startupStartedAt = Date.now();
   let budgetMs: number | null | undefined;
   let startupReady: Promise<void> | undefined;
   let initialDiscovery: Promise<unknown> = Promise.resolve();
@@ -129,27 +130,54 @@ export default async function basaltExtension(
     const markSettled = (name: string) => {
       if (configGeneration === generation && pending.delete(name) && !pending.size) ready();
     };
-    registerCachedProviders(
+    const cacheReads = registerCachedProviders(
       initialConfig,
       generation,
       pending,
       markSettled,
       budgetMs === null,
     );
+    if (
+      budgetMs !== null &&
+      typeof budgetMs === "number" &&
+      budgetMs > 0 &&
+      cacheReads.length > 0
+    ) {
+      // Give fast async cache reads a short bounded head-start so warm servers
+      // leave `pending` before sorting; uncached servers then claim the first
+      // discovery concurrency slots.
+      const cacheSortWindowMs = Math.min(25, Math.max(1, Math.floor(budgetMs / 4)));
+      let sortTimer: NodeJS.Timeout | undefined;
+      const sortDeadline = new Promise<void>((resolve) => {
+        sortTimer = setTimeout(resolve, cacheSortWindowMs);
+      });
+      try {
+        await Promise.race([Promise.allSettled(cacheReads), sortDeadline]);
+      } finally {
+        clearTimeout(sortTimer);
+      }
+      if (configGeneration === generation && !shutdown.signal.aborted) {
+        initialConfig.servers.sort(
+          (a, b) => Number(pending.has(b.name)) - Number(pending.has(a.name)),
+        );
+      }
+    }
     if (!pending.size) ready();
 
-    initialDiscovery = syncAllServers(pi, state, {
-      config: initialConfig,
-      host,
-      cwd: startupCwd,
-      signal: discoverySignal(),
-      onSettled: markSettled,
-    }).catch((err) => {
-      if (configGeneration === generation && !shutdown.signal.aborted) {
-        startupError = err instanceof Error ? err.message : String(err);
-      }
-    });
-    currentDiscovery = initialDiscovery;
+    if (!shutdown.signal.aborted && configGeneration === generation) {
+      initialDiscovery = syncAllServers(pi, state, {
+        config: initialConfig,
+        host,
+        cwd: startupCwd,
+        signal: discoverySignal(),
+        onSettled: markSettled,
+      }).catch((err) => {
+        if (configGeneration === generation && !shutdown.signal.aborted) {
+          startupError = err instanceof Error ? err.message : String(err);
+        }
+      });
+      currentDiscovery = initialDiscovery;
+    }
   }
 
   const reportConfigError = (ctx: PiCommandContext, generation: number) => {
@@ -234,14 +262,17 @@ export default async function basaltExtension(
   } else if (
     initialConfig && pending.size && typeof budgetMs === "number" && budgetMs > 0 && startupReady
   ) {
-    let timer: NodeJS.Timeout | undefined;
-    const deadline = new Promise<void>((resolve) => {
-      timer = setTimeout(resolve, budgetMs);
-    });
-    try {
-      await Promise.race([initialDiscovery, startupReady, deadline]);
-    } finally {
-      clearTimeout(timer);
+    const remainingBudgetMs = Math.max(0, budgetMs - (Date.now() - startupStartedAt));
+    if (remainingBudgetMs > 0) {
+      let timer: NodeJS.Timeout | undefined;
+      const deadline = new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, remainingBudgetMs);
+      });
+      try {
+        await Promise.race([initialDiscovery, startupReady, deadline]);
+      } finally {
+        clearTimeout(timer);
+      }
     }
   }
 }

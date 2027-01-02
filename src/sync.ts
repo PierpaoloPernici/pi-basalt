@@ -1,20 +1,10 @@
 import { randomBytes, scryptSync } from "node:crypto";
-import {
-  createDiscoveryCoordinator,
-  type BasaltClient,
-  type BasaltDiscoveryIssue,
-  type BasaltDiscoverySnapshot,
-  type BasaltErrorDetailHandler,
-  type BasaltModel,
-  type BasaltNamedClient,
-  type BasaltServerDiscoveryResult,
+import type {
+  BasaltDiscoverySnapshot,
+  BasaltErrorDetailHandler,
+  BasaltModel,
 } from "basalt-typescript-sdk";
-import {
-  BasaltClientError,
-  adaptBasaltError,
-  createServerBasaltClient,
-  discoverServer,
-} from "./client.ts";
+import { adaptBasaltError, discoverServer } from "./client.ts";
 import { loadConfig, removeServer } from "./config.ts";
 import { buildProviderConfig, formatProviderId, mapBasaltModels } from "./mapper.ts";
 import type {
@@ -350,182 +340,30 @@ export async function syncAllServers(
     return token;
   });
 
+  // Bounded concurrency: each worker resolves credentials and runs discovery
+  // independently so a slow !command secret on one server never stalls others.
+  // Queued workers check preassigned sync tokens inside syncServer before
+  // resolving credentials or issuing HTTP requests, while result order matches
+  // the input server list.
   const results: ServerSyncResult[] = new Array(enabledServers.length);
-  const indexByServerId = new Map<string, number>();
-  const secretsByServerId = new Map<string, string[]>();
-  const startedAtByServerId = new Map<string, number>();
-  const capturedDetails = new Map<string, string>();
-  const targets: BasaltNamedClient[] = [];
-  const targetIndices: number[] = [];
-
-  for (let index = 0; index < enabledServers.length; index++) {
-    const server = enabledServers[index]!;
-    const syncToken = preassignedTokens[index]!;
-    const startedAt = Date.now();
-    startedAtByServerId.set(server.name, startedAt);
-    indexByServerId.set(server.name, index);
-
-    if (options?.signal?.aborted) {
-      const result = failedSyncResult(
-        server,
-        syncToken,
-        undefined,
-        startedAt,
-        undefined,
-        undefined,
-        options.signal,
-      );
-      results[index] = result;
-      options?.onSettled?.(server.name);
-      continue;
-    }
-
-    try {
-      const { client, secrets } = await createServerBasaltClient(server, {
-        env: options?.env,
-        fetchImpl: options?.fetchImpl,
-        timeoutMs: server.timeoutMs ?? 5000,
-        includeWeb: false,
-      });
-      if (syncTokens.get(server.name) !== syncToken) {
-        results[index] = supersededResult(server, syncToken, startedAt);
+  let nextIndex = 0;
+  const workerCount = Math.min(DISCOVERY_CONCURRENCY, enabledServers.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < enabledServers.length) {
+        const index = nextIndex++;
+        const server = enabledServers[index]!;
+        results[index] = await syncServer(pi, server, state, {
+          env: options?.env,
+          fetchImpl: options?.fetchImpl,
+          signal: options?.signal,
+          syncToken: preassignedTokens[index]!,
+          onErrorDetail: options?.onErrorDetail,
+        });
         options?.onSettled?.(server.name);
-        continue;
       }
-      secretsByServerId.set(server.name, secrets);
-      targets.push({ serverId: server.name, client: client as BasaltClient });
-      targetIndices.push(index);
-    } catch (err) {
-      if (syncTokens.get(server.name) !== syncToken) {
-        results[index] = supersededResult(server, syncToken, startedAt);
-      } else {
-        const result = failedSyncResult(
-          server,
-          syncToken,
-          err,
-          startedAt,
-          undefined,
-          undefined,
-          options?.signal,
-        );
-        if (!options?.signal?.aborted) {
-          recordSyncFailure(pi, state, result);
-        }
-        results[index] = result;
-      }
-      options?.onSettled?.(server.name);
-    }
-  }
-
-  if (targets.length === 0) {
-    return results;
-  }
-
-  const settleTarget = (entry: BasaltServerDiscoveryResult) => {
-    const index = indexByServerId.get(entry.serverId);
-    if (index === undefined || results[index] !== undefined) return;
-    const server = enabledServers[index]!;
-    const syncToken = preassignedTokens[index]!;
-    const startedAt = startedAtByServerId.get(entry.serverId) ?? Date.now();
-    const secrets = secretsByServerId.get(entry.serverId);
-    const latencyMs = Math.max(0, Date.now() - startedAt);
-
-    if (syncTokens.get(server.name) !== syncToken) {
-      results[index] = supersededResult(server, syncToken, startedAt);
-      options?.onSettled?.(server.name);
-      return;
-    }
-
-    if (options?.signal?.aborted) {
-      results[index] = failedSyncResult(
-        server,
-        syncToken,
-        entry.error,
-        startedAt,
-        secrets,
-        capturedDetails.get(entry.serverId),
-        options.signal,
-      );
-      options?.onSettled?.(server.name);
-      return;
-    }
-
-    if (entry.ok && entry.snapshot) {
-      try {
-        results[index] = applyDiscoverySnapshot(
-          pi,
-          server,
-          state,
-          entry.snapshot,
-          latencyMs,
-          secrets ?? [],
-          options?.env,
-        );
-      } catch (err) {
-        const result = failedSyncResult(
-          server,
-          syncToken,
-          err,
-          startedAt,
-          secrets,
-          capturedDetails.get(entry.serverId),
-          options?.signal,
-        );
-        recordSyncFailure(pi, state, result);
-        results[index] = result;
-      }
-    } else {
-      const result = failedSyncResult(
-        server,
-        syncToken,
-        entry.error,
-        startedAt,
-        secrets,
-        capturedDetails.get(entry.serverId),
-        options?.signal,
-      );
-      recordSyncFailure(pi, state, result);
-      results[index] = result;
-    }
-    options?.onSettled?.(server.name);
-  };
-
-  // Use unique keys when duplicate server names exist so coordinator validation succeeds.
-  const coordinator = createDiscoveryCoordinator({ maxServers: DISCOVERY_CONCURRENCY });
-  const coordinatorTargets: BasaltNamedClient[] = [];
-  const serverIdByCoordId = new Map<string, string>();
-  const seenIds = new Set<string>();
-  for (let i = 0; i < targets.length; i++) {
-    const target = targets[i]!;
-    const coordId = seenIds.has(target.serverId) ? `${target.serverId}#${i}` : target.serverId;
-    seenIds.add(coordId);
-    serverIdByCoordId.set(coordId, target.serverId);
-    coordinatorTargets.push({ serverId: coordId, client: target.client });
-  }
-
-  const outcome = await coordinator.discover(coordinatorTargets, {
-    props: "none",
-    ...(options?.signal ? { signal: options.signal } : {}),
-    onErrorDetail(event) {
-      if (event.detail) {
-        // Capture per-callback callers; coordinator does not tag serverId on detail events.
-        options?.onErrorDetail?.(event);
-      }
-    },
-    onResult(entry) {
-      const realId = serverIdByCoordId.get(entry.serverId) ?? entry.serverId;
-      settleTarget({ ...entry, serverId: realId });
-    },
-  });
-
-  for (let i = 0; i < outcome.length; i++) {
-    const entry = outcome[i]!;
-    const realId = serverIdByCoordId.get(entry.serverId) ?? entry.serverId;
-    const index = targetIndices[i]!;
-    if (results[index] === undefined) {
-      settleTarget({ ...entry, serverId: realId });
-    }
-  }
+    }),
+  );
 
   return results;
 }

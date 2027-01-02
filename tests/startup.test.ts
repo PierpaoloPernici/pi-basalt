@@ -545,4 +545,66 @@ test("startup discovery", async (t) => {
       "stale cached-model must never overwrite live-model",
     );
   });
+
+  await t.test("uncached 5th server claims an initial discovery slot ahead of 4 slow cached servers", async (sub) => {
+    rmSync(".pi/agent/basalt-cache", { recursive: true, force: true });
+    delete process.env.PI_BASALT_STARTUP_MS;
+    const cachedServers = [
+      { name: "cached-1", baseUrl: "http://localhost:9101" },
+      { name: "cached-2", baseUrl: "http://localhost:9102" },
+      { name: "cached-3", baseUrl: "http://localhost:9103" },
+      { name: "cached-4", baseUrl: "http://localhost:9104" },
+    ];
+    const coldServer = { name: "cold-5", baseUrl: "http://localhost:9105" };
+    for (const server of cachedServers) {
+      await writeModelCache(server, makeSnapshot([makeBasaltModel({ id: `${server.name}-model` })]), []);
+    }
+    writeFileSync(configPath, JSON.stringify({
+      startupBudgetMs: 300,
+      servers: [...cachedServers, coldServer],
+    }));
+
+    const seenOrigins: string[] = [];
+    sub.mock.method(globalThis, "fetch", (url: string, init?: RequestInit) => {
+      const target = String(url);
+      const origin = new URL(target).origin;
+      if (!seenOrigins.includes(origin)) {
+        seenOrigins.push(origin);
+      }
+      if (origin === coldServer.baseUrl) {
+        return Promise.resolve(
+          target.endsWith("/health")
+            ? healthResponse()
+            : Response.json({ data: [{ id: "cold-model" }] }),
+        );
+      }
+      const signal = init?.signal ?? undefined;
+      return new Promise<Response>((_resolve, reject) => {
+        signal?.addEventListener("abort", () => reject(signal.reason));
+      });
+    });
+
+    const registrations = new Map<string, string[]>();
+    const shutdownHandlers: Array<() => void> = [];
+    const pi: PiExtensionAPI = {
+      registerProvider(name, config) {
+        registrations.set(name, (config.models ?? []).map((m) => m.id));
+      },
+      unregisterProvider() {},
+      registerCommand() {},
+      on(event, handler) {
+        if (event === "session_shutdown") shutdownHandlers.push(() => handler({}, {} as PiCommandContext));
+      },
+    };
+    sub.after(() => {
+      for (const stop of shutdownHandlers) stop();
+    });
+
+    await extension(pi);
+    assert.ok(
+      seenOrigins.slice(0, 4).includes(coldServer.baseUrl),
+      `expected cold server in first 4 discovery slots, got: ${seenOrigins.join(", ")}`,
+    );
+    assert.deepEqual(registrations.get("cold-5"), ["cold-model"]);
+  });
 });
