@@ -69,6 +69,31 @@ function filePathForServerId(cacheDir: string, serverId: string): string {
   return join(cacheDir, `${hash}.json`);
 }
 
+// Cache filesystem operations for the same server are serialized in call order,
+// so a removal always wins over an earlier in-flight save instead of racing it.
+const pendingOperations = new Map<string, Promise<void>>();
+
+function queueCacheOperation<T>(path: string, operation: () => Promise<T>): Promise<T> {
+  const previous = pendingOperations.get(path) ?? Promise.resolve();
+  const next = previous.then(operation, operation);
+  const tracked = next.then(
+    () => undefined,
+    () => undefined,
+  ).finally(() => {
+    if (pendingOperations.get(path) === tracked) pendingOperations.delete(path);
+  });
+  pendingOperations.set(path, tracked);
+  return next;
+}
+
+async function deleteCacheFile(path: string): Promise<void> {
+  try {
+    await unlink(path);
+  } catch {
+    // Missing or inaccessible cache files must not block cleanup.
+  }
+}
+
 function parseServerIdFromKey(key: string): string {
   if (key.startsWith(KEY_PREFIX)) {
     try {
@@ -154,11 +179,7 @@ export function createFsCacheStore(
     },
     async delete(key: string): Promise<void> {
       const serverId = parseServerIdFromKey(key);
-      try {
-        await unlink(filePathForServerId(cacheDir, serverId));
-      } catch {
-        // Missing or inaccessible cache files must not block cleanup.
-      }
+      await deleteCacheFile(filePathForServerId(cacheDir, serverId));
     },
   };
 }
@@ -265,27 +286,30 @@ export async function readModelCache(
 ): Promise<BasaltDiscoverySnapshot | undefined> {
   try {
     const cacheDir = resolveCacheDir(env, host);
-    let salt: string | undefined;
-    if (!options?.store) {
-      const envelope = await readEnvelope(filePathForServerId(cacheDir, server.name));
-      if (!envelope) return undefined;
-      salt = typeof envelope.salt === "string" ? envelope.salt : undefined;
-      if (isSensitive(server) && !salt) return undefined;
-    }
-    const namespace = digestIdentity(
-      identity(server),
-      salt ?? "",
-      isSensitive(server) && !options?.store,
-    );
-    const store = options?.store ?? createFsCacheStore(cacheDir);
-    const cache = createSnapshotCache(store, {
-      ...(options?.now ? { now: options.now } : {}),
+    const path = filePathForServerId(cacheDir, server.name);
+    return await queueCacheOperation(path, async () => {
+      let salt: string | undefined;
+      if (!options?.store) {
+        const envelope = await readEnvelope(path);
+        if (!envelope) return undefined;
+        salt = typeof envelope.salt === "string" ? envelope.salt : undefined;
+        if (isSensitive(server) && !salt) return undefined;
+      }
+      const namespace = digestIdentity(
+        identity(server),
+        salt ?? "",
+        isSensitive(server) && !options?.store,
+      );
+      const store = options?.store ?? createFsCacheStore(cacheDir);
+      const cache = createSnapshotCache(store, {
+        ...(options?.now ? { now: options.now } : {}),
+      });
+      const result = await cache.read(namespace, server.name);
+      if (result.status !== "hit" || result.snapshot.models.length === 0) {
+        return undefined;
+      }
+      return result.snapshot;
     });
-    const result = await cache.read(namespace, server.name);
-    if (result.status !== "hit" || result.snapshot.models.length === 0) {
-      return undefined;
-    }
-    return result.snapshot;
   } catch {
     return undefined;
   }
@@ -298,7 +322,8 @@ export async function removeModelCache(
 ): Promise<boolean> {
   try {
     const cacheDir = resolveCacheDir(env, host);
-    await unlink(filePathForServerId(cacheDir, name));
+    const path = filePathForServerId(cacheDir, name);
+    await queueCacheOperation(path, () => deleteCacheFile(path));
     return true;
   } catch {
     // Missing or inaccessible cache files must not block server removal.
@@ -316,23 +341,26 @@ export async function writeModelCache(
 ): Promise<boolean> {
   try {
     const cacheDir = resolveCacheDir(env, host);
-    const sensitive = isSensitive(server) && !options?.store;
-    const salt = sensitive ? randomBytes(16).toString("hex") : undefined;
-    const namespace = digestIdentity(identity(server), salt ?? "", sensitive);
-    const sanitized = stableSnapshot(snapshot, secrets);
-    const store = options?.store ?? createFsCacheStore(cacheDir, () => salt);
-    const cache = createSnapshotCache(store, {
-      ...(options?.now ? { now: options.now } : {}),
-    });
+    const path = filePathForServerId(cacheDir, server.name);
+    return await queueCacheOperation(path, async () => {
+      const sensitive = isSensitive(server) && !options?.store;
+      const salt = sensitive ? randomBytes(16).toString("hex") : undefined;
+      const namespace = digestIdentity(identity(server), salt ?? "", sensitive);
+      const sanitized = stableSnapshot(snapshot, secrets);
+      const store = options?.store ?? createFsCacheStore(cacheDir, () => salt);
+      const cache = createSnapshotCache(store, {
+        ...(options?.now ? { now: options.now } : {}),
+      });
 
-    if (sanitized.models.length === 0) {
-      if (sanitized.complete) {
-        return await cache.remove(namespace, server.name);
+      if (sanitized.models.length === 0) {
+        if (sanitized.complete) {
+          return await cache.remove(namespace, server.name);
+        }
+        return false;
       }
-      return false;
-    }
 
-    return await cache.write(namespace, server.name, sanitized, TTL_MS);
+      return await cache.write(namespace, server.name, sanitized, TTL_MS);
+    });
   } catch {
     // A cache is an optimization; filesystem failures must not affect sync.
     return false;

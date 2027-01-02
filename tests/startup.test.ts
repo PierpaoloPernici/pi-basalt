@@ -9,7 +9,7 @@ import type {
   BasaltHealth,
   BasaltModel,
 } from "basalt-typescript-sdk";
-import { writeModelCache } from "../src/cache.ts";
+import { removeModelCache, writeModelCache } from "../src/cache.ts";
 import { makeBasaltModel } from "./helpers/basalt-model.ts";
 import type { PiCommandContext, PiExtensionAPI } from "../src/types.ts";
 
@@ -64,14 +64,16 @@ test("startup discovery", async (t) => {
   t.mock.method(os, "homedir", () => dir);
   mkdirSync(".pi/agent", { recursive: true });
   const configPath = ".pi/agent/basalt.json";
-  const writeConfig = (extra?: Record<string, unknown>) => {
-    rmSync(".pi/agent/basalt-cache", { recursive: true, force: true });
+  const writeConfig = async (extra?: Record<string, unknown>) => {
+    // Queue behind any in-flight cache save for this server before starting a
+    // fresh scenario, so an earlier write cannot repopulate the cache later.
+    await removeModelCache("test", process.env, "pi");
     writeFileSync(configPath, JSON.stringify({
       ...extra,
       servers: [{ name: "test", baseUrl: "http://localhost:9000" }],
     }));
   };
-  writeConfig();
+  await writeConfig();
   const { default: extension } = await import("../index.ts");
   const healthResponse = () => Response.json({ service: "basalt", status: "ok" });
 
@@ -83,7 +85,7 @@ test("startup discovery", async (t) => {
     { name: "budget invalid falls back to default", budget: "invalid", expectImmediate: false, expectBounded: true },
   ]) {
     await t.test(scenario.name, async (sub) => {
-      writeConfig();
+      await writeConfig();
       if (scenario.budget === undefined) delete process.env.PI_BASALT_STARTUP_MS;
       else process.env.PI_BASALT_STARTUP_MS = scenario.budget;
       let resolve!: (value: Response) => void;
@@ -122,7 +124,7 @@ test("startup discovery", async (t) => {
 
   for (const configBudget of [0, 10]) {
     await t.test(`config startupBudgetMs ${configBudget}`, async (sub) => {
-      writeConfig({ startupBudgetMs: configBudget });
+      await writeConfig({ startupBudgetMs: configBudget });
       delete process.env.PI_BASALT_STARTUP_MS;
       let resolve!: (value: Response) => void;
       const response = new Promise<Response>((done) => { resolve = done; });
@@ -146,7 +148,7 @@ test("startup discovery", async (t) => {
   }
 
   await t.test("PI_BASALT_STARTUP_MS overrides config startupBudgetMs", async (sub) => {
-    writeConfig({ startupBudgetMs: 0 });
+    await writeConfig({ startupBudgetMs: 0 });
     process.env.PI_BASALT_STARTUP_MS = "full";
     let resolve!: (value: Response) => void;
     const response = new Promise<Response>((done) => { resolve = done; });
@@ -169,7 +171,7 @@ test("startup discovery", async (t) => {
   });
 
   await t.test("warm startup restores models before fetch and replaces them on success", async (sub) => {
-    writeConfig();
+    await writeConfig();
     process.env.PI_BASALT_STARTUP_MS = "full";
     const seen: string[] = [];
     const pi: PiExtensionAPI = {
@@ -203,7 +205,7 @@ test("startup discovery", async (t) => {
   });
 
   await t.test("a slow cached server does not hold up an uncached server", async (sub) => {
-    writeConfig();
+    await writeConfig();
     delete process.env.PI_BASALT_STARTUP_MS;
     const providers: string[] = [];
     const pi: PiExtensionAPI = {
@@ -237,7 +239,7 @@ test("startup discovery", async (t) => {
   });
 
   await t.test("offline discovery removes the provisional provider", async (sub) => {
-    writeConfig();
+    await writeConfig();
     process.env.PI_BASALT_STARTUP_MS = "full";
     const events: string[] = [];
     const pi: PiExtensionAPI = {
@@ -264,7 +266,7 @@ test("startup discovery", async (t) => {
   });
 
   await t.test("shutdown cancels background discovery", async (sub) => {
-    writeConfig();
+    await writeConfig();
     process.env.PI_BASALT_STARTUP_MS = "0";
     let signal: AbortSignal | undefined;
     sub.mock.method(globalThis, "fetch", (_url: string, init: RequestInit) => {
@@ -396,7 +398,7 @@ test("startup discovery", async (t) => {
   });
 
   await t.test("provisional cache registration failure does not abort startup", async (sub) => {
-    writeConfig();
+    await writeConfig();
     process.env.PI_BASALT_STARTUP_MS = "full";
     sub.after(() => {
       delete process.env.PI_BASALT_STARTUP_MS;
@@ -443,7 +445,7 @@ test("startup discovery", async (t) => {
     });
 
     await sub.test("notifies warning when discovery fails", async (inner) => {
-      writeConfig();
+      await writeConfig();
       process.env.PI_BASALT_STARTUP_MS = "0";
       inner.mock.method(globalThis, "fetch", async () => {
         throw new Error("boom");
@@ -476,7 +478,7 @@ test("startup discovery", async (t) => {
     });
 
     await sub.test("does not notify when session_shutdown aborts discovery", async (inner) => {
-      writeConfig();
+      await writeConfig();
       process.env.PI_BASALT_STARTUP_MS = "0";
       let rejectFetch!: (reason?: unknown) => void;
       inner.mock.method(globalThis, "fetch", () => new Promise<Response>((_resolve, reject) => {
@@ -514,7 +516,7 @@ test("startup discovery", async (t) => {
   });
 
   await t.test("fast live discovery is never overwritten by a stale cached read", async (sub) => {
-    writeConfig({ startupBudgetMs: 0 });
+    await writeConfig({ startupBudgetMs: 0 });
     delete process.env.PI_BASALT_STARTUP_MS;
     const server = { name: "test", baseUrl: "http://localhost:9000" };
     await writeModelCache(server, makeSnapshot([makeBasaltModel({ id: "cached-model" })]), []);
