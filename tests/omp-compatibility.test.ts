@@ -51,6 +51,18 @@ import {
   createMockPi,
   createTempPaths,
 } from "./helpers/commands-harness.ts";
+import { makeBasaltModel } from "./helpers/basalt-model.ts";
+
+function healthResponse(): Response {
+  return Response.json({ service: "basalt", status: "ok" });
+}
+
+function discoveryResponse(input: string | URL | Request, body: unknown): Response {
+  if (String(input).endsWith("/health")) {
+    return healthResponse();
+  }
+  return Response.json(body);
+}
 
 let home: string;
 
@@ -99,8 +111,8 @@ function statusSetup(host: HostKind) {
     loadOnSelect: "always",
   };
   const { mapped } = mapBasaltModels([
-    { id: "model-a", status: { value: "unloaded" } },
-    { id: "model-b", status: { value: "unloaded" } },
+    makeBasaltModel({ id: "model-a", state: "unloaded", stateRaw: "unloaded" }),
+    makeBasaltModel({ id: "model-b", state: "unloaded", stateRaw: "unloaded" }),
   ], server, [], host);
   state.results.set(server.name, {
     ok: true,
@@ -296,7 +308,7 @@ describe("OMP host detection and paths", () => {
 
   it("writes and reads the cache under the OMP agent root", () => {
     const server: BasaltServerConfig = { name: "server-a", baseUrl: "http://localhost:9000" };
-    const mapped = mapBasaltModel({ id: "model-a" }, server, [], "omp");
+    const mapped = mapBasaltModel(makeBasaltModel({ id: "model-a" }), server, [], "omp");
     assert.ok(mapped);
     writeModelCache(server, [mapped], [], {}, "omp");
     const ompCache = path.join(home, ".omp", "agent", "basalt-cache");
@@ -318,10 +330,10 @@ describe("OMP model mapping", () => {
       baseUrl: "http://localhost:9000",
       modelOverrides: { "model-a": { reasoningBudget: { low: 512 } } },
     };
-    const row = {
+    const row = makeBasaltModel({
       id: "model-a",
-      reasoning: { supported_efforts: ["low", "high", "custom-effort", "none"] },
-    };
+      reasoning: { supportedEfforts: ["low", "high", "custom-effort", "none"], defaultEffort: null },
+    });
     const piMapped = mapBasaltModel(row, server);
     const ompMapped = mapBasaltModel(row, server, [], "omp");
     assert.ok(piMapped);
@@ -340,7 +352,7 @@ describe("OMP model mapping", () => {
     assert.equal(ompMapped.config.thinking?.effortBudgets, undefined);
 
     const custom = mapBasaltModel(
-      { id: "model-a", reasoning: { supported_efforts: ["custom-effort"] } },
+      makeBasaltModel({ id: "model-a", reasoning: { supportedEfforts: ["custom-effort"], defaultEffort: null } }),
       server,
       [],
       "omp",
@@ -351,7 +363,7 @@ describe("OMP model mapping", () => {
       effortMap: { high: "custom-effort" },
     });
     const persistent = mapBasaltModel(
-      { id: "model-a", reasoning: { supported_efforts: ["persistent"] } },
+      makeBasaltModel({ id: "model-a", reasoning: { supportedEfforts: ["persistent"], defaultEffort: null } }),
       server,
       [],
       "omp",
@@ -380,33 +392,33 @@ describe("OMP model mapping", () => {
       baseUrl: "http://localhost:9000",
     };
     const loaded = mapBasaltModel(
-      { id: "model-a", reasoning: { supported_efforts: ["high"] } },
+      makeBasaltModel({ id: "model-a", reasoning: { supportedEfforts: ["high"], defaultEffort: null } }),
       server,
       [],
       "omp",
     );
     assert.equal(loaded?.config.name, "\u25cf model-a");
     const unloaded = mapBasaltModel(
-      { id: "model-b", status: { value: "unloaded" } },
+      makeBasaltModel({ id: "model-b", state: "unloaded", stateRaw: "unloaded" }),
       server,
       [],
       "omp",
     );
     assert.equal(unloaded?.config.name, "\u25cb unloaded \u00b7 model-b");
     const cached = mapBasaltModel(
-      { id: "model-c", status: { value: "cached" } },
+      makeBasaltModel({ id: "model-c", state: "unknown", stateRaw: "cached" }),
       server,
       [],
       "omp",
     );
     assert.equal(cached?.config.name, "? cached \u00b7 model-c");
     const pi = mapBasaltModel(
-      { id: "model-a", reasoning: { supported_efforts: ["high"] } },
+      makeBasaltModel({ id: "model-a", reasoning: { supportedEfforts: ["high"], defaultEffort: null } }),
       server,
     );
     assert.equal(pi?.config.name, "\u25cf Basalt \u00b7 32K \u00b7 think");
     const overridden = mapBasaltModel(
-      { id: "model-a" },
+      makeBasaltModel({ id: "model-a" }),
       { ...server, modelOverrides: { "model-a": { name: "Custom name" } } },
       [],
       "omp",
@@ -535,7 +547,7 @@ describe("review regressions", () => {
       baseUrl: "http://localhost:9000",
     };
     writeFileSync(path.join(agentDir, "basalt.json"), JSON.stringify({ servers: [server] }));
-    const mapped = mapBasaltModel({ id: "model-a" }, server, [], "omp");
+    const mapped = mapBasaltModel(makeBasaltModel({ id: "model-a" }), server, [], "omp");
     assert.ok(mapped);
     writeModelCache(server, [mapped], [], {}, "omp");
     process.env.PI_BASALT_STARTUP_MS = "0";
@@ -580,7 +592,7 @@ describe("review regressions", () => {
         name: "server-a",
         baseUrl: "http://localhost:9000",
       };
-      const { mapped } = mapBasaltModels([{ id: "model-a" }], server, [], "omp");
+      const { mapped } = mapBasaltModels([makeBasaltModel({ id: "model-a" })], server, [], "omp");
       const result: ServerSyncResult = {
         ok: true,
         latencyMs: 1,
@@ -616,7 +628,7 @@ describe("review regressions", () => {
     };
     for (const supportedEfforts of [[], ["off"], ["none"]]) {
       const mapped = mapBasaltModel(
-        { id: "model-a", reasoning: { supported_efforts: supportedEfforts } },
+        makeBasaltModel({ id: "model-a", reasoning: { supportedEfforts, defaultEffort: null } }),
         server,
         [],
         "omp",
@@ -625,7 +637,7 @@ describe("review regressions", () => {
       assert.equal(mapped?.config.thinking, undefined);
     }
     const overridden = mapBasaltModel(
-      { id: "model-a", reasoning: { supported_efforts: ["off"] } },
+      makeBasaltModel({ id: "model-a", reasoning: { supportedEfforts: ["off"], defaultEffort: null } }),
       {
         ...server,
         modelOverrides: { "model-a": { reasoning: true } },
@@ -652,6 +664,7 @@ describe("OMP session cwd startup", () => {
     const urls: string[] = [];
     t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
       const url = String(input);
+      if (url.endsWith("/health")) return healthResponse();
       urls.push(url);
       return Response.json({ data: [{ id: url.includes("9101") ? "model-a" : "model-b" }] });
     });
@@ -679,7 +692,8 @@ describe("OMP session cwd startup", () => {
     process.env.PI_BASALT_STARTUP_MS = "0";
 
     let fetchCalls = 0;
-    t.mock.method(globalThis, "fetch", async () => {
+    t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+      if (String(input).endsWith("/health")) return healthResponse();
       fetchCalls += 1;
       return Response.json({ data: [{ id: "model-a" }] });
     });
@@ -712,6 +726,7 @@ describe("OMP session cwd startup", () => {
     const urls: string[] = [];
     t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
       const url = String(input);
+      if (url.endsWith("/health")) return healthResponse();
       urls.push(url);
       return Response.json({ data: [{ id: "model" }] });
     });
@@ -744,7 +759,7 @@ describe("OMP session cwd startup", () => {
     writeOmpProject(cwdA, [serverA, cachedServerA]);
     mkdirSync(path.join(cwdB, ".omp"), { recursive: true });
     writeFileSync(path.join(cwdB, ".omp", "basalt.json"), "{not valid json");
-    const cached = mapBasaltModel({ id: "cached-model" }, cachedServerA, [], "omp");
+    const cached = mapBasaltModel(makeBasaltModel({ id: "cached-model" }), cachedServerA, [], "omp");
     assert.ok(cached);
     writeModelCache(cachedServerA, [cached], [], {}, "omp");
     process.chdir(cwdA);
@@ -756,7 +771,7 @@ describe("OMP session cwd startup", () => {
           init?.signal?.addEventListener("abort", () => reject(init.signal?.reason));
         });
       }
-      return Response.json({ data: [{ id: "model-a" }] });
+      return discoveryResponse(input, { data: [{ id: "model-a" }] });
     });
     const { pi, handlers, unregistered, commands } = startupApi();
     const { default: extension } = await import("../index.ts");
@@ -799,7 +814,7 @@ describe("OMP session cwd startup", () => {
     const serverB: BasaltServerConfig = { name: "server-b", baseUrl: "http://localhost:9102" };
     writeOmpProject(cwdA, [serverA]);
     writeOmpProject(cwdB, [serverB]);
-    const cached = mapBasaltModel({ id: "cached-a" }, serverA, [], "omp");
+    const cached = mapBasaltModel(makeBasaltModel({ id: "cached-a" }), serverA, [], "omp");
     assert.ok(cached);
     writeModelCache(serverA, [cached], [], {}, "omp");
     process.chdir(cwdA);
@@ -812,7 +827,7 @@ describe("OMP session cwd startup", () => {
         discoverySignal = init?.signal ?? undefined;
         return new Promise<Response>((resolve) => { resolveA = resolve; });
       }
-      return Response.json({ data: [{ id: "model-b" }] });
+      return discoveryResponse(input, { data: [{ id: "model-b" }] });
     });
     const { pi, handlers, providers, unregistered, commands } = startupApi();
     const { default: extension } = await import("../index.ts");
@@ -853,8 +868,8 @@ describe("OMP session cwd startup", () => {
     const serverB: BasaltServerConfig = { name: "shared", baseUrl: "http://localhost:9102" };
     writeOmpProject(cwdA, [serverA]);
     writeOmpProject(cwdB, [serverB]);
-    const cachedA = mapBasaltModel({ id: "cached-a" }, serverA, [], "omp");
-    const cachedB = mapBasaltModel({ id: "cached-b" }, serverB, [], "omp");
+    const cachedA = mapBasaltModel(makeBasaltModel({ id: "cached-a" }), serverA, [], "omp");
+    const cachedB = mapBasaltModel(makeBasaltModel({ id: "cached-b" }), serverB, [], "omp");
     assert.ok(cachedA && cachedB);
     writeModelCache(serverA, [cachedA], [], {}, "omp");
     process.chdir(cwdA);
@@ -901,7 +916,7 @@ describe("OMP session cwd startup", () => {
     let discoverySignal: AbortSignal | undefined;
     t.mock.method(globalThis, "fetch", async (_input: string | URL | Request, init?: RequestInit) => {
       if (!String(_input).includes("9102")) {
-        return Response.json({ data: [{ id: "model-a" }] });
+        return discoveryResponse(_input, { data: [{ id: "model-a" }] });
       }
       discoverySignal = init?.signal ?? undefined;
       return new Promise<Response>((_resolve, reject) => {
@@ -949,7 +964,8 @@ describe("host and cwd propagation", () => {
       cwd: project,
       globalPath,
       env: {},
-      fetchImpl: async () => {
+      fetchImpl: async (input: RequestInfo | URL) => {
+        if (String(input).endsWith("/health")) return healthResponse();
         fetchCalls += 1;
         return Response.json({ data: [{ id: "model-a" }] });
       },
@@ -980,11 +996,12 @@ describe("host and cwd propagation", () => {
       latencyMs: 1,
       server,
       models: [],
-      skippedFailed: [{
+      skippedFailed: [makeBasaltModel({
         id: "model-a",
-        status: { value: "failed" },
-        reasoning: { supported_efforts: ["high"] },
-      }],
+        state: "failed",
+        stateRaw: "failed",
+        reasoning: { supportedEfforts: ["high"], defaultEffort: null },
+      })],
       hasStarting: false,
       registeredCount: 0,
       syncedAt: Date.now(),
@@ -1046,9 +1063,9 @@ describe("OMP live model state", () => {
       baseUrl: "http://localhost:9000",
       timeoutMs: 5000,
     };
-    const rows = (value: string) =>
-      Response.json({ data: [{ id: "model-a", status: { value } }] });
-    await syncServer(pi, server, state, { fetchImpl: async () => rows("unloaded") });
+    const rows = (input: string | URL | Request, value: string) =>
+      discoveryResponse(input, { data: [{ id: "model-a", status: { value } }] });
+    await syncServer(pi, server, state, { fetchImpl: async (input) => rows(input, "unloaded") });
     let transitions = 0;
     let monitor: ReturnType<typeof createStatus> | undefined;
     const lifecycle = createLifecycle(pi, state, {
@@ -1057,8 +1074,8 @@ describe("OMP live model state", () => {
         transitions += 1;
         monitor?.refreshModelName();
       },
-      fetchImpl: async (_url, init) =>
-        init?.method === "POST" ? Response.json({ status: "loaded" }) : rows("loaded"),
+      fetchImpl: async (url, init) =>
+        init?.method === "POST" ? Response.json({ status: "loaded" }) : rows(url, "loaded"),
     });
     monitor = createStatus(pi, state, lifecycle);
     monitor.install();
@@ -1088,13 +1105,13 @@ describe("OMP live model state", () => {
       baseUrl: "http://localhost:9000",
       timeoutMs: 5000,
     };
-    const rows = (value: string) =>
-      Response.json({ data: [{ id: "model-a", status: { value } }] });
-    await syncServer(pi, server, state, { fetchImpl: async () => rows("unloaded") });
+    const rows = (input: string | URL | Request, value: string) =>
+      discoveryResponse(input, { data: [{ id: "model-a", status: { value } }] });
+    await syncServer(pi, server, state, { fetchImpl: async (input) => rows(input, "unloaded") });
     let monitor: ReturnType<typeof createStatus> | undefined;
     const lifecycle = createLifecycle(pi, state, {
       pollIntervalMs: 5,
-      fetchImpl: async () => rows("loaded"),
+      fetchImpl: async (input) => rows(input, "loaded"),
       onStateChange: () => monitor?.refreshModelName(),
     });
     monitor = createStatus(pi, state, lifecycle);
@@ -1133,16 +1150,16 @@ describe("OMP live model state", () => {
       timeoutMs: 5000,
       loadTimeoutMs: 40,
     };
-    const rows = () =>
-      Response.json({ data: [{ id: "model-a", status: { value: "loading" } }] });
-    await syncServer(pi, server, state, { fetchImpl: async () => rows() });
+    const rows = (input: string | URL | Request) =>
+      discoveryResponse(input, { data: [{ id: "model-a", status: { value: "loading" } }] });
+    await syncServer(pi, server, state, { fetchImpl: async (input) => rows(input) });
     let monitor: ReturnType<typeof createStatus> | undefined;
     let fetchCalls = 0;
     const lifecycle = createLifecycle(pi, state, {
       pollIntervalMs: 5,
-      fetchImpl: async () => {
+      fetchImpl: async (input: RequestInfo | URL) => {
         fetchCalls += 1;
-        return rows();
+        return rows(input);
       },
       onStateChange: () => monitor?.refreshModelName(),
     });
@@ -1232,14 +1249,14 @@ describe("OMP live model state", () => {
       baseUrl: "http://localhost:9000",
       timeoutMs: 5000,
     };
-    const rows = (value: string) =>
-      Response.json({ data: [{ id: "model-a", status: { value } }] });
-    await syncServer(pi, server, state, { fetchImpl: async () => rows("unloaded") });
+    const rows = (input: string | URL | Request, value: string) =>
+      discoveryResponse(input, { data: [{ id: "model-a", status: { value } }] });
+    await syncServer(pi, server, state, { fetchImpl: async (input) => rows(input, "unloaded") });
     let monitor: ReturnType<typeof createStatus> | undefined;
     const lifecycle = createLifecycle(pi, state, {
       pollIntervalMs: 5,
-      fetchImpl: async (_url, init) =>
-        init?.method === "POST" ? Response.json({ status: "loaded" }) : rows("failed"),
+      fetchImpl: async (url, init) =>
+        init?.method === "POST" ? Response.json({ status: "loaded" }) : rows(url, "failed"),
       onStateChange: () => monitor?.refreshModelName(),
     });
     monitor = createStatus(pi, state, lifecycle);
@@ -1263,13 +1280,13 @@ describe("OMP live model state", () => {
       baseUrl: "http://localhost:9000",
       timeoutMs: 5000,
     };
-    const rows = () =>
-      Response.json({ data: [{ id: "model-a", status: { value: "loaded" } }] });
-    await syncServer(emptyApi(), server, state, { fetchImpl: async () => rows() });
+    const rows = (input: string | URL | Request) =>
+      discoveryResponse(input, { data: [{ id: "model-a", status: { value: "loaded" } }] });
+    await syncServer(emptyApi(), server, state, { fetchImpl: async (input) => rows(input) });
     let callbacks = 0;
     const lifecycle = createLifecycle(emptyApi(), state, {
-      fetchImpl: async (_url, init) =>
-        init?.method === "POST" ? Response.json({ status: "loaded" }) : rows(),
+      fetchImpl: async (url, init) =>
+        init?.method === "POST" ? Response.json({ status: "loaded" }) : rows(url),
       onStateChange: () => {
         callbacks += 1;
         throw new Error("host callback failed");
@@ -1293,14 +1310,15 @@ describe("OMP hidden model state", () => {
       baseUrl: "http://localhost:9000",
       includeUnloaded: false,
     };
-    const rows = (status: string, asleep = false) => Response.json({
-      data: [{
-        id: "model-a",
-        status: { value: status },
-        ...(asleep ? { asleep: true } : {}),
-      }],
-    });
-    await syncServer(pi, server, state, { fetchImpl: async () => rows("loaded") });
+    const rows = (input: string | URL | Request, status: string, asleep = false) =>
+      discoveryResponse(input, {
+        data: [{
+          id: "model-a",
+          status: { value: status },
+          ...(asleep ? { asleep: true } : {}),
+        }],
+      });
+    await syncServer(pi, server, state, { fetchImpl: async (input) => rows(input, "loaded") });
 
     const lifecycle = {
       isRunning: () => false,
@@ -1320,7 +1338,7 @@ describe("OMP hidden model state", () => {
     await handlers.get("session_start")!({}, ctx);
     assert.equal(ctx.model?.name, "\u25cf model-a");
 
-    await syncServer(pi, server, state, { fetchImpl: async () => rows("unloaded") });
+    await syncServer(pi, server, state, { fetchImpl: async (input) => rows(input, "unloaded") });
     monitor.refresh();
     assert.equal(ctx.model?.name, "\u25cb unloaded \u00b7 model-a");
     const unloaded = state.results.get(server.name)!;
@@ -1330,7 +1348,7 @@ describe("OMP hidden model state", () => {
     assert.equal(formatModelCatalog(state).includes("model-a"), false);
 
     await syncServer(pi, server, state, {
-      fetchImpl: async () => rows("loaded", true),
+      fetchImpl: async (input) => rows(input, "loaded", true),
     });
     monitor.refresh();
     assert.equal(ctx.model?.name, "\u263e asleep \u00b7 model-a");
@@ -1339,7 +1357,7 @@ describe("OMP hidden model state", () => {
     assert.equal(formatModelCatalog(state).includes("model-a"), false);
 
     server.modelOverrides = { "model-a": { name: "Custom name" } };
-    await syncServer(pi, server, state, { fetchImpl: async () => rows("unloaded") });
+    await syncServer(pi, server, state, { fetchImpl: async (input) => rows(input, "unloaded") });
     monitor.refresh();
     assert.equal(ctx.model?.name, "Custom name");
   });
@@ -1361,7 +1379,7 @@ describe("OMP edit wizard", () => {
       globalPath: paths.globalPath,
       projectPath: paths.projectPath,
       env: {},
-      fetchImpl: async () => Response.json({
+      fetchImpl: async (input) => discoveryResponse(input, {
         data: [{ id: "model-a", status: { value: "loaded" } }],
       }),
     });

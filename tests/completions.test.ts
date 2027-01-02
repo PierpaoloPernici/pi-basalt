@@ -13,6 +13,7 @@ import type {
   MappedBasaltModel,
   ServerSyncResult,
 } from "../src/types.ts";
+import { makeBasaltModel } from "./helpers/basalt-model.ts";
 
 function makeServer(name: string, baseUrl: string): BasaltServerConfig {
   return { name, baseUrl };
@@ -24,7 +25,7 @@ function makeModel(
   asleep = false,
 ): MappedBasaltModel {
   return {
-    raw: { id },
+    raw: makeBasaltModel({ id }),
     config: {
       id,
       name: `Basalt · 32K`,

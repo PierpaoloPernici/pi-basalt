@@ -1,5 +1,20 @@
 import { randomBytes, scryptSync } from "node:crypto";
-import { BasaltClientError, fetchModels } from "./client.ts";
+import {
+  createDiscoveryCoordinator,
+  type BasaltClient,
+  type BasaltDiscoveryIssue,
+  type BasaltDiscoverySnapshot,
+  type BasaltErrorDetailHandler,
+  type BasaltModel,
+  type BasaltNamedClient,
+  type BasaltServerDiscoveryResult,
+} from "basalt-typescript-sdk";
+import {
+  BasaltClientError,
+  adaptBasaltError,
+  createServerBasaltClient,
+  discoverServer,
+} from "./client.ts";
 import { loadConfig, removeServer } from "./config.ts";
 import { buildProviderConfig, formatProviderId, mapBasaltModels } from "./mapper.ts";
 import type {
@@ -77,6 +92,123 @@ function supersededResult(
   };
 }
 
+/**
+ * Reconciles a discovery snapshot's model list against the last known state
+ * for the same server URL.
+ * - Complete list (including empty `[]`): authoritative; replaces prior state.
+ * - Incomplete list (`complete === false`): updates matching IDs and preserves
+ *   unconfirmed absent models from the previous result for the same `baseUrl`.
+ */
+function reconcileDiscoveryModels(
+  snapshot: BasaltDiscoverySnapshot,
+  server: BasaltServerConfig,
+  previous: ServerSyncResult | undefined,
+): BasaltModel[] {
+  if (snapshot.complete || !previous || previous.server.baseUrl !== server.baseUrl) {
+    return [...snapshot.models];
+  }
+  const freshIds = new Set(snapshot.models.map((m) => m.id));
+  const merged: BasaltModel[] = [...snapshot.models];
+  const priorModels: BasaltModel[] = [
+    ...previous.models.map((m) => m.raw),
+    ...previous.skippedFailed,
+    ...(previous.hidden ?? []),
+  ];
+  for (const prior of priorModels) {
+    if (!freshIds.has(prior.id)) {
+      freshIds.add(prior.id);
+      merged.push(prior);
+    }
+  }
+  return merged;
+}
+
+function applyDiscoverySnapshot(
+  pi: PiExtensionAPI,
+  server: BasaltServerConfig,
+  state: BasaltRuntimeState,
+  snapshot: BasaltDiscoverySnapshot,
+  latencyMs: number,
+  secrets: string[],
+  env?: NodeJS.ProcessEnv,
+): ServerSyncResult {
+  const previous = state.results.get(server.name);
+  const reconciledModels = reconcileDiscoveryModels(snapshot, server, previous);
+  const { mapped, skippedFailed, hidden, hasStarting } = mapBasaltModels(
+    reconciledModels,
+    server,
+    secrets,
+    state.host,
+  );
+  const providerId = formatProviderId(server.name);
+  // Re-register only when the provider is unknown or its config changed.
+  const providerConfig = buildProviderConfig(server, mapped, state.host);
+  // Store only a digest: the config contains API keys and header values, and
+  // the runtime state must not keep an extra copy of credentials in memory.
+  const signature = scryptSync(
+    JSON.stringify(providerConfig),
+    PROVIDER_SIGNATURE_SALT,
+    32,
+    { N: 1024, r: 8, p: 1 },
+  ).toString("hex");
+  const signatures = state.providerSignatures ??= new Map<string, string>();
+  if (!state.registeredProviders.has(providerId) || signatures.get(providerId) !== signature) {
+    pi.registerProvider(providerId, providerConfig);
+    state.registeredProviders.add(providerId);
+    signatures.set(providerId, signature);
+  }
+
+  const result: ServerSyncResult = {
+    server,
+    ok: true,
+    latencyMs,
+    models: mapped,
+    skippedFailed,
+    ...(hidden && hidden.length > 0 ? { hidden } : {}),
+    hasStarting,
+    registeredCount: mapped.length,
+    syncedAt: Date.now(),
+    complete: snapshot.complete,
+    ...(snapshot.issues.length > 0 ? { issues: snapshot.issues } : {}),
+    snapshot,
+  };
+  state.results.set(server.name, result);
+  state.saveModels?.(server, mapped, secrets, env, state.host);
+  return result;
+}
+
+function failedSyncResult(
+  server: BasaltServerConfig,
+  syncToken: symbol,
+  err: unknown,
+  startedAt: number,
+  secrets: string[] | undefined,
+  capturedDetail: string | undefined,
+  signal: AbortSignal | undefined,
+): ServerSyncResult {
+  const aborted = signal?.aborted === true;
+  const adapted = aborted
+    ? undefined
+    : adaptBasaltError(err, secrets, capturedDetail, server.timeoutMs);
+  const message = aborted
+    ? "Sync aborted"
+    : adapted?.message ?? (err instanceof Error ? err.message : String(err));
+  return {
+    server,
+    syncToken,
+    ok: false,
+    ...(aborted ? { aborted: true } : {}),
+    error: message,
+    errorCode: aborted ? undefined : adapted?.code,
+    latencyMs: Math.max(0, Date.now() - startedAt),
+    models: [],
+    skippedFailed: [],
+    hasStarting: false,
+    registeredCount: 0,
+    syncedAt: Date.now(),
+  };
+}
+
 export async function syncServer(
   pi: PiExtensionAPI,
   server: BasaltServerConfig,
@@ -88,6 +220,7 @@ export async function syncServer(
     signal?: AbortSignal;
     /** Pre-assigned by syncAllServers so a snapshot can be invalidated before a worker starts. */
     syncToken?: symbol;
+    onErrorDetail?: BasaltErrorDetailHandler;
   },
 ): Promise<ServerSyncResult> {
   const startedAt = Date.now();
@@ -96,103 +229,53 @@ export async function syncServer(
   let syncToken: symbol;
   if (options?.syncToken) {
     syncToken = options.syncToken;
-    // The token was assigned before this worker started; a newer sync may
-    // have removed, disabled or replaced this server meanwhile. Never fetch
-    // or register on behalf of an outdated configuration snapshot.
     if (tokens.get(server.name) !== syncToken) {
       return supersededResult(server, syncToken, startedAt);
     }
   } else {
     syncToken = Symbol();
     tokens.set(server.name, syncToken);
-    // Remember which configuration this token belongs to, so stale-state
-    // cleanup can tell a fresh-config pending sync from an outdated one.
     const baseUrls = state.syncTokenBaseUrls ??= new Map<string, string>();
     baseUrls.set(server.name, server.baseUrl);
   }
   try {
-    // An already-aborted signal fails fast instead of issuing a request.
     options?.signal?.throwIfAborted();
-    const { models, latencyMs, secrets } = await fetchModels(server, options);
-    // Credential resolution happened inside the request; re-check
-    // abort/supersede before mapping or registering on behalf of a stale
-    // sync. Redaction uses the secrets resolved and sent for THIS request,
-    // so an env mutation or changed !command output while the request was
-    // in flight can never leak the actually-sent credential into a
-    // failed-row status.error.
+    const { snapshot, latencyMs, secrets } = await discoverServer(server, {
+      env: options?.env,
+      fetchImpl: options?.fetchImpl,
+      signal: options?.signal,
+      onErrorDetail: options?.onErrorDetail,
+    });
     options?.signal?.throwIfAborted();
-    // A newer sync, removal or disable superseded this request: not a failure.
     if (tokens.get(server.name) !== syncToken) {
       return supersededResult(server, syncToken, startedAt);
     }
-    const { mapped, skippedFailed, hidden, hasStarting } = mapBasaltModels(
-      models,
+    return applyDiscoverySnapshot(
+      pi,
       server,
-      secrets,
-      state.host,
-    );
-    const providerId = formatProviderId(server.name);
-    // Re-register only when the provider is unknown or its config changed.
-    const providerConfig = buildProviderConfig(server, mapped, state.host);
-    // Store only a digest: the config contains API keys and header values, and
-    // the runtime state must not keep an extra copy of credentials in memory.
-    const signature = scryptSync(
-      JSON.stringify(providerConfig),
-      PROVIDER_SIGNATURE_SALT,
-      32,
-      { N: 1024, r: 8, p: 1 },
-    ).toString("hex");
-    const signatures = state.providerSignatures ??= new Map<string, string>();
-    if (!state.registeredProviders.has(providerId) || signatures.get(providerId) !== signature) {
-      pi.registerProvider(providerId, providerConfig);
-      state.registeredProviders.add(providerId);
-      signatures.set(providerId, signature);
-    }
-
-    const result: ServerSyncResult = {
-      server,
-      ok: true,
+      state,
+      snapshot,
       latencyMs,
-      models: mapped,
-      skippedFailed,
-      ...(hidden && hidden.length > 0 ? { hidden } : {}),
-      hasStarting,
-      registeredCount: mapped.length,
-      syncedAt: Date.now(),
-    };
-    state.results.set(server.name, result);
-    state.saveModels?.(server, mapped, secrets, options?.env, state.host);
-    return result;
+      secrets,
+      options?.env,
+    );
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    // A newer sync, removal or disable superseded this request: mark the
-    // failure as superseded too so callers never report it as a real error.
     // Superseded takes precedence over aborted when both happened.
-    const superseded = tokens.get(server.name) !== syncToken;
-    if (superseded) {
+    if (tokens.get(server.name) !== syncToken) {
       return supersededResult(server, syncToken, startedAt);
     }
-    const aborted = options?.signal?.aborted === true;
-    const result: ServerSyncResult = {
+    const result = failedSyncResult(
       server,
       syncToken,
-      ok: false,
-      ...(aborted ? { aborted: true } : {}),
-      error: aborted ? "Sync aborted" : message,
-      errorCode: aborted
-        ? undefined
-        : err instanceof BasaltClientError
-          ? err.code
-          : undefined,
-      latencyMs: Math.max(0, Date.now() - startedAt),
-      models: [],
-      skippedFailed: [],
-      hasStarting: false,
-      registeredCount: 0,
-      syncedAt: Date.now(),
-    };
-    // A proposed server edit can still be cancelled after validation fails.
-    if (!options?.deferFailure && !options?.signal?.aborted) recordSyncFailure(pi, state, result);
+      err,
+      startedAt,
+      undefined,
+      undefined,
+      options?.signal,
+    );
+    if (!options?.deferFailure && !options?.signal?.aborted) {
+      recordSyncFailure(pi, state, result);
+    }
     return result;
   }
 }
@@ -210,6 +293,7 @@ export async function syncAllServers(
     signal?: AbortSignal;
     config?: BasaltConfigFile;
     onSettled?: (name: string) => void;
+    onErrorDetail?: BasaltErrorDetailHandler;
   },
 ): Promise<ServerSyncResult[]> {
   const config = options?.config ?? loadConfig({
@@ -245,10 +329,12 @@ export async function syncAllServers(
     }
   }
 
-  // Assign sync tokens for the whole enabled snapshot before starting any
-  // worker. A newer refresh that removes, disables or replaces a server prunes
-  // or overwrites these tokens, so workers still queued behind the concurrency
-  // cap see themselves superseded instead of registering stale servers.
+  if (enabledServers.length === 0) {
+    return [];
+  }
+
+  // Assign sync tokens for the whole enabled snapshot before creating clients
+  // or starting any worker.
   const syncTokens = state.syncTokens ??= new Map<string, symbol>();
   const syncTokenBaseUrls = state.syncTokenBaseUrls ??= new Map<string, string>();
   const preassignedTokens = enabledServers.map((server) => {
@@ -258,26 +344,183 @@ export async function syncAllServers(
     return token;
   });
 
-  // Bounded concurrency: a fixed pool of workers pulls from the enabled
-  // server list, so many configured servers never spawn unbounded parallel
-  // discovery while result order still matches the server order.
   const results: ServerSyncResult[] = new Array(enabledServers.length);
-  let nextIndex = 0;
-  const workerCount = Math.min(DISCOVERY_CONCURRENCY, enabledServers.length);
-  await Promise.all(
-    Array.from({ length: workerCount }, async () => {
-      while (nextIndex < enabledServers.length) {
-        const index = nextIndex++;
-        results[index] = await syncServer(pi, enabledServers[index]!, state, {
-          env: options?.env,
-          fetchImpl: options?.fetchImpl,
-          signal: options?.signal,
-          syncToken: preassignedTokens[index]!,
-        });
-        options?.onSettled?.(enabledServers[index]!.name);
+  const indexByServerId = new Map<string, number>();
+  const secretsByServerId = new Map<string, string[]>();
+  const startedAtByServerId = new Map<string, number>();
+  const capturedDetails = new Map<string, string>();
+  const targets: BasaltNamedClient[] = [];
+  const targetIndices: number[] = [];
+
+  for (let index = 0; index < enabledServers.length; index++) {
+    const server = enabledServers[index]!;
+    const syncToken = preassignedTokens[index]!;
+    const startedAt = Date.now();
+    startedAtByServerId.set(server.name, startedAt);
+    indexByServerId.set(server.name, index);
+
+    if (options?.signal?.aborted) {
+      const result = failedSyncResult(
+        server,
+        syncToken,
+        undefined,
+        startedAt,
+        undefined,
+        undefined,
+        options.signal,
+      );
+      results[index] = result;
+      options?.onSettled?.(server.name);
+      continue;
+    }
+
+    try {
+      const { client, secrets } = await createServerBasaltClient(server, {
+        env: options?.env,
+        fetchImpl: options?.fetchImpl,
+        timeoutMs: server.timeoutMs ?? 5000,
+        includeWeb: false,
+      });
+      if (syncTokens.get(server.name) !== syncToken) {
+        results[index] = supersededResult(server, syncToken, startedAt);
+        options?.onSettled?.(server.name);
+        continue;
       }
-    }),
-  );
+      secretsByServerId.set(server.name, secrets);
+      targets.push({ serverId: server.name, client: client as BasaltClient });
+      targetIndices.push(index);
+    } catch (err) {
+      if (syncTokens.get(server.name) !== syncToken) {
+        results[index] = supersededResult(server, syncToken, startedAt);
+      } else {
+        const result = failedSyncResult(
+          server,
+          syncToken,
+          err,
+          startedAt,
+          undefined,
+          undefined,
+          options?.signal,
+        );
+        if (!options?.signal?.aborted) {
+          recordSyncFailure(pi, state, result);
+        }
+        results[index] = result;
+      }
+      options?.onSettled?.(server.name);
+    }
+  }
+
+  if (targets.length === 0) {
+    return results;
+  }
+
+  const settleTarget = (entry: BasaltServerDiscoveryResult) => {
+    const index = indexByServerId.get(entry.serverId);
+    if (index === undefined || results[index] !== undefined) return;
+    const server = enabledServers[index]!;
+    const syncToken = preassignedTokens[index]!;
+    const startedAt = startedAtByServerId.get(entry.serverId) ?? Date.now();
+    const secrets = secretsByServerId.get(entry.serverId);
+    const latencyMs = Math.max(0, Date.now() - startedAt);
+
+    if (syncTokens.get(server.name) !== syncToken) {
+      results[index] = supersededResult(server, syncToken, startedAt);
+      options?.onSettled?.(server.name);
+      return;
+    }
+
+    if (options?.signal?.aborted) {
+      results[index] = failedSyncResult(
+        server,
+        syncToken,
+        entry.error,
+        startedAt,
+        secrets,
+        capturedDetails.get(entry.serverId),
+        options.signal,
+      );
+      options?.onSettled?.(server.name);
+      return;
+    }
+
+    if (entry.ok && entry.snapshot) {
+      try {
+        results[index] = applyDiscoverySnapshot(
+          pi,
+          server,
+          state,
+          entry.snapshot,
+          latencyMs,
+          secrets ?? [],
+          options?.env,
+        );
+      } catch (err) {
+        const result = failedSyncResult(
+          server,
+          syncToken,
+          err,
+          startedAt,
+          secrets,
+          capturedDetails.get(entry.serverId),
+          options?.signal,
+        );
+        recordSyncFailure(pi, state, result);
+        results[index] = result;
+      }
+    } else {
+      const result = failedSyncResult(
+        server,
+        syncToken,
+        entry.error,
+        startedAt,
+        secrets,
+        capturedDetails.get(entry.serverId),
+        options?.signal,
+      );
+      recordSyncFailure(pi, state, result);
+      results[index] = result;
+    }
+    options?.onSettled?.(server.name);
+  };
+
+  // Use unique keys when duplicate server names exist so coordinator validation succeeds.
+  const coordinator = createDiscoveryCoordinator({ maxServers: DISCOVERY_CONCURRENCY });
+  const coordinatorTargets: BasaltNamedClient[] = [];
+  const serverIdByCoordId = new Map<string, string>();
+  const seenIds = new Set<string>();
+  for (let i = 0; i < targets.length; i++) {
+    const target = targets[i]!;
+    const coordId = seenIds.has(target.serverId) ? `${target.serverId}#${i}` : target.serverId;
+    seenIds.add(coordId);
+    serverIdByCoordId.set(coordId, target.serverId);
+    coordinatorTargets.push({ serverId: coordId, client: target.client });
+  }
+
+  const outcome = await coordinator.discover(coordinatorTargets, {
+    props: "none",
+    ...(options?.signal ? { signal: options.signal } : {}),
+    onErrorDetail(event) {
+      if (event.detail) {
+        // Capture per-callback callers; coordinator does not tag serverId on detail events.
+        options?.onErrorDetail?.(event);
+      }
+    },
+    onResult(entry) {
+      const realId = serverIdByCoordId.get(entry.serverId) ?? entry.serverId;
+      settleTarget({ ...entry, serverId: realId });
+    },
+  });
+
+  for (let i = 0; i < outcome.length; i++) {
+    const entry = outcome[i]!;
+    const realId = serverIdByCoordId.get(entry.serverId) ?? entry.serverId;
+    const index = targetIndices[i]!;
+    if (results[index] === undefined) {
+      settleTarget({ ...entry, serverId: realId });
+    }
+  }
+
   return results;
 }
 

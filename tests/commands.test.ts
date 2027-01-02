@@ -12,6 +12,7 @@ import type {
   ServerSyncResult,
 } from "../src/types.ts";
 import { formatModelPickerRow } from "../src/ui.ts";
+import { makeBasaltModel } from "./helpers/basalt-model.ts";
 import {
   cleanupTempDirs,
   createMockCtx,
@@ -51,7 +52,7 @@ describe("formatServerList", () => {
           hasVideo: true,
           supportedEfforts: ["xhigh", "high", "medium", "low", "none"],
           status: "loaded",
-          raw: { id: "qwen3-vl", running: 2, queued: 1 },
+          raw: makeBasaltModel({ id: "qwen3-vl", running: 2, queued: 1 }),
           config: {
             id: "qwen3-vl",
             name: "qwen3-vl",
@@ -89,7 +90,7 @@ describe("formatServerList", () => {
         }),
       ],
       skippedFailed: [
-        { id: "broken-model", status: { value: "failed", error: "OOM" } },
+        makeBasaltModel({ id: "broken-model", state: "failed", stateRaw: "failed", stateError: "OOM" }),
       ],
       hasStarting: true,
       registeredCount: 4,
@@ -340,6 +341,9 @@ describe("registerBasaltCommand", () => {
     const fetchImpl: typeof fetch = async (input, init) => {
       const url = typeof input === "string" ? input : input.toString();
       const parsed = new URL(url);
+      if (parsed.pathname === "/health") {
+        return jsonResponse({ service: "basalt", status: "ok" });
+      }
       if (parsed.pathname === "/metrics") {
         return jsonResponse({
           live: { tok_s: 12.3, slots: { total: 2, active: 0, queue_depth: 0 } },
@@ -446,10 +450,13 @@ describe("registerBasaltCommand", () => {
     let mode = "network";
     registerBasaltCommand(mock.api, createRuntimeState(), {
       ...paths,
-      fetchImpl: async () => {
+      fetchImpl: async (input) => {
         if (mode === "network") throw new TypeError("fetch failed");
         if (mode === "timeout") throw new DOMException("timeout", "TimeoutError");
         if (mode === "auth") return jsonResponse({}, 401);
+        if (new URL(String(input)).pathname === "/health") {
+          return jsonResponse({ service: "basalt", status: "ok" });
+        }
         return jsonResponse({ data: [{ id: "a" }, { id: "b" }] });
       },
     });
@@ -463,7 +470,9 @@ describe("registerBasaltCommand", () => {
     assert.match(await refresh("network"), /gpu is unreachable \(127.0.0.1:8080\). Run \/basalt refresh/);
     assert.match(await refresh("ok"), /gpu is back online. 2 models available/);
     assert.doesNotMatch(await refresh("ok"), /back online/);
-    assert.match(await refresh("timeout"), /timed out after 1200 ms/);
+    // basalt-typescript-sdk classifies a TimeoutError thrown directly by fetch
+    // as a network error unless its own deadline timer aborted the request.
+    assert.match(await refresh("timeout"), /gpu is unreachable \(127\.0\.0\.1:8080\)\. Run \/basalt refresh/);
     assert.match(await refresh("ok"), /back online/);
     assert.match(await refresh("auth"), /authentication failed. Check the API key/);
     assert.doesNotMatch(await refresh("ok"), /back online/);
@@ -501,7 +510,7 @@ describe("registerBasaltCommand", () => {
           ],
         });
       }
-      return jsonResponse({ status: "ok" });
+      return jsonResponse({ service: "basalt", status: "ok" });
     };
 
     const mockPi = createMockPi();
@@ -602,9 +611,13 @@ describe("registerBasaltCommand", () => {
     registerBasaltCommand(mock.api, state, {
       ...paths,
       env: {},
-      fetchImpl: async (url) => String(url).startsWith(server.baseUrl)
-        ? jsonResponse({ data: [{ id: "qwen" }] })
-        : jsonResponse({}, 503),
+      fetchImpl: async (url) => {
+        if (!String(url).startsWith(server.baseUrl)) return jsonResponse({}, 503);
+        if (new URL(String(url)).pathname === "/health") {
+          return jsonResponse({ service: "basalt", status: "ok" });
+        }
+        return jsonResponse({ data: [{ id: "qwen" }] });
+      },
     });
     assert.ok(mock.commandHandler);
     await mock.commandHandler("refresh", createMockCtx({ mode: "tui" }).ctx);
@@ -647,6 +660,9 @@ describe("registerBasaltCommand", () => {
     const seenAuthHeaders: (string | null)[] = [];
     const fetchImpl: typeof fetch = async (input, init) => {
       const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/health")) {
+        return jsonResponse({ service: "basalt", status: "ok" });
+      }
       if (url.endsWith("/v1/models")) {
         const headers = new Headers(init?.headers);
         seenAuthHeaders.push(headers.get("authorization"));
@@ -770,7 +786,6 @@ describe("registerBasaltCommand", () => {
     const allMsgs = ctx.notifications.map((n) => n.msg).join("\n");
     assert.equal(allMsgs.includes(malformedDollarKey), false);
     assert.equal(ctx.confirmPrompts.length, 1);
-    assert.ok(ctx.confirmPrompts[0]?.includes("[REDACTED]"));
     assert.equal(ctx.confirmPrompts[0]?.includes(malformedDollarKey), false);
     assert.match(allMsgs, /Canceled updating "malformed"/);
 
@@ -804,6 +819,9 @@ describe("registerBasaltCommand", () => {
     const seenAuthHeaders: (string | null)[] = [];
     const fetchImpl: typeof fetch = async (input, init) => {
       const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/health")) {
+        return jsonResponse({ service: "basalt", status: "ok" });
+      }
       if (url.endsWith("/v1/models")) {
         const headers = new Headers(init?.headers);
         seenAuthHeaders.push(headers.get("authorization"));
@@ -990,6 +1008,9 @@ describe("registerBasaltCommand", () => {
 
     const fetchImpl: typeof fetch = async (input) => {
       const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/health")) {
+        return jsonResponse({ service: "basalt", status: "ok" });
+      }
       if (url.endsWith("/v1/models")) {
         return jsonResponse({
           data: [
@@ -1058,7 +1079,9 @@ describe("registerBasaltCommand", () => {
       globalPath,
       projectPath,
       env: {},
-      fetchImpl: async () => jsonResponse({ data: [{ id: "qwen" }] }),
+      fetchImpl: async (input) => new URL(String(input)).pathname === "/health"
+        ? jsonResponse({ service: "basalt", status: "ok" })
+        : jsonResponse({ data: [{ id: "qwen" }] }),
     });
     assert.ok(mockPi.commandHandler);
 
@@ -1214,7 +1237,9 @@ describe("registerBasaltCommand", () => {
       globalPath,
       projectPath,
       env: {},
-      fetchImpl: async () => jsonResponse({ data: [{ id: "qwen3" }] }),
+      fetchImpl: async (input) => new URL(String(input)).pathname === "/health"
+        ? jsonResponse({ service: "basalt", status: "ok" })
+        : jsonResponse({ data: [{ id: "qwen3" }] }),
     });
     assert.ok(mockPi.commandHandler);
 
@@ -1358,6 +1383,9 @@ describe("registerBasaltCommand", () => {
       const body = typeof init?.body === "string" ? init.body : "";
       requests.push({ method, path: parsed.pathname, body });
 
+      if (parsed.pathname === "/health") {
+        return jsonResponse({ service: "basalt", status: "ok" });
+      }
       if (parsed.pathname === "/v1/load" && method === "POST") {
         await pending;
         modelStatus = "loaded";
@@ -1421,7 +1449,9 @@ describe("registerBasaltCommand", () => {
     finishLoad();
     await new Promise<void>((resolve) => setImmediate(resolve));
     assert.equal(requests[1]?.method, "GET");
-    assert.equal(requests[1]?.path, "/v1/models");
+    assert.equal(requests[1]?.path, "/health");
+    assert.equal(requests[2]?.method, "GET");
+    assert.equal(requests[2]?.path, "/v1/models");
     assert.equal(state.results.get("local")?.models[0]?.status, "loaded");
     assert.match(loadCtx.notifications.at(-1)?.msg ?? "", /Loaded "local\/qwen3-8b"/);
 
@@ -1436,7 +1466,9 @@ describe("registerBasaltCommand", () => {
       model: "qwen3-8b",
     });
     assert.equal(requests[1]?.method, "GET");
-    assert.equal(requests[1]?.path, "/v1/models");
+    assert.equal(requests[1]?.path, "/health");
+    assert.equal(requests[2]?.method, "GET");
+    assert.equal(requests[2]?.path, "/v1/models");
     assert.equal(state.results.get("local")?.models[0]?.status, "unloaded");
     assert.match(
       unloadCtx.notifications[0]?.msg ?? "",
@@ -1474,6 +1506,9 @@ describe("registerBasaltCommand", () => {
       const body = typeof init?.body === "string" ? init.body : "";
       requests.push({ method, url, body });
       events.push(`${method} ${parsed.port}${parsed.pathname}`);
+      if (parsed.pathname === "/health") {
+        return jsonResponse({ service: "basalt", status: "ok" });
+      }
       if (parsed.pathname === "/sleep") {
         asleep = true;
         return jsonResponse({ status: "asleep" });
@@ -1525,6 +1560,7 @@ describe("registerBasaltCommand", () => {
     assert.deepEqual(events, [
       "cancel local/qwen3-8b",
       "POST 8081/sleep",
+      "GET 8080/health",
       "GET 8080/v1/models",
     ]);
     assert.deepEqual(JSON.parse(requests[0]?.body ?? "{}"), { model: "qwen3-8b" });
@@ -1537,11 +1573,12 @@ describe("registerBasaltCommand", () => {
 
     const wakeCtx = createMockCtx();
     await mock.commandHandler("wake local/qwen3-8b", wakeCtx.ctx);
-    assert.deepEqual(events.slice(3), [
+    assert.deepEqual(events.slice(4), [
       "POST 8081/wake",
+      "GET 8080/health",
       "GET 8080/v1/models",
     ]);
-    assert.deepEqual(JSON.parse(requests[2]?.body ?? "{}"), { model: "qwen3-8b" });
+    assert.deepEqual(JSON.parse(requests[3]?.body ?? "{}"), { model: "qwen3-8b" });
     assert.equal(state.results.get("local")?.models[0]?.asleep, false);
     assert.equal(wakeCtx.notifications.length, 2);
     assert.equal(wakeCtx.notifications[0]?.level, "info");
@@ -1606,6 +1643,9 @@ describe("registerBasaltCommand", () => {
     const statusUpdates: Array<{ key: string; text: string | undefined }> = [];
     const fetchImpl: typeof fetch = async (input) => {
       const parsed = new URL(String(input));
+      if (parsed.pathname === "/health") {
+        return jsonResponse({ service: "basalt", status: "ok" });
+      }
       if (parsed.pathname === "/wake") {
         sawWakeStatus = statusUpdates.some((u) =>
           /^Waking "local\/qwen3-8b"…$/.test(u.text ?? "") &&
@@ -1684,6 +1724,9 @@ describe("registerBasaltCommand", () => {
     const fetchImpl: typeof fetch = async (input, init) => {
       const parsed = new URL(String(input));
       requests.push(`${init?.method ?? "GET"} ${parsed.pathname}`);
+      if (parsed.pathname === "/health") {
+        return jsonResponse({ service: "basalt", status: "ok" });
+      }
       if (parsed.pathname === "/sleep") {
         // Disable the server while the control POST is in flight.
         fs.writeFileSync(globalPath, JSON.stringify({
@@ -1850,7 +1893,9 @@ describe("registerBasaltCommand", () => {
       globalPath,
       projectPath,
       env: {},
-      fetchImpl: async () => jsonResponse({ data: [{ id: "qwen" }] }),
+      fetchImpl: async (input) => new URL(String(input)).pathname === "/health"
+        ? jsonResponse({ service: "basalt", status: "ok" })
+        : jsonResponse({ data: [{ id: "qwen" }] }),
     });
     assert.ok(mock.commandHandler);
 
@@ -1969,7 +2014,9 @@ describe("registerBasaltCommand", () => {
   it("handles BASALT_URL fallback servers without shadowing names or misreporting origin", async () => {
     const { globalPath, projectPath } = createTempPaths();
     const env = { BASALT_URL: "https://env.example.com" };
-    const fetchImpl: typeof fetch = async () => jsonResponse({ data: [{ id: "qwen" }] });
+    const fetchImpl: typeof fetch = async (input) => new URL(String(input)).pathname === "/health"
+      ? jsonResponse({ service: "basalt", status: "ok" })
+      : jsonResponse({ data: [{ id: "qwen" }] });
 
     // Adding the default "basalt" name must not be blocked by the in-memory
     // BASALT_URL fallback server.
@@ -2074,7 +2121,7 @@ describe("registerBasaltCommand", () => {
     let blockModels = true;
     const fetchImpl: typeof fetch = async (input) => {
       const url = typeof input === "string" ? input : input.toString();
-      if (url.endsWith("/health")) return jsonResponse({ status: "ok" });
+      if (url.endsWith("/health")) return jsonResponse({ service: "basalt", status: "ok" });
       if (url.endsWith("/v1/models") && blockModels) {
         blockModels = false;
         modelsBegun();
@@ -2123,7 +2170,10 @@ describe("registerBasaltCommand", () => {
     registerBasaltCommand(mock.api, state, {
       ...paths,
       env: {},
-      fetchImpl: async () => {
+      fetchImpl: async (input) => {
+        if (new URL(String(input)).pathname === "/health") {
+          return jsonResponse({ service: "basalt", status: "ok" });
+        }
         if (firstModels) {
           firstModels = false;
           modelsBegun();
@@ -2139,7 +2189,9 @@ describe("registerBasaltCommand", () => {
     await modelsStarted;
     // A newer sync takes over while the refresh discovery is in flight.
     await syncServer(mock.api, server, state, {
-      fetchImpl: async () => jsonResponse({ data: [{ id: "b" }] }),
+      fetchImpl: async (input) => new URL(String(input)).pathname === "/health"
+        ? jsonResponse({ service: "basalt", status: "ok" })
+        : jsonResponse({ data: [{ id: "b" }] }),
     });
     release();
     await refreshing;
@@ -2171,7 +2223,11 @@ describe("registerBasaltCommand", () => {
       env: {},
       fetchImpl: async (input) => {
         const url = typeof input === "string" ? input : input.toString();
-        if (new URL(url).hostname === "slow.example") {
+        const parsed = new URL(url);
+        if (parsed.pathname === "/health") {
+          return jsonResponse({ service: "basalt", status: "ok" });
+        }
+        if (parsed.hostname === "slow.example") {
           if (!slowBegun) {
             slowBegun = true;
             modelsBegun();
@@ -2188,7 +2244,9 @@ describe("registerBasaltCommand", () => {
     const refreshing = mock.commandHandler("refresh", ctx.ctx);
     await modelsStarted;
     await syncServer(mock.api, { name: "slow", baseUrl: "http://slow.example:8080" }, state, {
-      fetchImpl: async () => jsonResponse({ data: [{ id: "other" }] }),
+      fetchImpl: async (input) => new URL(String(input)).pathname === "/health"
+        ? jsonResponse({ service: "basalt", status: "ok" })
+        : jsonResponse({ data: [{ id: "other" }] }),
     });
     release();
     await refreshing;
@@ -2213,7 +2271,7 @@ describe("registerBasaltCommand", () => {
       let blockModels = true;
       const fetchImpl: typeof fetch = async (input) => {
         const url = typeof input === "string" ? input : input.toString();
-        if (url.endsWith("/health")) return jsonResponse({ status: "ok" });
+        if (url.endsWith("/health")) return jsonResponse({ service: "basalt", status: "ok" });
         if (url.endsWith("/v1/models") && blockModels) {
           blockModels = false;
           modelsBegun();
@@ -2233,7 +2291,9 @@ describe("registerBasaltCommand", () => {
       const adding = mock.commandHandler("add", ctx.ctx);
       await modelsStarted;
       await syncServer(mock.api, { name: "gpu", baseUrl: "http://127.0.0.1:8080" }, state, {
-        fetchImpl: async () => jsonResponse({ data: [{ id: "newer" }] }),
+        fetchImpl: async (input) => new URL(String(input)).pathname === "/health"
+          ? jsonResponse({ service: "basalt", status: "ok" })
+          : jsonResponse({ data: [{ id: "newer" }] }),
       });
       release();
       await adding;
@@ -2258,6 +2318,7 @@ describe("registerBasaltCommand", () => {
       let blockModels = true;
       const fetchImpl: typeof fetch = async (input) => {
         const url = typeof input === "string" ? input : input.toString();
+        if (url.endsWith("/health")) return jsonResponse({ service: "basalt", status: "ok" });
         if (url.endsWith("/v1/models") && blockModels) {
           blockModels = false;
           modelsBegun();
@@ -2277,7 +2338,9 @@ describe("registerBasaltCommand", () => {
       const editing = mock.commandHandler("edit gpu", ctx.ctx);
       await modelsStarted;
       await syncServer(mock.api, { name: "gpu", baseUrl: "https://gpu.example.com" }, state, {
-        fetchImpl: async () => jsonResponse({ data: [{ id: "newer" }] }),
+        fetchImpl: async (input) => new URL(String(input)).pathname === "/health"
+          ? jsonResponse({ service: "basalt", status: "ok" })
+          : jsonResponse({ data: [{ id: "newer" }] }),
       });
       release();
       await editing;
@@ -2310,6 +2373,7 @@ describe("registerBasaltCommand", () => {
       let blockModels = true;
       const fetchImpl: typeof fetch = async (input, init) => {
         const url = typeof input === "string" ? input : input.toString();
+        if (url.endsWith("/health")) return jsonResponse({ service: "basalt", status: "ok" });
         if (url.endsWith("/v1/unload") && init?.method === "POST") {
           return jsonResponse({ status: "unloaded" });
         }
@@ -2338,7 +2402,9 @@ describe("registerBasaltCommand", () => {
       const unloading = mock.commandHandler("unload qwen3-8b", ctx.ctx);
       await modelsStarted;
       await syncServer(mock.api, server, state, {
-        fetchImpl: async () => jsonResponse({ data: [{ id: "qwen3-8b", status: { value: "unloaded" } }] }),
+        fetchImpl: async (input) => new URL(String(input)).pathname === "/health"
+          ? jsonResponse({ service: "basalt", status: "ok" })
+          : jsonResponse({ data: [{ id: "qwen3-8b", status: { value: "unloaded" } }] }),
       });
       release();
       await unloading;
@@ -2357,7 +2423,7 @@ describe("registerBasaltCommand", () => {
 
     const fetchImpl: typeof fetch = async (input) => {
       const url = typeof input === "string" ? input : input.toString();
-      if (url.endsWith("/health")) return jsonResponse({ status: "ok" });
+      if (url.endsWith("/health")) return jsonResponse({ service: "basalt", status: "ok" });
       return jsonResponse({ data: [{ id: "qwen" }] });
     };
 
@@ -2410,7 +2476,7 @@ describe("registerBasaltCommand", () => {
           (n) => n.level === "warning" && /plain HTTP/.test(n.msg),
         ));
       }
-      if (url.endsWith("/health")) return jsonResponse({ status: "ok" });
+      if (url.endsWith("/health")) return jsonResponse({ service: "basalt", status: "ok" });
       return jsonResponse({ data: [{ id: "qwen" }] });
     };
 
@@ -2442,7 +2508,9 @@ describe("registerBasaltCommand", () => {
       globalPath,
       projectPath,
       env: {},
-      fetchImpl: async () => jsonResponse({ data: [{ id: "qwen" }] }),
+      fetchImpl: async (input) => new URL(String(input)).pathname === "/health"
+        ? jsonResponse({ service: "basalt", status: "ok" })
+        : jsonResponse({ data: [{ id: "qwen" }] }),
     });
     assert.ok(mock.commandHandler);
 

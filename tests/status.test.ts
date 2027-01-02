@@ -3,9 +3,10 @@ import { describe, it } from "node:test";
 import { mapBasaltModels } from "../src/mapper.ts";
 import { createStatus } from "../src/status.ts";
 import { createRuntimeState } from "../src/sync.ts";
-import type { BasaltServerConfig, PiCommandContext, PiExtensionAPI } from "../src/types.ts";
+import type { BasaltModelState, BasaltServerConfig, PiCommandContext, PiExtensionAPI } from "../src/types.ts";
+import { makeBasaltModel } from "./helpers/basalt-model.ts";
 
-function setup(loadOnSelect?: BasaltServerConfig["loadOnSelect"], status = "unloaded") {
+function setup(loadOnSelect?: BasaltServerConfig["loadOnSelect"], status: BasaltModelState = "unloaded") {
   const handlers = new Map<string, Parameters<PiExtensionAPI["on"]>[1]>();
   const pi: PiExtensionAPI = {
     on(event, handler) { handlers.set(event, handler); },
@@ -14,8 +15,8 @@ function setup(loadOnSelect?: BasaltServerConfig["loadOnSelect"], status = "unlo
   const state = createRuntimeState();
   const server = { name: "gpu", baseUrl: "http://localhost", loadOnSelect };
   const { mapped } = mapBasaltModels([
-    { id: "base", status: { value: status } },
-    { id: "adapter", parent: "base", status: { value: status } },
+    makeBasaltModel({ id: "base", state: status, stateRaw: status }),
+    makeBasaltModel({ id: "adapter", parent: "base", state: status, stateRaw: status }),
   ], server);
   state.results.set("gpu", {
     ok: true, latencyMs: 1, server, models: mapped, skippedFailed: [], hasStarting: false,
@@ -70,7 +71,7 @@ describe("Basalt model status", () => {
   });
 
   it("avoids prompts in RPC and when ready", async () => {
-    for (const status of ["loaded", "unloaded"]) {
+    for (const status of ["loaded", "unloaded"] as const) {
       const s = setup("ask", status);
       if (status === "unloaded") s.ctx.mode = "rpc";
       await s.select();

@@ -2,8 +2,10 @@ import { REASONING_BUDGET_LEVELS, normalizeBaseUrl } from "./config.ts";
 import { normalizeSecrets, redactSecrets, sanitizeText } from "./sanitize.ts";
 import type {
   BasaltApiProtocol,
+  BasaltModel,
+  BasaltModelCard,
+  BasaltModelKv,
   BasaltModelOverride,
-  BasaltModelRow,
   BasaltServerConfig,
   HostKind,
   MappedBasaltModel,
@@ -213,176 +215,111 @@ const CANONICAL_MODEL_STATUSES = new Set([
   "asleep",
 ]);
 
-/** Maximum nested plain-object depth copied from display metadata records. */
-const MAX_DISPLAY_RECORD_DEPTH = 8;
-
-/**
- * Copies a JSON-like record from a model row, keeping only display-safe
- * primitives, arrays of primitives and nested plain objects up to a bounded
- * depth so pathologically nested payloads can never exhaust the stack.
- */
-function cloneDisplayRecord(
-  value: unknown,
-  depth = 0,
-): Record<string, unknown> | undefined {
-  if (!isPlainObject(value)) return undefined;
-  const out: Record<string, unknown> = {};
-  for (const [key, entry] of Object.entries(value)) {
-    if (!key.trim()) continue;
-    if (
-      typeof entry === "string" ||
-      typeof entry === "boolean" ||
-      entry === null ||
-      (typeof entry === "number" && Number.isFinite(entry))
-    ) {
-      out[key] = entry;
-    } else if (Array.isArray(entry)) {
-      out[key] = entry.filter((item): item is string | number | boolean =>
-        typeof item === "string" ||
-        typeof item === "boolean" ||
-        (typeof item === "number" && Number.isFinite(item)));
-    } else if (isPlainObject(entry) && depth < MAX_DISPLAY_RECORD_DEPTH) {
-      const nested = cloneDisplayRecord(entry, depth + 1);
-      if (nested !== undefined) out[key] = nested;
-    }
-  }
-  return Object.keys(out).length > 0 ? out : undefined;
+function redactStringArray(
+  values: readonly string[] | null,
+  secrets: string[],
+): string[] | null {
+  if (values === null) return null;
+  return values.map((entry) => redactSecrets(entry, secrets));
 }
 
-/** Recursively redacts string values and keys in a display record. */
-function redactDisplayValue(value: unknown, secrets: string[]): unknown {
-  if (typeof value === "string") return redactSecrets(value, secrets);
-  if (Array.isArray(value)) {
-    return value.map((item) =>
-      typeof item === "string" ? redactSecrets(item, secrets) : item);
-  }
-  if (isPlainObject(value)) {
-    const out: Record<string, unknown> = {};
-    for (const [key, entry] of Object.entries(value)) {
-      out[redactSecrets(key, secrets)] = redactDisplayValue(entry, secrets);
-    }
-    return out;
-  }
-  return value;
+function redactKv(kv: BasaltModelKv | null, secrets: string[]): BasaltModelKv | null {
+  if (kv === null) return null;
+  return {
+    supported: redactStringArray(kv.supported, secrets),
+    default: kv.default !== null ? redactSecrets(kv.default, secrets) : null,
+    experimental: redactStringArray(kv.experimental, secrets),
+  };
+}
+
+function redactCard(card: BasaltModelCard | null, secrets: string[]): BasaltModelCard | null {
+  if (card === null) return null;
+  return {
+    ...card,
+    kv: card.kv !== null ? redactSecrets(card.kv, secrets) : null,
+  };
 }
 
 /**
- * Redacts known secrets from a normalized row's display fields in-place.
- * Canonical protocol statuses are preserved so a secret matching a status
- * token cannot alter model classification; arbitrary status strings are
- * redacted. Returns `false` when an identifier (`id` or `parent`) reflects a
- * secret so callers drop the row rather than displaying a broken identifier.
+ * Redacts known secrets from a normalized `BasaltModel`'s display fields,
+ * returning a redacted shallow copy. Canonical protocol statuses are preserved
+ * so a secret matching a status token cannot alter model classification;
+ * arbitrary status strings are redacted. Returns `null` when an identifier
+ * (`id` or `parent`) reflects a secret so callers drop the row rather than
+ * displaying a broken identifier.
  */
-function redactModelRow(row: BasaltModelRow, secrets: string[]): boolean {
+function redactBasaltModel(model: BasaltModel, secrets: string[]): BasaltModel | null {
   const normalizedSecrets = normalizeSecrets(secrets);
-  if (normalizedSecrets.length === 0) return true;
+  if (normalizedSecrets.length === 0) return model;
 
-  if (redactSecrets(row.id, normalizedSecrets) !== row.id) {
-    return false;
+  if (redactSecrets(model.id, normalizedSecrets) !== model.id) {
+    return null;
   }
-  if (row.parent !== undefined && redactSecrets(row.parent, normalizedSecrets) !== row.parent) {
-    return false;
-  }
-
-  if (row.status !== undefined) {
-    if (!CANONICAL_MODEL_STATUSES.has(row.status.value)) {
-      row.status.value = redactSecrets(row.status.value, normalizedSecrets);
-    }
-    if (typeof row.status.error === "string") {
-      row.status.error = redactSecrets(row.status.error, normalizedSecrets);
-    }
-  }
-  if (row.reasoning?.supported_efforts) {
-    row.reasoning.supported_efforts = row.reasoning.supported_efforts.map((effort) =>
-      redactSecrets(effort, normalizedSecrets),
-    );
-  }
-  if (typeof row.reasoning?.default_effort === "string") {
-    row.reasoning.default_effort = redactSecrets(row.reasoning.default_effort, normalizedSecrets);
-  }
-  if (row.kv !== undefined) {
-    const redacted = redactDisplayValue(row.kv, normalizedSecrets);
-    row.kv = isPlainObject(redacted) ? redacted : undefined;
-  }
-  if (row.basalt !== undefined) {
-    const redacted = redactDisplayValue(row.basalt, normalizedSecrets);
-    row.basalt = isPlainObject(redacted) ? redacted : undefined;
+  if (
+    model.parent !== null &&
+    redactSecrets(model.parent, normalizedSecrets) !== model.parent
+  ) {
+    return null;
   }
 
-  return true;
+  const stateRaw =
+    model.stateRaw !== null && !CANONICAL_MODEL_STATUSES.has(model.stateRaw)
+      ? redactSecrets(model.stateRaw, normalizedSecrets)
+      : model.stateRaw;
+  const stateError =
+    model.stateError !== null
+      ? redactSecrets(model.stateError, normalizedSecrets)
+      : null;
+  const reasoning = model.reasoning !== null
+    ? {
+        supportedEfforts: model.reasoning.supportedEfforts.map((effort) =>
+          redactSecrets(effort, normalizedSecrets),
+        ),
+        defaultEffort:
+          model.reasoning.defaultEffort !== null
+            ? redactSecrets(model.reasoning.defaultEffort, normalizedSecrets)
+            : null,
+      }
+    : null;
+  const kv = redactKv(model.kv, normalizedSecrets);
+  const card = redactCard(model.card, normalizedSecrets);
+
+  return {
+    ...model,
+    stateRaw,
+    stateError,
+    reasoning,
+    kv,
+    card,
+  };
 }
 
-function asFiniteNumber(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+export interface MapBasaltModelOptions {
+  /** Mark the mapped model as a provisional cached entry without mutating the source model. */
+  cached?: boolean;
 }
 
-// Keeps only string entries; non-string junk in arrays is dropped.
-function asStringArray(value: unknown): string[] | undefined {
-  if (!Array.isArray(value)) return undefined;
-  return value.filter((entry): entry is string => typeof entry === "string");
+function resolveModelStatus(
+  model: BasaltModel,
+  options?: MapBasaltModelOptions,
+): string {
+  if (options?.cached) return "cached";
+  if (model.state === "unknown") {
+    const raw = asNonEmptyString(model.stateRaw);
+    return raw ?? "loaded";
+  }
+  return model.state;
 }
 
 /**
- * Normalises one untrusted `/v1/models` row into a `BasaltModelRow`.
- * Returns `null` when the row is not a plain object or has no valid id, so
- * callers can drop it. All other fields are normalised: wrong types become
- * missing/defaults instead of throwing later in the mapping pipeline.
+ * Normalizes a `BasaltModel` input safely: returns `null` when the value is
+ * not an object with a non-empty string `id`.
  */
-function normalizeModelRow(value: unknown): BasaltModelRow | null {
+function ensureBasaltModel(value: unknown): BasaltModel | null {
   if (!isPlainObject(value)) return null;
   const id = asNonEmptyString(value.id);
   if (id === undefined) return null;
-
-  const row: BasaltModelRow = { id };
-
-  const parent = asNonEmptyString(value.parent);
-  if (parent !== undefined) row.parent = parent;
-
-  const status = asObject(value.status);
-  const statusValue = asNonEmptyString(status?.value) ?? "loaded";
-  const statusError = typeof status?.error === "string" ? status.error : undefined;
-  row.status = statusError === undefined ? { value: statusValue } : { value: statusValue, error: statusError };
-
-  if (value.asleep === true) row.asleep = true;
-
-  const contextLength = asFiniteNumber(value.context_length);
-  if (contextLength !== undefined) row.context_length = contextLength;
-
-  const meta = asObject(value.meta);
-  const nCtx = asFiniteNumber(meta?.n_ctx);
-  if (nCtx !== undefined) row.meta = { n_ctx: nCtx };
-
-  const architecture = asObject(value.architecture);
-  const inputModalities = asStringArray(architecture?.input_modalities)?.map((m) => m.toLowerCase());
-  if (inputModalities !== undefined) {
-    row.architecture = { input_modalities: inputModalities };
-  }
-
-  const reasoning = asObject(value.reasoning);
-  const supportedEfforts = asStringArray(reasoning?.supported_efforts);
-  if (supportedEfforts !== undefined || typeof reasoning?.default_effort === "string") {
-    row.reasoning = {
-      ...(supportedEfforts !== undefined ? { supported_efforts: supportedEfforts } : {}),
-      ...(typeof reasoning?.default_effort === "string"
-        ? { default_effort: reasoning.default_effort }
-        : {}),
-    };
-  }
-
-  const kv = cloneDisplayRecord(value.kv);
-  if (kv !== undefined) row.kv = kv;
-  const basalt = cloneDisplayRecord(value.basalt);
-  if (basalt !== undefined) row.basalt = basalt;
-
-  const running = asFiniteNumber(value.running);
-  if (running !== undefined) row.running = running;
-  const queued = asFiniteNumber(value.queued);
-  if (queued !== undefined) row.queued = queued;
-
-  const parkedMib = asFiniteNumber(value.parked_mib);
-  if (parkedMib !== undefined) row.parked_mib = parkedMib;
-
-  return row;
+  return value as unknown as BasaltModel;
 }
 
 /** Header pinning each conversation to one Basalt slot (user override wins). */
@@ -461,31 +398,36 @@ function buildReasoningBudgets(
 
 /**
  * Builds the mapped display model from an already-normalized (and, when the
- * caller redacted secrets, already-redacted) row. Pure mapping only: no
- * status filtering, no normalization and no redaction happen here, so
- * callers decide once per row whether it is failed/unloaded and whether its
- * error text still needs redaction.
+ * caller redacted secrets, already-redacted) `BasaltModel`. Pure mapping only:
+ * no status filtering and no redaction happen here, so callers decide once per
+ * model whether it is failed/unloaded and whether its error text still needs
+ * redaction.
  */
 function buildMappedModel(
-  normalized: BasaltModelRow,
+  model: BasaltModel,
   server: BasaltServerConfig,
   host: HostKind = "pi",
+  options?: MapBasaltModelOptions,
 ): MappedBasaltModel {
-  const status = normalized.status?.value ?? "loaded";
+  const status = resolveModelStatus(model, options);
 
-  const override = server.modelOverrides?.[normalized.id];
+  const override = server.modelOverrides?.[model.id];
   const contextWindow =
     (override?.contextWindow && override.contextWindow > 0 ? override.contextWindow : undefined) ??
-    (normalized.context_length && normalized.context_length > 0 ? normalized.context_length : undefined) ??
-    (normalized.meta?.n_ctx && normalized.meta.n_ctx > 0 ? normalized.meta.n_ctx : undefined) ??
+    (model.contextLength !== null && model.contextLength > 0 ? model.contextLength : undefined) ??
     DEFAULT_CONTEXT_WINDOW;
 
   const maxTokens = computeMaxTokens(contextWindow, server.maxTokensCap, override?.maxTokens);
 
-  // Modalities are already lower-cased strings; unknown entries are ignored.
-  const rawModalities = normalized.architecture?.input_modalities ?? ["text"];
-  const hasImage = rawModalities.includes("image");
-  const hasVideo = rawModalities.includes("video");
+  const rawModalities = model.inputModalities
+    ? model.inputModalities.map((m) => m.toLowerCase())
+    : [];
+  const hasImage =
+    model.capabilities?.vision === true || rawModalities.includes("image");
+  const hasVideo =
+    model.capabilities?.video === true ||
+    model.card?.video === true ||
+    rawModalities.includes("video");
   const input: PiModelInputModality[] = ["text"];
   if (hasImage) {
     input.push("image");
@@ -494,8 +436,10 @@ function buildMappedModel(
     input.push("video");
   }
 
-  const supportedEfforts = normalized.reasoning?.supported_efforts ?? [];
-  const defaultEffort = normalized.reasoning?.default_effort ?? null;
+  const supportedEfforts = model.reasoning?.supportedEfforts
+    ? [...model.reasoning.supportedEfforts]
+    : [];
+  const defaultEffort = model.reasoning?.defaultEffort ?? null;
   const thinkingLevelMap = host === "pi" ? buildThinkingLevelMap(supportedEfforts) : undefined;
   const ompThinking = host === "omp" ? buildOmpThinking(supportedEfforts) : undefined;
   const reasoning =
@@ -511,16 +455,16 @@ function buildMappedModel(
     ? buildReasoningBudgets(override, api)
     : undefined;
 
-  const asleep = normalized.asleep === true;
+  const asleep = options?.cached ? false : model.asleep === true;
   const config: PiProviderChatModelConfig = {
-    id: normalized.id,
+    id: model.id,
     // oh-my-pi shows the model name in its footer and model rows without the
     // ID, so its name is the state prefix plus the model ID. Pi renders the ID
     // next to the name and keeps the state-prefixed capability summary.
     name:
       override?.name ??
       (host === "omp"
-        ? formatOmpModelName(normalized.id, status, asleep)
+        ? formatOmpModelName(model.id, status, asleep)
         : formatModelDisplayName({
           contextWindow,
           hasImage,
@@ -553,96 +497,107 @@ function buildMappedModel(
   }
 
   return {
-    raw: normalized,
+    raw: model,
     config,
     hasVideo,
     hasImage,
     supportedEfforts,
     defaultEffort,
     status,
-    statusError: normalized.status?.error,
+    statusError: model.stateError ?? undefined,
     asleep,
-    parent: normalized.parent,
+    parent: model.parent ?? undefined,
   };
 }
 
 export function mapBasaltModel(
-  row: unknown,
+  modelInput: unknown,
   server: BasaltServerConfig,
   secrets: string[] = [],
   host: HostKind = "pi",
+  options?: MapBasaltModelOptions,
 ): MappedBasaltModel | null {
-  const normalized = normalizeModelRow(row);
-  if (normalized === null) return null;
+  const model = ensureBasaltModel(modelInput);
+  if (model === null) return null;
   // Classify status before redaction so credentials matching protocol status
   // tokens cannot alter filtering.
-  const status = normalized.status?.value ?? "loaded";
+  const status = resolveModelStatus(model, options);
   // Server-supplied fields may echo credentials: drop rows whose identifiers
   // reflect a secret and redact all remaining display fields before mapping.
-  if (!redactModelRow(normalized, secrets)) return null;
+  const redacted = redactBasaltModel(model, secrets);
+  if (redacted === null) return null;
 
-  if (status === "failed") {
+  if (!options?.cached && status === "failed") {
     return null;
   }
-  if ((status === "unloaded" || normalized.asleep === true) && server.includeUnloaded === false) {
+  if (
+    !options?.cached &&
+    (status === "unloaded" || model.asleep === true) &&
+    server.includeUnloaded === false
+  ) {
     return null;
   }
-  return buildMappedModel(normalized, server, host);
+  return buildMappedModel(redacted, server, host, options);
 }
 
 /**
  * Builds a display model for `/basalt info` from an already-normalized and
- * already-redacted failed row (e.g. an entry of a sync result's
- * `skippedFailed`). The stored row is neither mutated nor redacted again;
- * only the display mapping runs. Returns null when the row cannot produce a
+ * already-redacted failed model (e.g. an entry of a sync result's
+ * `skippedFailed`). The stored model is neither mutated nor redacted again;
+ * only the display mapping runs. Returns null when the input cannot produce a
  * display model.
  */
 export function mapBasaltModelForDetails(
-  row: unknown,
+  modelInput: unknown,
   server: BasaltServerConfig,
   host: HostKind = "pi",
 ): MappedBasaltModel | null {
-  const normalized = normalizeModelRow(row);
-  if (normalized === null) return null;
-  return buildMappedModel(normalized, server, host);
+  const model = ensureBasaltModel(modelInput);
+  if (model === null) return null;
+  return buildMappedModel(model, server, host);
 }
 
 export function mapBasaltModels(
-  rows: unknown[],
+  rows: readonly unknown[],
   server: BasaltServerConfig,
   secrets: string[] = [],
   host: HostKind = "pi",
+  options?: MapBasaltModelOptions,
 ): {
   mapped: MappedBasaltModel[];
-  skippedFailed: BasaltModelRow[];
-  hidden?: BasaltModelRow[];
+  skippedFailed: BasaltModel[];
+  hidden?: BasaltModel[];
   hasStarting: boolean;
 } {
   const mapped: MappedBasaltModel[] = [];
-  const skippedFailed: BasaltModelRow[] = [];
-  const hidden: BasaltModelRow[] = [];
+  const skippedFailed: BasaltModel[] = [];
+  const hidden: BasaltModel[] = [];
 
   let hasStarting = false;
   for (const entry of rows) {
-    const normalized = normalizeModelRow(entry);
-    // Rows without a plain-object shape or a valid id are dropped silently.
-    if (normalized === null) continue;
+    const model = ensureBasaltModel(entry);
+    if (model === null) continue;
     // Classify status before redaction so credentials matching protocol status
     // tokens cannot alter filtering, skippedFailed or hasStarting.
-    const status = normalized.status?.value ?? "loaded";
-    if (!redactModelRow(normalized, secrets)) continue;
-    if (status === "failed") {
-      skippedFailed.push(normalized);
+    const status = resolveModelStatus(model, options);
+    const redacted = redactBasaltModel(model, secrets);
+    if (redacted === null) continue;
+    if (!options?.cached && status === "failed") {
+      skippedFailed.push(redacted);
       continue;
     }
-    if ((status === "unloaded" || normalized.asleep === true) && server.includeUnloaded === false) {
-      hidden.push(normalized);
+    if (
+      !options?.cached &&
+      (status === "unloaded" || model.asleep === true) &&
+      server.includeUnloaded === false
+    ) {
+      hidden.push(redacted);
       continue;
     }
-    if (status === "starting") {
+    if (!options?.cached && status === "starting") {
       hasStarting = true;
     }
-    mapped.push(buildMappedModel(normalized, server, host));
+    mapped.push(buildMappedModel(redacted, server, host, options));
   }
 
   return {

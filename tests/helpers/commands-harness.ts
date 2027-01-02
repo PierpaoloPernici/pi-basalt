@@ -9,6 +9,7 @@ import type {
   PiModelRegistry,
   PiProviderConfigInput,
 } from "../../src/types.ts";
+import { makeBasaltModel } from "./basalt-model.ts";
 
 export interface RecordedNotification {
   msg: string;
@@ -152,7 +153,7 @@ export function makeModel(
 ): MappedBasaltModel {
   const { id, ...rest } = overrides;
   return {
-    raw: { id },
+    raw: makeBasaltModel({ id }),
     config: {
       id,
       name: id,

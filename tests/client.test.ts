@@ -11,6 +11,7 @@ import {
   answerNow,
   buildAuthHeaders,
   createServerBasaltClient,
+  discoverServer,
   fetchHealth,
   fetchMetrics,
   fetchModels,
@@ -22,6 +23,7 @@ import {
 } from "../src/client.ts";
 import { formatClientError } from "../src/commands/shared.ts";
 import type { BasaltServerConfig } from "../src/types.ts";
+import { makeBasaltModel } from "./helpers/basalt-model.ts";
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -362,40 +364,42 @@ describe("signal option", () => {
       return jsonResponse({ status: "ok", service: "basalt", data: [], loaded: true, unloaded: true });
     };
 
-    // fetchHealth uses the SDK transport, which detaches its internal signal
-    // listener in `finally` once the request completes; verify abort propagation
-    // while the request is in flight, and verify the remaining helpers still
-    // share the caller signal directly.
-    const inFlightController = new AbortController();
-    let inFlightSignal: AbortSignal | undefined;
-    let inFlightAborted = false;
-    await assert.rejects(
-      () =>
-        fetchHealth("http://localhost:8080", {
-          signal: inFlightController.signal,
-          fetchImpl: async (_input, init) => {
-            inFlightSignal = init?.signal ?? undefined;
+    // fetchHealth and fetchModels use the SDK transport, which detaches its
+    // internal signal listener in `finally` once the request completes; verify
+    // abort propagation while each request is in flight, and verify the
+    // remaining helpers still share the caller signal directly.
+    for (const runInFlight of [
+      (signal: AbortSignal, fn: typeof fetch) =>
+        fetchHealth("http://localhost:8080", { signal, fetchImpl: fn }),
+      (signal: AbortSignal, fn: typeof fetch) =>
+        fetchModels(server, { env, signal, fetchImpl: fn }),
+    ]) {
+      const inFlightController = new AbortController();
+      let inFlightAborted = false;
+      await assert.rejects(
+        () =>
+          runInFlight(inFlightController.signal, async (_input, init) => {
+            const inFlightSignal = init?.signal ?? undefined;
             assert.ok(inFlightSignal);
             assert.equal(inFlightSignal.aborted, false);
             inFlightController.abort();
             inFlightAborted = inFlightSignal.aborted;
-            return jsonResponse({ status: "ok", service: "basalt" });
-          },
-        }),
-      (err: unknown) => {
-        assert.ok(err instanceof BasaltClientError);
-        assert.equal(err.code, "timeout");
-        assert.equal(err.sdkKind, "aborted");
-        return true;
-      },
-    );
-    assert.equal(inFlightAborted, true);
+            return jsonResponse({ status: "ok", service: "basalt", data: [] });
+          }),
+        (err: unknown) => {
+          assert.ok(err instanceof BasaltClientError);
+          assert.equal(err.code, "timeout");
+          assert.equal(err.sdkKind, "aborted");
+          return true;
+        },
+      );
+      assert.equal(inFlightAborted, true);
+    }
 
-    await fetchModels(server, { env, fetchImpl, signal: controller.signal });
     await loadModel(server, "m", { env, fetchImpl, signal: controller.signal });
     await unloadModel(server, "m", { env, fetchImpl, signal: controller.signal });
 
-    assert.equal(seenSignals.length, 3);
+    assert.equal(seenSignals.length, 2);
     // The caller signal is combined with the timeout signal, so the request
     // signal aborts when the caller signal does.
     for (const signal of seenSignals) {
@@ -577,7 +581,11 @@ describe("fetchModels", () => {
     assert.equal(seenUrl, "https://gpu.example.com/proxy/v1/models");
     assert.equal(seenHeaders.get("authorization"), "Bearer secret-abc");
     assert.equal(seenHeaders.get("x-client"), "pi");
-    assert.deepEqual(result.models, [{ id: "model-1" }]);
+    assert.deepEqual(result.models, [
+      makeBasaltModel({ id: "model-1", state: "unknown", stateRaw: null, asleep: null }),
+    ]);
+    assert.equal(result.complete, false);
+    assert.equal(result.issues.length, 2);
     assert.equal(typeof result.latencyMs, "number");
     assert.ok(result.latencyMs >= 0);
   });
@@ -588,7 +596,11 @@ describe("fetchModels", () => {
       fetchImpl: async () => jsonResponse({ models: [{ id: "model-2" }] }),
     });
 
-    assert.deepEqual(result.models, [{ id: "model-2" }]);
+    assert.deepEqual(result.models, [
+      makeBasaltModel({ id: "model-2", state: "unknown", stateRaw: null, asleep: null }),
+    ]);
+    assert.equal(result.complete, false);
+    assert.equal(result.issues.length, 2);
   });
 
   it("throws auth error on 401 and 403 without leaking API key", async () => {
@@ -744,10 +756,13 @@ describe("fetchModels", () => {
       (err: unknown) => {
         assert.ok(err instanceof BasaltClientError);
         assert.equal(err.code, "network");
-        // Every non-empty resolved secret is redacted, including short
-        // header values: the echoed value never survives verbatim.
+        // The SDK sanitizes network error messages and never echoes header
+        // values back in the thrown error message.
         assert.equal(err.message.includes("dev"), false);
-        assert.match(err.message, /\[REDACTED\]/);
+        assert.equal(
+          err.message,
+          "Network error reaching Basalt server: The network request failed.",
+        );
         return true;
       },
     );
@@ -1811,5 +1826,57 @@ describe("adaptBasaltError outcome unknown", () => {
     assert.match(formatted, /Basalt server returned HTTP 502: gateway reset/);
     assert.match(formatted, /outcome unknown/);
     assert.match(formatted, /check status before retrying/);
+  });
+});
+
+describe("discoverServer", () => {
+  it("checks /health and /v1/models and returns snapshot, latencyMs and secrets", async () => {
+    const seenUrls: string[] = [];
+    const seenAuth: (string | null)[] = [];
+    const server: BasaltServerConfig = {
+      name: "gpu",
+      baseUrl: "https://gpu.example.com/proxy/v1/",
+      apiKey: "$DISCOVER_KEY",
+      headers: { "X-Custom": "hdr-secret" },
+    };
+
+    const result = await discoverServer(server, {
+      env: { DISCOVER_KEY: "disc-secret" },
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        seenUrls.push(url);
+        seenAuth.push(new Headers(init?.headers).get("authorization"));
+        if (url.endsWith("/health")) {
+          return jsonResponse({ status: "ok", service: "basalt" });
+        }
+        return jsonResponse({
+          data: [{ id: "model-1", status: { value: "loaded" }, meta: { n_ctx: 32768 } }],
+        });
+      },
+    });
+
+    assert.deepEqual(seenUrls, [
+      "https://gpu.example.com/proxy/health",
+      "https://gpu.example.com/proxy/v1/models",
+    ]);
+    // /health is unauthenticated; /v1/models receives the Bearer token.
+    assert.equal(seenAuth[0], null);
+    assert.equal(seenAuth[1], "Bearer disc-secret");
+    assert.equal(result.snapshot.complete, true);
+    assert.deepEqual(result.snapshot.issues, []);
+    assert.deepEqual(result.snapshot.models, [
+      makeBasaltModel({
+        id: "model-1",
+        state: "loaded",
+        stateRaw: "loaded",
+        asleep: null,
+        contextLength: 32768,
+        contextSource: "meta",
+      }),
+    ]);
+    assert.equal(typeof result.latencyMs, "number");
+    assert.ok(result.latencyMs >= 0);
+    assert.ok(result.secrets.includes("disc-secret"));
+    assert.ok(result.secrets.includes("hdr-secret"));
   });
 });

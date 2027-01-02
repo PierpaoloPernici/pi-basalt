@@ -1,11 +1,29 @@
 import type {
+  BasaltDiscoveryIssue,
+  BasaltDiscoverySnapshot,
   BasaltHealth,
   BasaltMetrics,
+  BasaltModel,
+  BasaltModelCard,
+  BasaltModelKv,
+  BasaltModelList,
+  BasaltModelState,
   BasaltStatus,
 } from "basalt-typescript-sdk";
 import type { BasaltClientErrorCode } from "./client.ts";
 
-export type { BasaltHealth, BasaltMetrics, BasaltStatus };
+export type {
+  BasaltDiscoveryIssue,
+  BasaltDiscoverySnapshot,
+  BasaltHealth,
+  BasaltMetrics,
+  BasaltModel,
+  BasaltModelCard,
+  BasaltModelKv,
+  BasaltModelList,
+  BasaltModelState,
+  BasaltStatus,
+};
 
 export type BasaltApiProtocol =
   | "openai-completions"
@@ -19,37 +37,7 @@ export type BasaltModelStatusValue =
   | "starting"
   | "failed";
 
-export interface BasaltModelRow {
-  id: string;
-  object?: string;
-  created?: number;
-  owned_by?: string;
-  source?: string;
-  parent?: string;
-  status?: { value: string; error?: string };
-  asleep?: boolean;
-  context_length?: number;
-  meta?: { n_ctx?: number };
-  architecture?: {
-    input_modalities?: string[];
-    output_modalities?: string[];
-  };
-  reasoning?: {
-    supported_efforts?: string[];
-    default_effort?: string | null;
-  };
-  kv?: Record<string, unknown>;
-  basalt?: Record<string, unknown>;
-  parked_mib?: number | null;
-  running?: number;
-  queued?: number;
-}
-
-export interface BasaltModelsResponse {
-  object?: string;
-  data?: BasaltModelRow[];
-  models?: BasaltModelRow[];
-}
+export type BasaltModelRow = BasaltModel;
 
 export type BasaltHealthResponse = BasaltHealth;
 
@@ -234,7 +222,7 @@ export interface PiExtensionAPI {
 }
 
 export interface MappedBasaltModel {
-  raw: BasaltModelRow;
+  raw: BasaltModel;
   config: PiProviderChatModelConfig;
   hasVideo: boolean;
   hasImage: boolean;
@@ -258,12 +246,18 @@ export interface ServerSyncResult {
   errorCode?: BasaltClientErrorCode;
   latencyMs: number;
   models: MappedBasaltModel[];
-  skippedFailed: BasaltModelRow[];
+  skippedFailed: BasaltModel[];
   /** Rows hidden from public model lists by includeUnloaded: false. */
-  hidden?: BasaltModelRow[];
+  hidden?: BasaltModel[];
   hasStarting: boolean;
   registeredCount: number;
   syncedAt: number;
+  /** Whether the server model list was complete without decode/duplicate issues. */
+  complete?: boolean;
+  /** Non-fatal discovery issues reported by the SDK decoder. */
+  issues?: readonly BasaltDiscoveryIssue[];
+  /** Normalized discovery snapshot from the SDK (used by snapshot caching). */
+  snapshot?: BasaltDiscoverySnapshot;
 }
 
 export interface BasaltRuntimeState {

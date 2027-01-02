@@ -6,6 +6,7 @@ import { beforeEach, describe, it } from "node:test";
 import { createRuntimeState, removeAndUnregisterServer } from "../src/sync.ts";
 import { readModelCache, removeModelCache, writeModelCache } from "../src/cache.ts";
 import type { BasaltServerConfig, MappedBasaltModel } from "../src/types.ts";
+import { makeBasaltModel } from "./helpers/basalt-model.ts";
 
 let tempHome: string;
 beforeEach((t) => {
@@ -22,9 +23,20 @@ function cachePath(): string {
 
 function model(id = "m1"): MappedBasaltModel {
   return {
-    raw: { id, status: { value: "loaded" }, running: 9, queued: 2, basalt: { hidden: "extra" }, context_length: 8192 },
-    config: { id, name: "label", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 8192, maxTokens: 4096 },
-    hasVideo: false, hasImage: false, supportedEfforts: [], defaultEffort: null, status: "loaded", asleep: false,
+    raw: makeBasaltModel({
+      id,
+      state: "loaded",
+      stateRaw: "loaded",
+      running: 9,
+      queued: 2,
+      card: { gpus: null, gpuIds: null, kv: "extra", slots: null, video: null },
+      contextLength: 8192,
+      inputModalities: ["text", "image"],
+      reasoning: { supportedEfforts: ["high"], defaultEffort: "high" },
+      parent: "base-m",
+    }),
+    config: { id, name: "label", reasoning: true, input: ["text", "image"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 8192, maxTokens: 4096 },
+    hasVideo: false, hasImage: true, supportedEfforts: ["high"], defaultEffort: "high", status: "loaded", asleep: false, parent: "base-m",
   };
 }
 
@@ -33,13 +45,25 @@ describe("model cache", () => {
     const server: BasaltServerConfig = { name: "local", baseUrl: "http://localhost", apiKey: "secret" };
     writeModelCache(server, [model()], ["secret"]);
     const rows = readModelCache(server);
-    assert.deepEqual(rows, [{ id: "m1", context_length: 8192 }]);
+    assert.ok(rows);
+    assert.equal(rows.length, 1);
+    const cached = rows[0]!;
+    assert.equal(cached.id, "m1");
+    assert.equal(cached.state, "unknown");
+    assert.equal(cached.stateRaw, "cached");
+    assert.equal(cached.contextLength, 8192);
+    assert.deepEqual(cached.inputModalities, ["text", "image"]);
+    assert.deepEqual(cached.reasoning, { supportedEfforts: ["high"], defaultEffort: "high" });
+    assert.equal(cached.parent, "base-m");
+    assert.equal(cached.running, null);
+    assert.equal(cached.queued, null);
+    assert.equal(cached.card, null);
     const path = cachePath();
     assert.equal(statSync(path).mode & 0o777, 0o600);
     const data = readFileSync(path, "utf8");
     assert.equal(data.includes("secret"), false);
-    assert.equal(data.includes("running"), false);
     assert.equal(data.includes("extra"), false);
+    assert.equal(data.includes('"running":9'), false);
   });
 
   it("deletes only the removed server's cache after a successful removal", () => {

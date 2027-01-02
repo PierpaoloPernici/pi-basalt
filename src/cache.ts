@@ -2,7 +2,7 @@ import { createHash, randomBytes, scryptSync } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { resolveBasaltPaths } from "./config.ts";
-import type { BasaltModelRow, BasaltServerConfig, HostKind, MappedBasaltModel } from "./types.ts";
+import type { BasaltModel, BasaltServerConfig, HostKind, MappedBasaltModel } from "./types.ts";
 
 const TTL_MS = 24 * 60 * 60 * 1000;
 const CACHE_VERSION = 1;
@@ -42,16 +42,16 @@ function isSensitive(server: BasaltServerConfig): boolean {
   return Boolean(server.apiKey || (server.headers && Object.keys(server.headers).length));
 }
 
-function validRows(value: unknown): value is BasaltModelRow[] {
+function validRows(value: unknown): value is BasaltModel[] {
   return Array.isArray(value) && value.length > 0 && value.every((row) =>
-    typeof row === "object" && row !== null && typeof (row as BasaltModelRow).id === "string");
+    typeof row === "object" && row !== null && typeof (row as BasaltModel).id === "string");
 }
 
 export function readModelCache(
   server: BasaltServerConfig,
   env: NodeJS.ProcessEnv = process.env,
   host: HostKind = "pi",
-): BasaltModelRow[] | undefined {
+): BasaltModel[] | undefined {
   try {
     const data = JSON.parse(readFileSync(filePath(server.name, env, host), "utf8")) as Record<string, unknown>;
     if (data.version !== CACHE_VERSION || typeof data.savedAt !== "number" ||
@@ -64,17 +64,43 @@ export function readModelCache(
   }
 }
 
-function cacheRow(model: MappedBasaltModel): BasaltModelRow {
+function cacheRow(model: MappedBasaltModel): BasaltModel {
   const raw = model.raw;
-  const row: BasaltModelRow = { id: model.config.id };
-  if (model.parent !== undefined) row.parent = model.parent;
-  if (typeof raw.context_length === "number") row.context_length = raw.context_length;
-  if (typeof raw.meta?.n_ctx === "number") row.meta = { n_ctx: raw.meta.n_ctx };
-  if (raw.architecture?.input_modalities) row.architecture = { input_modalities: [...raw.architecture.input_modalities] };
-  if (model.supportedEfforts.length || model.defaultEffort !== null) {
-    row.reasoning = { supported_efforts: [...model.supportedEfforts], default_effort: model.defaultEffort };
-  }
-  return row;
+  return {
+    id: model.config.id,
+    state: "unknown",
+    stateRaw: "cached",
+    stateError: null,
+    asleep: null,
+    contextLength: typeof raw.contextLength === "number" ? raw.contextLength : null,
+    contextSource: raw.contextSource ?? null,
+    contextConflicts: [],
+    inputModalities: raw.inputModalities ? [...raw.inputModalities] : null,
+    outputModalities: raw.outputModalities ? [...raw.outputModalities] : null,
+    capabilities: raw.capabilities ?? {
+      tools: null,
+      parallelTools: null,
+      vision: null,
+      video: null,
+      reasoningEffort: null,
+      systemRole: null,
+      preserveReasoning: null,
+    },
+    reasoning: model.supportedEfforts.length || model.defaultEffort !== null
+      ? { supportedEfforts: [...model.supportedEfforts], defaultEffort: model.defaultEffort }
+      : null,
+    source: null,
+    ownedBy: null,
+    created: null,
+    parent: model.parent ?? null,
+    kv: null,
+    card: null,
+    elasticKvCeiling: null,
+    parkedMib: null,
+    running: null,
+    queued: null,
+    props: null,
+  };
 }
 
 export function removeModelCache(
@@ -99,7 +125,13 @@ export function writeModelCache(
   try {
     // Drop any cache row whose whitelisted values still contain a known secret.
     const rows = mapped.map(cacheRow).filter((row) => {
-      const values = [row.id, row.parent, ...(row.architecture?.input_modalities ?? []), ...(row.reasoning?.supported_efforts ?? []), row.reasoning?.default_effort];
+      const values = [
+        row.id,
+        row.parent,
+        ...(row.inputModalities ?? []),
+        ...(row.reasoning?.supportedEfforts ?? []),
+        row.reasoning?.defaultEffort,
+      ];
       return !secrets.some((secret) => secret && values.some((value) => typeof value === "string" && value.includes(secret)));
     });
     if (rows.length === 0) {

@@ -166,6 +166,9 @@ describe("/basalt enable/disable server toggle", () => {
     let fetchCalls = 0;
     const fetchImpl: typeof fetch = async (input) => {
       const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/health")) {
+        return jsonResponse({ service: "basalt", status: "ok" });
+      }
       if (url.endsWith("/v1/models")) {
         fetchCalls += 1;
         return jsonResponse({
@@ -620,6 +623,9 @@ describe("/basalt remove and unload guards", () => {
       const url = typeof input === "string" ? input : input.toString();
       const parsed = new URL(url);
       const method = init?.method ?? "GET";
+      if (parsed.pathname === "/health") {
+        return jsonResponse({ service: "basalt", status: "ok" });
+      }
       events.push(`${method} ${parsed.pathname}`);
       if (parsed.pathname === "/v1/unload") {
         return jsonResponse({ status: "unloaded" });
@@ -697,6 +703,9 @@ describe("/basalt remove and unload guards", () => {
     const fetchImpl: typeof fetch = async (input, init) => {
       const parsed = new URL(String(input));
       const method = init?.method ?? "GET";
+      if (parsed.pathname === "/health") {
+        return jsonResponse({ service: "basalt", status: "ok" });
+      }
       requests.push(`${method} ${parsed.pathname}`);
       if (parsed.pathname === "/v1/unload" && method === "POST") {
         // The configuration changes while the unload POST is in flight.
@@ -828,8 +837,9 @@ describe("/basalt remove and unload guards", () => {
     // Initial sync of the old configuration registers provider/state/token.
     const initial = await syncServer(mock.api, oldServer, state, {
       env: {},
-      fetchImpl: async () =>
-        jsonResponse({ data: [{ id: "one", status: { value: "loaded" } }] }),
+      fetchImpl: async (input) => new URL(String(input)).pathname === "/health"
+        ? jsonResponse({ service: "basalt", status: "ok" })
+        : jsonResponse({ data: [{ id: "one", status: { value: "loaded" } }] }),
     });
     assert.ok(initial.ok);
     const oldToken = state.syncTokens?.get("demo");
@@ -840,6 +850,9 @@ describe("/basalt remove and unload guards", () => {
     const fetchImpl: typeof fetch = async (input, init) => {
       const parsed = new URL(String(input));
       const method = init?.method ?? "GET";
+      if (parsed.pathname === "/health") {
+        return jsonResponse({ service: "basalt", status: "ok" });
+      }
       requests.push(`${method} ${parsed.pathname}`);
       if (parsed.pathname === "/v1/unload" && method === "POST") {
         // The configuration changes while the unload POST is in flight and a
@@ -847,8 +860,9 @@ describe("/basalt remove and unload guards", () => {
         fs.writeFileSync(globalPath, JSON.stringify({ servers: [newServer] }));
         const refreshed = await syncServer(mock.api, newServer, state, {
           env: {},
-          fetchImpl: async () =>
-            jsonResponse({ data: [{ id: "one", status: { value: "unloaded" } }] }),
+          fetchImpl: async (innerInput) => new URL(String(innerInput)).pathname === "/health"
+            ? jsonResponse({ service: "basalt", status: "ok" })
+            : jsonResponse({ data: [{ id: "one", status: { value: "unloaded" } }] }),
         });
         assert.ok(refreshed.ok);
         newToken = state.syncTokens?.get("demo");
@@ -900,8 +914,9 @@ describe("/basalt remove and unload guards", () => {
     // Initial sync of the old configuration registers provider/state/token.
     const initial = await syncServer(mock.api, oldServer, state, {
       env: {},
-      fetchImpl: async () =>
-        jsonResponse({ data: [{ id: "one", status: { value: "loaded" } }] }),
+      fetchImpl: async (input) => new URL(String(input)).pathname === "/health"
+        ? jsonResponse({ service: "basalt", status: "ok" })
+        : jsonResponse({ data: [{ id: "one", status: { value: "loaded" } }] }),
     });
     assert.ok(initial.ok);
 
@@ -914,13 +929,19 @@ describe("/basalt remove and unload guards", () => {
     const fetchImpl: typeof fetch = async (input, init) => {
       const parsed = new URL(String(input));
       const method = init?.method ?? "GET";
+      if (parsed.pathname === "/health") {
+        return jsonResponse({ service: "basalt", status: "ok" });
+      }
       if (parsed.pathname === "/v1/unload" && method === "POST") {
         // The configuration changes while the unload POST is in flight and a
         // new sync for the fresh configuration starts but is still pending.
         fs.writeFileSync(globalPath, JSON.stringify({ servers: [newServer] }));
         syncing = syncServer(mock.api, newServer, state, {
           env: {},
-          fetchImpl: async () => {
+          fetchImpl: async (innerInput) => {
+            if (new URL(String(innerInput)).pathname === "/health") {
+              return jsonResponse({ service: "basalt", status: "ok" });
+            }
             await gate;
             return jsonResponse({ data: [{ id: "one", status: { value: "unloaded" } }] });
           },
@@ -1085,9 +1106,11 @@ describe("/basalt cancels load monitors when servers leave the configuration", (
       globalPath,
       projectPath,
       env: {},
-      fetchImpl: async () => jsonResponse({
-        data: [{ id: "qwen", status: { value: "loaded" }, context_length: 32768 }],
-      }),
+      fetchImpl: async (input) => new URL(String(input)).pathname === "/health"
+        ? jsonResponse({ service: "basalt", status: "ok" })
+        : jsonResponse({
+            data: [{ id: "qwen", status: { value: "loaded" }, context_length: 32768 }],
+          }),
       lifecycle,
     });
     assert.ok(mock.commandHandler);
@@ -1123,9 +1146,11 @@ describe("/basalt cancels load monitors when servers leave the configuration", (
       globalPath,
       projectPath,
       env: {},
-      fetchImpl: async () => jsonResponse({
-        data: [{ id: "qwen", status: { value: "loaded" }, context_length: 32768 }],
-      }),
+      fetchImpl: async (input) => new URL(String(input)).pathname === "/health"
+        ? jsonResponse({ service: "basalt", status: "ok" })
+        : jsonResponse({
+            data: [{ id: "qwen", status: { value: "loaded" }, context_length: 32768 }],
+          }),
       lifecycle,
     });
     assert.ok(mock.commandHandler);

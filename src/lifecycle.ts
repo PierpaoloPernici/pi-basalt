@@ -5,7 +5,7 @@ import { sanitizeText } from "./sanitize.ts";
 import { syncServer } from "./sync.ts";
 import type {
   BasaltHealthResponse,
-  BasaltModelRow,
+  BasaltModel,
   BasaltRuntimeState,
   BasaltServerConfig,
   PiCommandContext,
@@ -103,15 +103,16 @@ function clearStatus(ctx: PiCommandContext, key: string): void {
 }
 
 function statusOf(
-  rows: BasaltModelRow[],
+  rows: BasaltModel[],
   base: string,
   id: string,
 ): { phase: LoadPhase; error?: string } {
   const row = rows.find((m) => m.id === base) ?? rows.find((m) => m.id === id);
   if (!row) return { phase: "unknown" };
-  if (row.status?.value === "failed") return { phase: "failed", error: row.status.error };
-  if (!row.asleep && (row.status?.value ?? "loaded") === "loaded") return { phase: "ready" };
-  if (row.status?.value === "loading" || row.status?.value === "starting") {
+  const state = row.state === "unknown" ? (row.stateRaw ?? "loaded") : row.state;
+  if (state === "failed") return { phase: "failed", error: row.stateError ?? undefined };
+  if (row.asleep !== true && state === "loaded") return { phase: "ready" };
+  if (state === "loading" || state === "starting") {
     return { phase: "loading" };
   }
   return { phase: "idle" };

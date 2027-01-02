@@ -15,6 +15,7 @@ import {
   jsonResponse,
   makeModel,
 } from "./helpers/commands-harness.ts";
+import { makeBasaltModel } from "./helpers/basalt-model.ts";
 
 afterEach(cleanupTempDirs);
 
@@ -1740,9 +1741,13 @@ describe("/basalt refresh with a server argument", () => {
       const { ctx } = createMockCtx({ model: { provider: "local", id: "m" } });
       let efforts = ["low", "high"];
       registerBasaltCommand(mock.api, createRuntimeState(), {
-        ...twoServerConfig(), env: {}, fetchImpl: async () => jsonResponse({
-          data: [{ id: "m", reasoning: { supported_efforts: efforts } }],
-        }),
+        ...twoServerConfig(),
+        env: {},
+        fetchImpl: async (input) => new URL(String(input)).pathname === "/health"
+          ? jsonResponse({ service: "basalt", status: "ok" })
+          : jsonResponse({
+              data: [{ id: "m", reasoning: { supported_efforts: efforts } }],
+            }),
       });
       await mock.commandHandler!("refresh local", ctx);
       let level: "high" | "xhigh" = "high";
@@ -1770,9 +1775,11 @@ describe("/basalt refresh with a server argument", () => {
     registerBasaltCommand(mock.api, createRuntimeState(), {
       ...twoServerConfig(),
       env: {},
-      fetchImpl: async () => jsonResponse({
-        data: [{ id: "m", reasoning: { supported_efforts: ["low", "high"] } }],
-      }),
+      fetchImpl: async (input) => new URL(String(input)).pathname === "/health"
+        ? jsonResponse({ service: "basalt", status: "ok" })
+        : jsonResponse({
+            data: [{ id: "m", reasoning: { supported_efforts: ["low", "high"] } }],
+          }),
     });
     assert.equal(ctx.thinkingLevel, undefined);
     const reapplied: string[] = [];
@@ -1788,7 +1795,11 @@ describe("/basalt refresh with a server argument", () => {
     const paths = twoServerConfig();
     const fetchedHosts: string[] = [];
     const fetchImpl: typeof fetch = async (input) => {
-      fetchedHosts.push(new URL(String(input)).host);
+      const parsed = new URL(String(input));
+      if (parsed.pathname === "/health") {
+        return jsonResponse({ service: "basalt", status: "ok" });
+      }
+      fetchedHosts.push(parsed.host);
       return jsonResponse({
         object: "list",
         data: [{ id: "qwen3-8b", status: { value: "loaded" }, context_length: 32768 }],
@@ -2266,7 +2277,7 @@ describe("/basalt info", () => {
     const state = infoState();
     // An adapter entry whose raw id differs from its server-facing id.
     state.results.get("local")?.models.push(
-      makeModel({ id: "adapter-alias", raw: { id: "adapter-real" }, parent: "qwen3-8b" }),
+      makeModel({ id: "adapter-alias", raw: makeBasaltModel({ id: "adapter-real" }), parent: "qwen3-8b" }),
     );
     const mock = createMockPi();
     registerBasaltCommand(mock.api, state, {
@@ -2309,7 +2320,7 @@ describe("/basalt info", () => {
       latencyMs: 5,
       models: [makeModel({ id: "one", status: "loaded" })],
       skippedFailed: [
-        { id: "two", status: { value: "failed", error: "CUDA out of memory" } },
+        makeBasaltModel({ id: "two", state: "failed", stateRaw: "failed", stateError: "CUDA out of memory" }),
       ],
       hasStarting: false,
       registeredCount: 1,
@@ -2368,7 +2379,7 @@ describe("/basalt info", () => {
       latencyMs: 5,
       models: [],
       skippedFailed: [
-        { id: "qwen3-8b", status: { value: "failed", error: "OOM" } },
+        makeBasaltModel({ id: "qwen3-8b", state: "failed", stateRaw: "failed", stateError: "OOM" }),
       ],
       hasStarting: false,
       registeredCount: 0,

@@ -49,7 +49,10 @@ async function setup(
     };
   }
   const ctx = { ui } as PiCommandContext;
-  await syncServer(pi, server, state, { fetchImpl: async () => models("unloaded") });
+  await syncServer(pi, server, state, {
+    fetchImpl: async (url) =>
+      String(url).includes("/health") ? healthOk() : models("unloaded"),
+  });
   const lifecycle = createLifecycle(pi, state, {
     fetchImpl,
     pollIntervalMs: options.pollIntervalMs,
@@ -57,6 +60,10 @@ async function setup(
     passiveIdleTimeoutMs: options.passiveIdleTimeoutMs,
   });
   return { lifecycle, state, server, ctx, notices, statusUpdates };
+}
+
+function healthOk() {
+  return Response.json({ service: "basalt", status: "ok" });
 }
 
 function models(value: string) {
@@ -70,9 +77,11 @@ function models(value: string) {
 describe("model lifecycle", () => {
   it("shares one load across adapters and refreshes the whole server on completion", async () => {
     const methods: string[] = [];
-    const { lifecycle, state, server, ctx, notices } = await setup(async (_, init) => {
+    const { lifecycle, state, server, ctx, notices } = await setup(async (url, init) => {
       methods.push(init!.method!);
-      if (init?.method !== "POST") return models("loaded");
+      if (init?.method !== "POST") {
+        return String(url).includes("/health") ? healthOk() : models("loaded");
+      }
       await delay(15);
       assert.equal(init.signal?.aborted, false);
       return Response.json({ status: "loaded" });
@@ -82,7 +91,8 @@ describe("model lifecycle", () => {
     assert.equal(first, lifecycle.load(server, "base", ctx));
     lifecycle.watch(server, "adapter", ctx);
     await first;
-    assert.deepEqual(methods, ["POST", "GET"]);
+    // POST /load, then syncServer GET /health + GET /v1/models
+    assert.deepEqual(methods, ["POST", "GET", "GET"]);
     assert.equal(state.results.get(server.name)?.models[1].status, "loaded");
     assert.equal(notices.length, 2);
     assert.match(notices[1], /Ready in \d+\.\ds/);
@@ -90,16 +100,17 @@ describe("model lifecycle", () => {
 
   it("observes first-message loading without requesting another load", async () => {
     const methods: string[] = [];
-    const { lifecycle, server, ctx, notices } = await setup(async (_, init) => {
+    const { lifecycle, server, ctx, notices } = await setup(async (url, init) => {
       methods.push(init!.method!);
-      return models("loaded");
+      return String(url).includes("/health") ? healthOk() : models("loaded");
     });
     lifecycle.watch(server, "base", ctx);
     for (let i = 0; i < 80 && notices.length < 2; i++) await delay(25);
     lifecycle.stop();
     assert.match(notices[0], /Loading/);
     assert.match(notices[1], /Ready in \d+\.\ds/);
-    assert.deepEqual(methods, ["GET", "GET"]);
+    // Poll GET /v1/models, then syncServer GET /health + GET /v1/models
+    assert.deepEqual(methods, ["GET", "GET", "GET"]);
   });
 
   it("aborts pending work on shutdown and suppresses stale callbacks", async () => {
@@ -127,8 +138,9 @@ describe("model lifecycle", () => {
 
   it("reports the failed model's server-side error as the load cause", async () => {
     const { lifecycle, server, ctx, notices, statusUpdates } = await setup(
-      async (_, init) => {
+      async (url, init) => {
         if (init?.method === "POST") return Response.json({ status: "loading" });
+        if (String(url).includes("/health")) return healthOk();
         return Response.json({ data: [
           { id: "base", status: { value: "failed", error: "OOM" } },
           { id: "adapter", parent: "base", status: { value: "failed", error: "OOM" } },
@@ -160,6 +172,7 @@ describe("model lifecycle", () => {
       async (url, init) => {
         if (init?.method === "POST") return Response.json({ status: "loading" });
         if (String(url).includes("/health")) {
+          if (polls === 0 || polls >= 6) return healthOk();
           const percent = percents[Math.min(healthCalls, percents.length - 1)];
           healthCalls += 1;
           return Response.json({ service: "basalt", status: "loading", loading: true, percent }, { status: 503 });
@@ -368,7 +381,7 @@ describe("model lifecycle", () => {
 
   it("starts a new load after cancel while the old job is still settling", async () => {
     let postCount = 0;
-    const { lifecycle, server, ctx, notices } = await setup(async (_, init) => {
+    const { lifecycle, server, ctx, notices } = await setup(async (url, init) => {
       if (init?.method === "POST") {
         postCount += 1;
         if (postCount === 1) {
@@ -377,7 +390,7 @@ describe("model lifecycle", () => {
         }
         return Response.json({ status: "loaded" });
       }
-      return models("loaded");
+      return String(url).includes("/health") ? healthOk() : models("loaded");
     });
     const first = lifecycle.load(server, "base", ctx);
     // Let the first POST get in flight before cancelling.
@@ -495,15 +508,18 @@ describe("model lifecycle", () => {
 
   it("throttles progress notifications to one per window", async () => {
     let healthCalls = 0;
+    let polls = 0;
     const { lifecycle, server, ctx, notices } = await setup(
       async (url, init) => {
         if (init?.method === "POST") return Response.json({ status: "loading" });
         if (String(url).includes("/health")) {
+          if (polls === 0) return healthOk();
           healthCalls += 1;
           // Every probe reports a new percentage; the default 5000ms throttle
           // window must still admit only the first one within this short load.
           return Response.json({ service: "basalt", status: "loading", percent: 5 + healthCalls * 10 }, { status: 503 });
         }
+        polls += 1;
         return models("unloaded");
       },
       // The deadline must leave enough remaining budget for the progress
@@ -550,6 +566,7 @@ describe("model lifecycle", () => {
       async (url, init) => {
         if (init?.method === "POST") return Response.json({ status: "loading" });
         if (String(url).includes("/health")) {
+          if (polls === 0 || polls >= 3) return healthOk();
           healthCalls += 1;
           // The probe never resolves: it only ends when its timeout signal
           // aborts it, and its bounded timeout must not stall the load.
@@ -580,19 +597,25 @@ describe("model lifecycle", () => {
   });
 
   it("keeps passive watch jobs silent: no health probes, no progress", async () => {
-    let healthRequests = 0;
+    let healthRequestsBeforeReady = 0;
+    let readySeen = false;
     const { lifecycle, server, ctx, notices } = await setup(async (url, init) => {
       if (init?.method === "POST") throw new Error("passive watch must not POST");
       if (String(url).includes("/health")) {
-        healthRequests += 1;
-        return Response.json({ service: "basalt", status: "loading", percent: 42 }, { status: 503 });
+        if (!readySeen) {
+          healthRequestsBeforeReady += 1;
+          return Response.json({ service: "basalt", status: "loading", percent: 42 }, { status: 503 });
+        }
+        return healthOk();
       }
+      readySeen = true;
       return models("loaded");
     }, { pollIntervalMs: 5 });
     lifecycle.watch(server, "base", ctx);
     for (let i = 0; i < 100 && notices.length < 2; i++) await delay(10);
     lifecycle.stop();
-    assert.equal(healthRequests, 0);
+    // Passive polling never probes /health; only syncServer calls it after ready.
+    assert.equal(healthRequestsBeforeReady, 0);
     assert.equal(notices.length, 2);
     assert.match(notices[0], /Loading/);
     assert.match(notices[1], /Ready in \d+\.\ds/);
@@ -605,6 +628,7 @@ describe("model lifecycle", () => {
     const { lifecycle, server, ctx, notices } = await setup(async (url, init) => {
       if (init?.method === "POST") return Response.json({ status: "loading" });
       if (String(url).includes("/health")) {
+        if (polls === 0 || polls >= 3) return healthOk();
         healthCalls += 1;
         return new Response("unavailable", { status: 500 });
       }
@@ -673,23 +697,29 @@ describe("model lifecycle", () => {
 
   it("keeps passive observation active past the idle timeout while loading or starting", async () => {
     let polls = 0;
-    let healthRequests = 0;
+    let healthRequestsBeforeReady = 0;
+    let readySeen = false;
     let startedAt = 0;
     const { lifecycle, server, ctx, notices } = await setup(async (url, init) => {
       if (init?.method === "POST") throw new Error("passive watch must not POST");
       if (String(url).includes("/health")) {
-        healthRequests += 1;
-        return Response.json({ percent: 50 });
+        if (!readySeen) {
+          healthRequestsBeforeReady += 1;
+          return Response.json({ percent: 50 });
+        }
+        return healthOk();
       }
       polls += 1;
       if (polls === 1) return models("starting");
       if (polls < 5 || performance.now() - startedAt < 80) return models("loading");
+      readySeen = true;
       return models("loaded");
     }, { pollIntervalMs: 5, passiveIdleTimeoutMs: 40 });
     startedAt = performance.now();
     lifecycle.watch(server, "base", ctx);
     for (let i = 0; i < 100 && notices.length < 2; i++) await delay(10);
-    assert.equal(healthRequests, 0);
+    // Passive polling never probes /health; only syncServer calls it after ready.
+    assert.equal(healthRequestsBeforeReady, 0);
     assert.ok(polls >= 5, `expected polling past idle timeout, got ${polls} polls`);
     assert.equal(notices.length, 2);
     assert.match(notices[0], /Loading/);
@@ -700,8 +730,9 @@ describe("model lifecycle", () => {
 
   it("keeps polling explicit loads past the passive idle limit until the deadline", async () => {
     let polls = 0;
-    const { lifecycle, server, ctx, notices } = await setup(async (_, init) => {
+    const { lifecycle, server, ctx, notices } = await setup(async (url, init) => {
       if (init?.method === "POST") return Response.json({ status: "loaded" });
+      if (String(url).includes("/health")) return healthOk();
       polls += 1;
       return models("unloaded");
     }, { pollIntervalMs: 5, passiveIdleTimeoutMs: 40, server: { timeoutMs: 5000, loadTimeoutMs: 250 } });
@@ -903,7 +934,8 @@ it("stays quiet when the readiness refresh is superseded by a newer sync", async
   // A newer sync takes over the server state while the readiness poll is in
   // flight; the older poll must not warn about readiness afterwards.
   await syncServer(pi, server, state, {
-    fetchImpl: async () => models("loaded"),
+    fetchImpl: async (url) =>
+      String(url).includes("/health") ? healthOk() : models("loaded"),
   });
   release();
   await pending;

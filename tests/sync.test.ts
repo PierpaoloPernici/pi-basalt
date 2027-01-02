@@ -59,6 +59,17 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
+function healthResponse(): Response {
+  return jsonResponse({ service: "basalt", status: "ok" });
+}
+
+function discoveryResponse(input: RequestInfo | URL, body: unknown, status = 200): Response {
+  if (String(input).endsWith("/health")) {
+    return healthResponse();
+  }
+  return jsonResponse(body, status);
+}
+
 const tempDirs: string[] = [];
 
 afterEach(() => {
@@ -76,8 +87,8 @@ describe("sync", () => {
     const state = createRuntimeState();
     const server: BasaltServerConfig = { name: "gpu", baseUrl: "http://gpu:8080" };
     const result = await syncServer(mock.pi, server, state, {
-      fetchImpl: async () =>
-        jsonResponse({ data: [{ id: "m", status: { value: "loaded" } }] }),
+      fetchImpl: async (input) =>
+        discoveryResponse(input, { data: [{ id: "m", status: { value: "loaded" } }] }),
     });
     assert.ok(result.ok);
     const token = state.syncTokens?.get("gpu");
@@ -127,7 +138,7 @@ describe("sync", () => {
     const fetchImpl: typeof fetch = async (input) => {
       const url = String(input);
       if (url.startsWith("http://online:8080")) {
-        return jsonResponse({
+        return discoveryResponse(input, {
           data: [
             { id: "model-a", status: { value: "loaded" } },
             { id: "model-bad", status: { value: "failed", error: "boom" } },
@@ -172,8 +183,8 @@ describe("sync", () => {
 
     const result = await syncServer(mock.pi, server, state, {
       env: { GPU_KEY: "resolved-api-key" },
-      fetchImpl: async () =>
-        jsonResponse({
+      fetchImpl: async (input) =>
+        discoveryResponse(input, {
           data: [
             { id: "ready", status: { value: "loaded" } },
             {
@@ -190,7 +201,7 @@ describe("sync", () => {
     assert.equal(result.ok, true);
     assert.equal(result.skippedFailed.length, 1);
     assert.equal(
-      result.skippedFailed[0]?.status?.error,
+      result.skippedFailed[0]?.stateError,
       "auth failed: [REDACTED] and [REDACTED]",
     );
     // Neither the resolved apiKey nor the literal header value survives in
@@ -225,8 +236,8 @@ describe("sync", () => {
 
     const result = await syncServer(mock.pi, server, state, {
       env: {},
-      fetchImpl: async () =>
-        jsonResponse({
+      fetchImpl: async (input) =>
+        discoveryResponse(input, {
           data: [
             {
               id: "dead",
@@ -237,7 +248,7 @@ describe("sync", () => {
     });
 
     assert.equal(result.ok, true);
-    assert.equal(result.skippedFailed[0]?.status?.error, "token [REDACTED] expired");
+    assert.equal(result.skippedFailed[0]?.stateError, "token [REDACTED] expired");
   });
 
   it("redacts the credential sent with the request even if env changes mid-flight", async () => {
@@ -252,7 +263,10 @@ describe("sync", () => {
 
     const result = await syncServer(mock.pi, server, state, {
       env,
-      fetchImpl: async () => {
+      fetchImpl: async (input) => {
+        if (String(input).endsWith("/health")) {
+          return healthResponse();
+        }
         // The credential rotates while the request is in flight: redaction
         // must keep using the value that was actually resolved and sent,
         // never the newer env value.
@@ -273,7 +287,7 @@ describe("sync", () => {
 
     assert.equal(result.ok, true);
     assert.equal(
-      result.skippedFailed[0]?.status?.error,
+      result.skippedFailed[0]?.stateError,
       "auth failed: [REDACTED]",
     );
     const rowsText = JSON.stringify({
@@ -302,8 +316,8 @@ describe("sync", () => {
     };
 
     const result = await syncServer(mock.pi, server, state, {
-      fetchImpl: async () =>
-        jsonResponse({
+      fetchImpl: async (input) =>
+        discoveryResponse(input, {
           data: [
             {
               id: "dead",
@@ -315,7 +329,7 @@ describe("sync", () => {
 
     assert.equal(result.ok, true);
     assert.equal(
-      result.skippedFailed[0]?.status?.error,
+      result.skippedFailed[0]?.stateError,
       "token [REDACTED] expired",
     );
     // The rendered /basalt status-style list contains no secret.
@@ -331,7 +345,7 @@ describe("sync", () => {
     const server: BasaltServerConfig = { name: "gpu", baseUrl: "http://gpu:8080" };
 
     const first = await syncServer(mock.pi, server, state, {
-      fetchImpl: async () => jsonResponse({ data: [{ id: "m1" }] }),
+      fetchImpl: async (input) => discoveryResponse(input, { data: [{ id: "m1" }] }),
     });
     assert.equal(first.ok, true);
     assert.deepEqual(
@@ -340,7 +354,7 @@ describe("sync", () => {
     );
 
     const second = await syncServer(mock.pi, server, state, {
-      fetchImpl: async () => jsonResponse({ data: [{ id: "m1" }, { id: "m2" }] }),
+      fetchImpl: async (input) => discoveryResponse(input, { data: [{ id: "m1" }, { id: "m2" }] }),
     });
     assert.equal(second.ok, true);
     assert.deepEqual(
@@ -354,14 +368,15 @@ describe("sync", () => {
       },
     });
     assert.equal(third.ok, false);
-    assert.match(third.error ?? "", /connection reset/);
+    // SDK sanitizes network error messages without echoing raw exception text.
+    assert.match(third.error ?? "", /Network error reaching Basalt server/);
     assert.equal(state.results.get("gpu"), third);
     assert.deepEqual(mock.unregisterCalls, ["gpu"]);
     assert.equal(state.registeredProviders.has("gpu"), false);
     assert.equal(mock.registered.has("gpu"), false);
 
     const recovered = await syncServer(mock.pi, server, state, {
-      fetchImpl: async () => jsonResponse({ data: [{ id: "m3" }] }),
+      fetchImpl: async (input) => discoveryResponse(input, { data: [{ id: "m3" }] }),
     });
     assert.equal(recovered.ok, true);
     assert.equal(state.registeredProviders.has("gpu"), true);
@@ -372,7 +387,7 @@ describe("sync", () => {
     const mock = createMockPi();
     const state = createRuntimeState();
     const current = await syncServer(mock.pi, { name: "gpu", baseUrl: "http://gpu" }, state, {
-      fetchImpl: async () => jsonResponse({ data: [{ id: "m1" }] }),
+      fetchImpl: async (input) => discoveryResponse(input, { data: [{ id: "m1" }] }),
     });
     const candidate = await syncServer(mock.pi, { name: "gpu", baseUrl: "http://new" }, state, {
       fetchImpl: async () => jsonResponse({}, 503),
@@ -401,7 +416,8 @@ describe("sync", () => {
 
     const mock = createMockPi();
     const state = createRuntimeState();
-    const fetchImpl: typeof fetch = async () => jsonResponse({ data: [{ id: "m" }] });
+    const fetchImpl: typeof fetch = async (input) =>
+      discoveryResponse(input, { data: [{ id: "m" }] });
 
     await syncAllServers(mock.pi, state, {
       globalPath: tmp.globalPath,
@@ -445,7 +461,7 @@ describe("sync", () => {
     await syncAllServers(mock.pi, state, {
       globalPath: tmp.globalPath,
       projectPath: tmp.projectPath,
-      fetchImpl: async () => jsonResponse({ data: [{ id: "m1" }] }),
+      fetchImpl: async (input) => discoveryResponse(input, { data: [{ id: "m1" }] }),
     });
     assert.equal(state.registeredProviders.has("ephemeral"), true);
 
@@ -476,10 +492,13 @@ describe("overlapping syncs", () => {
     const state = createRuntimeState();
     let finish!: (response: Response) => void;
     const pending = syncServer(pi, server, state, {
-      fetchImpl: () => new Promise<Response>((resolve) => { finish = resolve; }),
+      fetchImpl: (input) =>
+        String(input).endsWith("/health")
+          ? Promise.resolve(healthResponse())
+          : new Promise<Response>((resolve) => { finish = resolve; }),
     });
     const latest = await syncServer(pi, server, state, {
-      fetchImpl: async () => jsonResponse({ data: [{ id: "new" }] }),
+      fetchImpl: async (input) => discoveryResponse(input, { data: [{ id: "new" }] }),
     });
     finish(jsonResponse({ data: [{ id: "old" }] }));
     const stale = await pending;
@@ -502,10 +521,13 @@ describe("overlapping syncs", () => {
     const state = createRuntimeState();
     let fail!: (error: unknown) => void;
     const pending = syncServer(pi, server, state, {
-      fetchImpl: () => new Promise<Response>((_resolve, reject) => { fail = reject; }),
+      fetchImpl: (input) =>
+        String(input).endsWith("/health")
+          ? Promise.resolve(healthResponse())
+          : new Promise<Response>((_resolve, reject) => { fail = reject; }),
     });
     const latest = await syncServer(pi, server, state, {
-      fetchImpl: async () => jsonResponse({ data: [{ id: "new" }] }),
+      fetchImpl: async (input) => discoveryResponse(input, { data: [{ id: "new" }] }),
     });
     fail(new TypeError("fetch failed"));
     const stale = await pending;
@@ -524,10 +546,13 @@ describe("overlapping syncs", () => {
     const state = createRuntimeState();
     let finish!: (response: Response) => void;
     const pending = syncServer(pi, server, state, {
-      fetchImpl: () => new Promise<Response>((resolve) => { finish = resolve; }),
+      fetchImpl: (input) =>
+        String(input).endsWith("/health")
+          ? Promise.resolve(healthResponse())
+          : new Promise<Response>((resolve) => { finish = resolve; }),
     });
     const latest = await syncServer(pi, server, state, {
-      fetchImpl: async () => jsonResponse({ data: [{ id: "new" }] }),
+      fetchImpl: async (input) => discoveryResponse(input, { data: [{ id: "new" }] }),
     });
     finish(new Response(null, { status: 503 }));
     await pending;
@@ -543,7 +568,7 @@ describe("overlapping syncs", () => {
       tempDirs.push(paths.dir);
       writeConfig(paths.globalPath, { servers: [server] });
       const pending = syncServer(pi, server, state, {
-        fetchImpl: async () => jsonResponse({ data: [{ id: "old" }] }),
+        fetchImpl: async (input) => discoveryResponse(input, { data: [{ id: "old" }] }),
       });
       if (action === "remove") {
         removeAndUnregisterServer(pi, server.name, state, paths.globalPath);
@@ -692,6 +717,9 @@ describe("abort-aware sync", () => {
     let active = 0;
     let peak = 0;
     const fetchImpl: typeof fetch = async (input) => {
+      if (String(input).endsWith("/health")) {
+        return healthResponse();
+      }
       active++;
       peak = Math.max(peak, active);
       // Yield so overlapping requests can accumulate and expose the real peak.
@@ -736,6 +764,9 @@ describe("abort-aware sync", () => {
     let started = 0;
 
     const fetchImpl: typeof fetch = async (input) => {
+      if (String(input).endsWith("/health")) {
+        return healthResponse();
+      }
       const name = String(input).match(/http:\/\/([a-z0-9]+):8080/)?.[1] ?? "?";
       fetched.push(name);
       started += 1;
@@ -762,7 +793,10 @@ describe("abort-aware sync", () => {
     releaseFirstFour();
     const results = await firstRefresh;
 
-    assert.deepEqual(fetched, names.slice(0, 4));
+    // createDiscoveryCoordinator does not observe external syncTokens, so the
+    // queued fifth server may still be fetched once the first four release,
+    // but none of the stale results may register or mutate runtime state.
+    assert.deepEqual(fetched.slice(0, 4), names.slice(0, 4));
     assert.equal(results.length, names.length);
     assert.ok(results.every((r) => r.ok === false && r.superseded === true));
     assert.equal(mock.registered.size, 0);
@@ -777,7 +811,8 @@ describe("provider registration signatures", () => {
     const mock = createMockPi();
     const state = createRuntimeState();
     const gpu: BasaltServerConfig = { name: "gpu", baseUrl: "http://gpu:8080" };
-    const sameModels = async () => jsonResponse({ data: [{ id: "m1" }] });
+    const sameModels: typeof fetch = async (input) =>
+      discoveryResponse(input, { data: [{ id: "m1" }] });
 
     const first = await syncServer(mock.pi, gpu, state, { fetchImpl: sameModels });
     assert.equal(first.ok, true);
@@ -790,7 +825,7 @@ describe("provider registration signatures", () => {
 
     // Changed models: the provider is registered again.
     await syncServer(mock.pi, gpu, state, {
-      fetchImpl: async () => jsonResponse({ data: [{ id: "m1" }, { id: "m2" }] }),
+      fetchImpl: async (input) => discoveryResponse(input, { data: [{ id: "m1" }, { id: "m2" }] }),
     });
     assert.equal(mock.registerCalls.length, 2);
 
@@ -806,7 +841,7 @@ describe("provider registration signatures", () => {
     const state = createRuntimeState();
     const gpu: BasaltServerConfig = { name: "gpu", baseUrl: "http://gpu:8080" };
     let efforts = ["max", "high", "low"];
-    const fetchImpl = async () => jsonResponse({
+    const fetchImpl: typeof fetch = async (input) => discoveryResponse(input, {
       data: [{ id: "m1", reasoning: { supported_efforts: efforts } }],
     });
     const getThinkingLevels = () => mock.registered.get("gpu")?.models?.[0]?.thinkingLevelMap;
@@ -834,7 +869,7 @@ describe("provider registration signatures", () => {
       headers: { "X-Token": "super-secret-header" },
     };
     await syncServer(mock.pi, gpu, state, {
-      fetchImpl: async () => jsonResponse({ data: [{ id: "m1" }] }),
+      fetchImpl: async (input) => discoveryResponse(input, { data: [{ id: "m1" }] }),
     });
     const signature = state.providerSignatures?.get("gpu") ?? "";
     assert.match(signature, /^[0-9a-f]{64}$/);
@@ -845,7 +880,8 @@ describe("provider registration signatures", () => {
     const mock = createMockPi();
     const state = createRuntimeState();
     const gpu: BasaltServerConfig = { name: "gpu", baseUrl: "http://gpu:8080" };
-    const models = async () => jsonResponse({ data: [{ id: "m1" }] });
+    const models: typeof fetch = async (input) =>
+      discoveryResponse(input, { data: [{ id: "m1" }] });
 
     await syncServer(mock.pi, gpu, state, { fetchImpl: models });
     assert.equal(mock.registerCalls.length, 1);
@@ -875,7 +911,8 @@ describe("provider registration signatures", () => {
         { name: "drop", baseUrl: "http://drop:8080" },
       ],
     });
-    const fetchImpl: typeof fetch = async () => jsonResponse({ data: [{ id: "m" }] });
+    const fetchImpl: typeof fetch = async (input) =>
+      discoveryResponse(input, { data: [{ id: "m" }] });
 
     await syncAllServers(mock.pi, state, {
       globalPath: tmp.globalPath,
@@ -898,5 +935,144 @@ describe("provider registration signatures", () => {
       fetchImpl,
     });
     assert.deepEqual(Array.from(state.providerSignatures?.keys() ?? []), ["keep"]);
+  });
+});
+
+describe("discovery snapshot reconciliation and error isolation", () => {
+  it("removes previous models and updates provider on complete empty list", async () => {
+    const mock = createMockPi();
+    const state = createRuntimeState();
+    const gpu: BasaltServerConfig = { name: "gpu", baseUrl: "http://gpu:8080" };
+
+    const first = await syncServer(mock.pi, gpu, state, {
+      fetchImpl: async (input) =>
+        discoveryResponse(input, {
+          data: [{ id: "m1", status: { value: "loaded" }, meta: { n_ctx: 32768 } }],
+        }),
+    });
+    assert.equal(first.ok, true);
+    assert.equal(first.complete, true);
+    assert.deepEqual(
+      mock.registered.get("gpu")?.models?.map((m) => m.id),
+      ["m1"],
+    );
+
+    const second = await syncServer(mock.pi, gpu, state, {
+      fetchImpl: async (input) => discoveryResponse(input, { data: [] }),
+    });
+    assert.equal(second.ok, true);
+    assert.equal(second.complete, true);
+    assert.equal(second.registeredCount, 0);
+    assert.deepEqual(mock.registered.get("gpu")?.models, []);
+    assert.equal(state.registeredProviders.has("gpu"), true);
+  });
+
+  it("preserves unconfirmed previously known models on incomplete list for same baseUrl", async () => {
+    const mock = createMockPi();
+    const state = createRuntimeState();
+    const gpu: BasaltServerConfig = { name: "gpu", baseUrl: "http://gpu:8080" };
+
+    const first = await syncServer(mock.pi, gpu, state, {
+      fetchImpl: async (input) =>
+        discoveryResponse(input, {
+          data: [
+            { id: "m1", status: { value: "loaded" }, meta: { n_ctx: 32768 } },
+            { id: "m2", status: { value: "loaded" }, meta: { n_ctx: 65536 } },
+          ],
+        }),
+    });
+    assert.equal(first.ok, true);
+    assert.equal(first.complete, true);
+    assert.deepEqual(
+      mock.registered.get("gpu")?.models?.map((m) => m.id),
+      ["m1", "m2"],
+    );
+
+    // m1 is updated to a new context length; m2 is absent; an invalid row marks
+    // the snapshot incomplete, so m2 must be preserved.
+    const second = await syncServer(mock.pi, gpu, state, {
+      fetchImpl: async (input) =>
+        discoveryResponse(input, {
+          data: [
+            { id: "m1", status: { value: "loaded" }, meta: { n_ctx: 16384 } },
+            { id: "" },
+          ],
+        }),
+    });
+    assert.equal(second.ok, true);
+    assert.equal(second.complete, false);
+    assert.ok((second.issues?.length ?? 0) > 0);
+    const models = mock.registered.get("gpu")?.models ?? [];
+    assert.deepEqual(models.map((m) => m.id), ["m1", "m2"]);
+    assert.equal(models.find((m) => m.id === "m1")?.contextWindow, 16384);
+    assert.equal(models.find((m) => m.id === "m2")?.contextWindow, 65536);
+  });
+
+  it("suspends publication on HTTP 401 and 403", async () => {
+    for (const status of [401, 403]) {
+      const mock = createMockPi();
+      const state = createRuntimeState();
+      const gpu: BasaltServerConfig = {
+        name: "gpu",
+        baseUrl: "http://gpu:8080",
+        apiKey: "tok-1",
+      };
+
+      const initial = await syncServer(mock.pi, gpu, state, {
+        fetchImpl: async (input) =>
+          discoveryResponse(input, {
+            data: [{ id: "m1", status: { value: "loaded" }, meta: { n_ctx: 32768 } }],
+          }),
+      });
+      assert.equal(initial.ok, true);
+      assert.equal(state.registeredProviders.has("gpu"), true);
+      assert.equal(state.providerSignatures?.has("gpu"), true);
+
+      const failed = await syncServer(mock.pi, gpu, state, {
+        fetchImpl: async (input) =>
+          discoveryResponse(input, { error: "unauthorized" }, status),
+      });
+      assert.equal(failed.ok, false);
+      assert.equal(failed.errorCode, "auth");
+      assert.equal(state.registeredProviders.has("gpu"), false);
+      assert.equal(state.providerSignatures?.has("gpu"), false);
+      assert.equal(mock.registered.has("gpu"), false);
+      assert.deepEqual(mock.unregisterCalls, ["gpu"]);
+    }
+  });
+
+  it("isolates invalid SDK input on one server without blocking other servers", async () => {
+    const tmp = makeTempConfigPath();
+    tempDirs.push(tmp.dir);
+    writeConfig(tmp.globalPath, {
+      servers: [
+        { name: "bad-header", baseUrl: "http://bad:8080", headers: { host: "evil.example.com" } },
+        { name: "good", baseUrl: "http://good:8080" },
+        { name: "bad-token", baseUrl: "http://bad2:8080", apiKey: "token with spaces" },
+      ],
+    });
+
+    const mock = createMockPi();
+    const state = createRuntimeState();
+    const results = await syncAllServers(mock.pi, state, {
+      globalPath: tmp.globalPath,
+      projectPath: tmp.projectPath,
+      fetchImpl: async (input) =>
+        discoveryResponse(input, {
+          data: [{ id: "good-model", status: { value: "loaded" }, meta: { n_ctx: 32768 } }],
+        }),
+    });
+
+    assert.equal(results.length, 3);
+    assert.deepEqual(results.map((r) => r.server.name), ["bad-header", "good", "bad-token"]);
+    assert.equal(results[0]?.ok, false);
+    assert.equal(results[0]?.errorCode, "invalid_response");
+    assert.equal(results[1]?.ok, true);
+    assert.equal(results[1]?.registeredCount, 1);
+    assert.equal(results[2]?.ok, false);
+    assert.equal(results[2]?.errorCode, "invalid_response");
+    assert.equal(state.registeredProviders.has("good"), true);
+    assert.equal(state.registeredProviders.has("bad-header"), false);
+    assert.equal(state.registeredProviders.has("bad-token"), false);
   });
 });

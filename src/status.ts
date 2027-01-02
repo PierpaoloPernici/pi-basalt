@@ -48,7 +48,7 @@ export function createStatus(
         server: result.server,
         id,
         running: lifecycle.isRunning(result.server, hidden.parent ?? id),
-        status: hidden.status?.value ?? "unloaded",
+        status: hidden.state === "unknown" ? (hidden.stateRaw ?? "unloaded") : hidden.state,
         asleep: hidden.asleep === true,
       };
     }

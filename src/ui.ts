@@ -8,6 +8,8 @@ import {
 import { sanitizeText } from "./sanitize.ts";
 import type {
   BasaltMetricsResponse,
+  BasaltModelCard,
+  BasaltModelKv,
   BasaltRuntimeState,
   BasaltServerConfig,
   BasaltStatus,
@@ -264,17 +266,17 @@ function formatDetailRecord(
 }
 
 /**
- * Compact KV-format metadata from the model row. The configured/in-use type
- * from `basalt.kv` leads the row with its default in parentheses
- * (`<type> (default: <default>)`); falls back to key=value for unknown shapes.
+ * Compact KV-format metadata from the normalized `BasaltModelKv` object.
+ * The active type from `card.kv` leads the row with its default in parentheses
+ * (`<type> (default: <default>)`).
  */
 function formatKvDetails(
-  kv: Record<string, unknown> | undefined,
+  kv: BasaltModelKv | null | undefined,
   activeKv = "",
 ): string | undefined {
   const parts: string[] = [];
   if (activeKv.length > 0) parts.push(activeKv);
-  if (kv !== undefined) {
+  if (kv !== null && kv !== undefined) {
     const supported = Array.isArray(kv.supported)
       ? kv.supported.map(formatDetailScalar).filter((item) => item.length > 0)
       : [];
@@ -286,8 +288,6 @@ function formatKvDetails(
       : [];
     if (defaultFormat.length > 0) {
       if (activeKv.length > 0) {
-        // Keep the active type and its default in one compact group, like
-        // Reasoning's `... (default: high)`.
         parts[0] = `${activeKv} (default: ${defaultFormat})`;
       } else {
         parts.push(`(default: ${defaultFormat})`);
@@ -295,29 +295,30 @@ function formatKvDetails(
     }
     if (supported.length > 0) parts.push(`supported ${supported.join(", ")}`);
     if (experimental.length > 0) parts.push(`experimental ${experimental.join(", ")}`);
-    if (parts.length === 0) return formatDetailRecord(kv);
   }
   return parts.length > 0 ? parts.join(" · ") : undefined;
 }
 
 /**
- * Compact placement facts (`basalt` row metadata) in a stable key order.
+ * Compact placement facts (`BasaltModelCard`) in a stable key order.
  * `slots` is omitted when Metrics reports slot counts, and `kv` is omitted
  * when the KV row already names the in-use type.
  */
 function formatBasaltDetails(
-  basalt: Record<string, unknown> | undefined,
+  card: BasaltModelCard | null | undefined,
   omitSlots = false,
   omitKv = false,
 ): string | undefined {
-  if (basalt === undefined) return undefined;
-  const skipKeys: string[] = [];
-  if (omitSlots) skipKeys.push("slots");
-  if (omitKv) skipKeys.push("kv");
+  if (card === null || card === undefined) return undefined;
+  const record: Record<string, unknown> = {};
+  if (card.gpus !== null) record.gpus = card.gpus;
+  if (card.gpuIds !== null) record.gpu_ids = [...card.gpuIds];
+  if (card.kv !== null && !omitKv) record.kv = card.kv;
+  if (card.slots !== null && !omitSlots) record.slots = card.slots;
+  if (card.video !== null) record.video = card.video;
   return formatDetailRecord(
-    basalt,
+    record,
     ["gpus", "gpu_ids", "kv", "slots", "video"],
-    skipKeys,
   );
 }
 
@@ -380,7 +381,7 @@ export function formatModelDetails(
     detailRow("Reasoning", reasoningLine),
   ];
 
-  const rawActiveKv = model.raw.basalt?.kv;
+  const rawActiveKv = model.raw.card?.kv;
   const activeKv = typeof rawActiveKv === "string"
     ? sanitizeText(rawActiveKv, DETAIL_VALUE_MAX_LENGTH)
     : "";
@@ -389,7 +390,7 @@ export function formatModelDetails(
     lines.push(detailRow("KV", kvLine));
   }
   const basaltLine = formatBasaltDetails(
-    model.raw.basalt,
+    model.raw.card,
     metricsHasSlots(extras?.metrics),
     activeKv.length > 0,
   );
@@ -1037,7 +1038,7 @@ function modelExtras(model: MappedBasaltModel): string[] {
   ) {
     extras.push(`run=${model.raw.running ?? 0} queue=${model.raw.queued ?? 0}`);
   }
-  const parkedMib = finiteNumber(model.raw.parked_mib);
+  const parkedMib = finiteNumber(model.raw.parkedMib);
   // Zero parked memory is not worth reporting.
   if (parkedMib !== undefined && parkedMib > 0) {
     extras.push(`parked=${parkedMib}MiB`);
@@ -1291,7 +1292,7 @@ export function formatServerList(
       lines.push(clampPlain("  skipped (failed):", width));
       for (const row of result.skippedFailed) {
         const skippedId = sanitizeText(row.id);
-        const error = row.status?.error ? ` (${sanitizeText(row.status.error)})` : "";
+        const error = row.stateError ? ` (${sanitizeText(row.stateError)})` : "";
         const plainLine = `  ✕ ${skippedId}${error}`;
         if (width !== undefined && displayWidth(plainLine) > width) {
           lines.push(truncateToWidth(plainLine, width));

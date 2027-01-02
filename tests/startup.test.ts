@@ -29,6 +29,7 @@ test("startup discovery", async (t) => {
   };
   writeConfig();
   const { default: extension } = await import("../index.ts");
+  const healthResponse = () => Response.json({ service: "basalt", status: "ok" });
 
   for (const scenario of [
     { name: "default (300ms budget)", budget: undefined, expectImmediate: false, expectBounded: true },
@@ -43,7 +44,8 @@ test("startup discovery", async (t) => {
       else process.env.PI_BASALT_STARTUP_MS = scenario.budget;
       let resolve!: (value: Response) => void;
       const response = new Promise<Response>((done) => { resolve = done; });
-      sub.mock.method(globalThis, "fetch", () => response);
+      sub.mock.method(globalThis, "fetch", (url: string) =>
+        String(url).endsWith("/health") ? Promise.resolve(healthResponse()) : response);
       const providers: string[] = [];
       const pi: PiExtensionAPI = {
         registerProvider(name) { providers.push(name); },
@@ -80,7 +82,8 @@ test("startup discovery", async (t) => {
       delete process.env.PI_BASALT_STARTUP_MS;
       let resolve!: (value: Response) => void;
       const response = new Promise<Response>((done) => { resolve = done; });
-      sub.mock.method(globalThis, "fetch", () => response);
+      sub.mock.method(globalThis, "fetch", (url: string) =>
+        String(url).endsWith("/health") ? Promise.resolve(healthResponse()) : response);
       const providers: string[] = [];
       const pi: PiExtensionAPI = {
         registerProvider(name) { providers.push(name); },
@@ -103,7 +106,8 @@ test("startup discovery", async (t) => {
     process.env.PI_BASALT_STARTUP_MS = "full";
     let resolve!: (value: Response) => void;
     const response = new Promise<Response>((done) => { resolve = done; });
-    sub.mock.method(globalThis, "fetch", () => response);
+    sub.mock.method(globalThis, "fetch", (url: string) =>
+      String(url).endsWith("/health") ? Promise.resolve(healthResponse()) : response);
     const providers: string[] = [];
     let ready = false;
     const startup = extension({
@@ -135,9 +139,12 @@ test("startup discovery", async (t) => {
     };
     let respond!: (response: Response) => void;
     const pending = new Promise<Response>(resolve => { respond = resolve; });
-    sub.mock.method(globalThis, "fetch", () => seen.length
-      ? pending
-      : Response.json({ data: [{ id: "original" }] }));
+    sub.mock.method(globalThis, "fetch", (url: string) => {
+      if (String(url).endsWith("/health")) return Promise.resolve(healthResponse());
+      return seen.length
+        ? pending
+        : Response.json({ data: [{ id: "original" }] });
+    });
     await extension(pi);
     delete process.env.PI_BASALT_STARTUP_MS;
     let ready = false;
@@ -164,8 +171,10 @@ test("startup discovery", async (t) => {
     let respond!: (value: Response) => void;
     const slow = new Promise<Response>(resolve => { respond = resolve; });
     const catalog = () => Response.json({ data: [{ id: "demo" }] });
-    sub.mock.method(globalThis, "fetch", async (url: string) =>
-      providers.length && String(url).includes(":9000") ? slow : catalog());
+    sub.mock.method(globalThis, "fetch", async (url: string) => {
+      if (String(url).endsWith("/health")) return healthResponse();
+      return providers.length && String(url).includes(":9000") ? slow : catalog();
+    });
     await extension(pi);
     writeFileSync(configPath, JSON.stringify({ servers: [
       { name: "test", baseUrl: "http://localhost:9000" },
@@ -192,7 +201,8 @@ test("startup discovery", async (t) => {
       registerCommand() {},
       on() {},
     };
-    sub.mock.method(globalThis, "fetch", async () => {
+    sub.mock.method(globalThis, "fetch", async (url: string) => {
+      if (String(url).endsWith("/health")) return healthResponse();
       if (events.length) throw new Error("offline");
       return Response.json({ data: [{ id: "demo" }] });
     });
@@ -245,8 +255,10 @@ test("startup discovery", async (t) => {
       delete process.env.PI_CODING_AGENT_DIR;
       delete process.env.PI_BASALT_STARTUP_MS;
     });
-    sub.mock.method(globalThis, "fetch", async () =>
-      Response.json({ data: [{ id: "override-model" }] }),
+    sub.mock.method(globalThis, "fetch", async (url: string) =>
+      String(url).endsWith("/health")
+        ? healthResponse()
+        : Response.json({ data: [{ id: "override-model" }] }),
     );
     const providers: string[] = [];
     await extension({
@@ -308,7 +320,8 @@ test("startup discovery", async (t) => {
     let callCount = 0;
     let resolvePending!: (value: Response) => void;
     const pending = new Promise<Response>((resolve) => { resolvePending = resolve; });
-    sub.mock.method(globalThis, "fetch", () => {
+    sub.mock.method(globalThis, "fetch", (url: string) => {
+      if (String(url).endsWith("/health")) return Promise.resolve(healthResponse());
       callCount += 1;
       return callCount === 1 ? Response.json({ data: [{ id: "demo" }] }) : pending;
     });
@@ -340,7 +353,8 @@ test("startup discovery", async (t) => {
     let fetchCount = 0;
     let resolvePending!: (value: Response) => void;
     const pending = new Promise<Response>((resolve) => { resolvePending = resolve; });
-    sub.mock.method(globalThis, "fetch", () => {
+    sub.mock.method(globalThis, "fetch", (url: string) => {
+      if (String(url).endsWith("/health")) return Promise.resolve(healthResponse());
       fetchCount += 1;
       return fetchCount === 1 ? Response.json({ data: [{ id: "demo" }] }) : pending;
     });

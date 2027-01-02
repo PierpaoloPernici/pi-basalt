@@ -3,6 +3,8 @@ import {
   isBasaltError,
   type BasaltAuth,
   type BasaltClient,
+  type BasaltDiscoveryIssue,
+  type BasaltDiscoverySnapshot,
   type BasaltErrorDetailEvent,
   type BasaltErrorDetailHandler,
   type BasaltErrorKind,
@@ -11,14 +13,12 @@ import {
   type BasaltHeaders,
   type BasaltHealth,
   type BasaltMetrics,
+  type BasaltModel,
   type BasaltStatus,
 } from "basalt-typescript-sdk";
 import { normalizeBaseUrl, resolveSecretValueAsync } from "./config.ts";
 import { collectSecrets, redactSecrets, sanitizeText } from "./sanitize.ts";
-import type {
-  BasaltModelRow,
-  BasaltServerConfig,
-} from "./types.ts";
+import type { BasaltServerConfig } from "./types.ts";
 
 export type BasaltClientErrorCode =
   | "auth"
@@ -826,46 +826,81 @@ export async function fetchModels(
     env?: NodeJS.ProcessEnv;
     fetchImpl?: typeof fetch;
     signal?: AbortSignal;
+    timeoutMs?: number;
+    onErrorDetail?: BasaltErrorDetailHandler;
   },
-): Promise<{ models: BasaltModelRow[]; latencyMs: number; secrets: string[] }> {
-  const apiKey = await resolveSecretValueAsync(server.apiKey, options?.env);
-  const url = `${normalizeBaseUrl(server.baseUrl)}/v1/models`;
-  const resolvedHeaders = await resolveHeaderValues(server.headers, options?.env);
-  const headers = buildAuthHeaders(apiKey, resolvedHeaders);
-  const timeoutMs = server.timeoutMs ?? 5000;
-  const fetchImpl = options?.fetchImpl ?? globalThis.fetch;
-
-  // The exact secrets resolved and sent for THIS request: callers use them
-  // to redact anything the server echoes back (e.g. failed-row status
-  // errors), so redaction can never drift from what was transmitted.
-  const secrets = collectSecrets(apiKey, resolvedHeaders);
+): Promise<{
+  models: BasaltModel[];
+  complete: boolean;
+  issues: readonly BasaltDiscoveryIssue[];
+  latencyMs: number;
+  secrets: string[];
+}> {
+  const timeoutMs = options?.timeoutMs ?? server.timeoutMs ?? 5000;
+  const capture = createErrorDetailCapture(options?.onErrorDetail);
+  const { client, secrets } = await createServerBasaltClient(server, {
+    env: options?.env,
+    fetchImpl: options?.fetchImpl,
+    timeoutMs,
+    includeWeb: false,
+  });
 
   const start = performance.now();
-  const { body, status } = await performJsonRequest(
-    url,
-    { method: "GET", headers },
-    timeoutMs,
-    fetchImpl,
-    secrets,
-    options?.signal,
-  );
-  const latencyMs = Math.max(0, Math.round(performance.now() - start));
-
-  const models = Array.isArray(body.data)
-    ? (body.data as BasaltModelRow[])
-    : Array.isArray(body.models)
-      ? (body.models as BasaltModelRow[])
-      : null;
-
-  if (models === null) {
-    throw new BasaltClientError(
-      "Invalid /v1/models response: expected data or models array",
-      "invalid_response",
-      status,
-    );
+  try {
+    const list = await client.listModels({
+      timeoutMs,
+      onErrorDetail: capture.handler,
+      ...(options?.signal ? { signal: options.signal } : {}),
+    });
+    const latencyMs = Math.max(0, Math.round(performance.now() - start));
+    return {
+      models: [...list.models],
+      complete: list.complete,
+      issues: list.issues,
+      latencyMs,
+      secrets,
+    };
+  } catch (err) {
+    throw adaptBasaltError(err, secrets, capture.getDetail(), timeoutMs);
   }
+}
 
-  return { models, latencyMs, secrets };
+export async function discoverServer(
+  server: BasaltServerConfig,
+  options?: {
+    env?: NodeJS.ProcessEnv;
+    fetchImpl?: typeof fetch;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+    onErrorDetail?: BasaltErrorDetailHandler;
+  },
+): Promise<{
+  snapshot: BasaltDiscoverySnapshot;
+  latencyMs: number;
+  secrets: string[];
+}> {
+  const timeoutMs = options?.timeoutMs ?? server.timeoutMs ?? 5000;
+  const capture = createErrorDetailCapture(options?.onErrorDetail);
+  const { client, secrets } = await createServerBasaltClient(server, {
+    env: options?.env,
+    fetchImpl: options?.fetchImpl,
+    timeoutMs,
+    includeWeb: false,
+  });
+
+  const start = performance.now();
+  try {
+    const snapshot = await client.discover({
+      props: "none",
+      timeoutMs,
+      onErrorDetail: capture.handler,
+      ...(options?.signal ? { signal: options.signal } : {}),
+    });
+    const latencyMs = Math.max(0, Math.round(performance.now() - start));
+    return { snapshot, latencyMs, secrets };
+  } catch (err) {
+    throw adaptBasaltError(err, secrets, capture.getDetail(), timeoutMs);
+  }
 }
 
 function buildJsonPostHeaders(

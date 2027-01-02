@@ -29,6 +29,7 @@ import {
   sortModelsForAction,
   terminalColumns,
 } from "../src/ui.ts";
+import { makeBasaltModel } from "./helpers/basalt-model.ts";
 
 function hasLoneSurrogate(text: string): boolean {
   for (let i = 0; i < text.length; i++) {
@@ -56,7 +57,7 @@ function makeServer(overrides: Partial<BasaltServerConfig> = {}): BasaltServerCo
 function makeModel(overrides: Partial<MappedBasaltModel> = {}): MappedBasaltModel {
   const id = overrides.config?.id ?? overrides.raw?.id ?? "qwen-7b";
   return {
-    raw: { id, ...overrides.raw },
+    raw: overrides.raw ?? makeBasaltModel({ id }),
     config: {
       id,
       name: "Basalt · 32K",
@@ -427,7 +428,7 @@ describe("formatModelPickerRow", () => {
   it("sanitizes server, id and status controls in picker rows", () => {
     const row = formatModelPickerRow(
       "gp\u009bu",
-      makeModel({ raw: { id: "m\u009bn" }, status: "we\u001bird" }),
+      makeModel({ raw: makeBasaltModel({ id: "m\u009bn" }), status: "we\u001bird" }),
     );
     assert.equal(/[\u0000-\u001f\u007f-\u009f]/.test(row), false);
     assert.match(row, /m n/);
@@ -446,7 +447,7 @@ describe("formatModelDetails", () => {
       supportedEfforts: ["low", "medium", "high"],
       defaultEffort: "medium",
       parent: "base-model",
-      raw: { id: "my-adapter", running: 2, queued: 5 },
+      raw: makeBasaltModel({ id: "my-adapter", running: 2, queued: 5 }),
       config: {
         id: "my-adapter",
         name: "Adapter",
@@ -541,11 +542,11 @@ describe("formatModelDetails", () => {
 
   it("shows kv and basalt metadata rows when present, sanitized", () => {
     const details = formatModelDetails(makeServer(), makeModel({
-      raw: {
+      raw: makeBasaltModel({
         id: "meta-model",
         kv: { supported: ["fp8", "int8"], default: "fp8", experimental: [] },
-        basalt: { gpus: 1, gpu_ids: [0], kv: "int8", slots: 8 },
-      },
+        card: { gpus: 1, gpuIds: [0], kv: "int8", slots: 8, video: null },
+      }),
     }));
     const lines = details.split("\n");
     assert.equal(
@@ -559,11 +560,11 @@ describe("formatModelDetails", () => {
 
     // When Metrics already reports slots, the Basalt row omits the duplicate.
     const withMetrics = formatModelDetails(makeServer(), makeModel({
-      raw: {
+      raw: makeBasaltModel({
         id: "meta-model",
         kv: { supported: ["fp8", "int8"], default: "fp8", experimental: [] },
-        basalt: { gpus: 1, gpu_ids: [0], kv: "int8", slots: 8 },
-      },
+        card: { gpus: 1, gpuIds: [0], kv: "int8", slots: 8, video: null },
+      }),
     }), {
       metrics: makeMetrics({ live: { slots: { total: 8, active: 0, queueDepth: 0 } } }),
     });
@@ -577,29 +578,32 @@ describe("formatModelDetails", () => {
     );
     assert.match(withMetrics, /Metrics\s+slots 0\/8/);
 
-    // basalt.kv alone still reports the in-use type in the KV row.
+    // card.kv alone still reports the in-use type in the KV row.
     const activeOnly = formatModelDetails(makeServer(), makeModel({
-      raw: { id: "active-kv", basalt: { gpus: 1, kv: "fp8" } },
+      raw: makeBasaltModel({
+        id: "active-kv",
+        card: { gpus: 1, gpuIds: null, kv: "fp8", slots: null, video: null },
+      }),
     }));
     assert.match(activeOnly, /  KV          fp8$/m);
     assert.equal(activeOnly.includes("kv=fp8"), false);
 
     const messy = formatModelDetails(makeServer(), makeModel({
-      raw: {
+      raw: makeBasaltModel({
         id: "meta-model",
         kv: {
-          supported: ["fp8\u0000\nx", 42],
+          supported: ["fp8\u0000\nx", "42"],
           default: "int8\u001b[31m",
-          experimental: ["k8v5"],
+          experimental: ["k8v5\u009b"],
         },
-        basalt: {
+        card: {
           gpus: 1,
-          gpu_ids: [0],
+          gpuIds: [0],
           kv: null,
+          slots: null,
           video: true,
-          weird: "ok\u009b",
         },
-      },
+      }),
     }));
     assert.equal(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/.test(messy), false);
     assert.match(
@@ -608,7 +612,7 @@ describe("formatModelDetails", () => {
     );
     assert.match(
       messy,
-      /Basalt\s+gpus=1 · gpu_ids=0 · kv=none · video=yes · weird=ok/,
+      /Basalt\s+gpus=1 · gpu_ids=0 · video=yes/,
     );
   });
 
@@ -695,7 +699,7 @@ describe("formatModelDetails", () => {
   it("uses a placeholder title when the model id sanitizes to empty", () => {
     const details = formatModelDetails(
       makeServer(),
-      makeModel({ raw: { id: "\u009b\u001b" } }),
+      makeModel({ raw: makeBasaltModel({ id: "\u009b\u001b" }) }),
     );
     assert.equal(details.split("\n")[0], "(unknown model)");
     assert.equal(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/.test(details), false);
@@ -760,13 +764,13 @@ describe("formatModelDetails", () => {
 describe("sortModelsForAction", () => {
   it("sorts appropriately for load, unload, and use without mutating input", () => {
     const entries: ModelEntry[] = [
-      { server: makeServer({ name: "b" }), model: makeModel({ status: "loaded", raw: { id: "m-loaded" } }) },
-      { server: makeServer({ name: "a" }), model: makeModel({ status: "mystery", raw: { id: "m-other" } }) },
-      { server: makeServer({ name: "b" }), model: makeModel({ status: "unloaded", raw: { id: "m-unloaded" } }) },
-      { server: makeServer({ name: "a" }), model: makeModel({ status: "loaded", asleep: true, raw: { id: "m-asleep" } }) },
-      { server: makeServer({ name: "a" }), model: makeModel({ status: "starting", raw: { id: "m-starting" } }) },
-      { server: makeServer({ name: "a" }), model: makeModel({ status: "loading", raw: { id: "m-loading" } }) },
-      { server: makeServer({ name: "a" }), model: makeModel({ status: "loaded", raw: { id: "m-loaded-a" } }) },
+      { server: makeServer({ name: "b" }), model: makeModel({ status: "loaded", raw: makeBasaltModel({ id: "m-loaded" }) }) },
+      { server: makeServer({ name: "a" }), model: makeModel({ status: "mystery", raw: makeBasaltModel({ id: "m-other" }) }) },
+      { server: makeServer({ name: "b" }), model: makeModel({ status: "unloaded", raw: makeBasaltModel({ id: "m-unloaded" }) }) },
+      { server: makeServer({ name: "a" }), model: makeModel({ status: "loaded", asleep: true, raw: makeBasaltModel({ id: "m-asleep" }) }) },
+      { server: makeServer({ name: "a" }), model: makeModel({ status: "starting", raw: makeBasaltModel({ id: "m-starting" }) }) },
+      { server: makeServer({ name: "a" }), model: makeModel({ status: "loading", raw: makeBasaltModel({ id: "m-loading" }) }) },
+      { server: makeServer({ name: "a" }), model: makeModel({ status: "loaded", raw: makeBasaltModel({ id: "m-loaded-a" }) }) },
     ];
     const snapshot = entries.map((e) => `${e.server.name}/${e.model.config.id}`);
 
@@ -864,7 +868,7 @@ describe("formatServerList", () => {
           hasImage: true,
           hasVideo: true,
           parent: "base-qwen",
-          raw: { id: "lora-1", running: 1, queued: 3 },
+          raw: makeBasaltModel({ id: "lora-1", running: 1, queued: 3 }),
           config: {
             id: "lora-1",
             name: "LoRA",
@@ -878,20 +882,20 @@ describe("formatServerList", () => {
         makeModel({
           status: "loaded",
           asleep: true,
-          raw: { id: "sleepy" },
+          raw: makeBasaltModel({ id: "sleepy" }),
         }),
         makeModel({
           status: "unloaded",
-          raw: { id: "cold" },
+          raw: makeBasaltModel({ id: "cold" }),
         }),
         makeModel({
           status: "starting",
-          raw: { id: "booting" },
+          raw: makeBasaltModel({ id: "booting" }),
         }),
       ],
       skippedFailed: [
-        { id: "broken-1", status: { value: "failed", error: "OOM" } },
-        { id: "broken-2", status: { value: "failed" } },
+        makeBasaltModel({ id: "broken-1", state: "failed", stateRaw: "failed", stateError: "OOM" }),
+        makeBasaltModel({ id: "broken-2", state: "failed", stateRaw: "failed" }),
       ],
       hasStarting: true,
       registeredCount: 4,
@@ -945,8 +949,8 @@ describe("formatServerList", () => {
           ok: true,
           latencyMs: 3,
           models: [
-            makeModel({ status: "unloaded", raw: { id: "a" } }),
-            makeModel({ status: "loaded", raw: { id: "a-much-longer-model-id" } }),
+            makeModel({ status: "unloaded", raw: makeBasaltModel({ id: "a" }) }),
+            makeModel({ status: "loaded", raw: makeBasaltModel({ id: "a-much-longer-model-id" }) }),
           ],
           skippedFailed: [],
           hasStarting: false,
@@ -974,13 +978,13 @@ describe("formatServerList", () => {
       ok: true,
       latencyMs: 3,
       models: [
-        makeModel({ status: "unloaded", raw: { id: "cold-1" } }),
-        makeModel({ status: "loaded", asleep: true, raw: { id: "nap" } }),
-        makeModel({ status: "starting", raw: { id: "start" } }),
-        makeModel({ status: "loaded", raw: { id: "hot-1" } }),
-        makeModel({ status: "loading", raw: { id: "load" } }),
-        makeModel({ status: "loaded", raw: { id: "hot-2" } }),
-        makeModel({ status: "unloaded", raw: { id: "cold-2" } }),
+        makeModel({ status: "unloaded", raw: makeBasaltModel({ id: "cold-1" }) }),
+        makeModel({ status: "loaded", asleep: true, raw: makeBasaltModel({ id: "nap" }) }),
+        makeModel({ status: "starting", raw: makeBasaltModel({ id: "start" }) }),
+        makeModel({ status: "loaded", raw: makeBasaltModel({ id: "hot-1" }) }),
+        makeModel({ status: "loading", raw: makeBasaltModel({ id: "load" }) }),
+        makeModel({ status: "loaded", raw: makeBasaltModel({ id: "hot-2" }) }),
+        makeModel({ status: "unloaded", raw: makeBasaltModel({ id: "cold-2" }) }),
       ],
       skippedFailed: [],
       hasStarting: true,
@@ -1005,12 +1009,12 @@ describe("formatServerList colors", () => {
         ok: true,
         latencyMs: 3,
         models: [
-          makeModel({ status: "loaded", raw: { id: "hot" } }),
-          makeModel({ status: "unloaded", raw: { id: "cold" } }),
-          makeModel({ status: "starting", raw: { id: "warm" } }),
-          makeModel({ status: "loaded", asleep: true, raw: { id: "sleepy" } }),
+          makeModel({ status: "loaded", raw: makeBasaltModel({ id: "hot" }) }),
+          makeModel({ status: "unloaded", raw: makeBasaltModel({ id: "cold" }) }),
+          makeModel({ status: "starting", raw: makeBasaltModel({ id: "warm" }) }),
+          makeModel({ status: "loaded", asleep: true, raw: makeBasaltModel({ id: "sleepy" }) }),
         ],
-        skippedFailed: [{ id: "broken", status: { value: "failed", error: "OOM" } }],
+        skippedFailed: [makeBasaltModel({ id: "broken", state: "failed", stateRaw: "failed", stateError: "OOM" })],
         hasStarting: true,
         registeredCount: 4,
         syncedAt: Date.now(),
@@ -1161,7 +1165,7 @@ describe("narrow terminal layout", () => {
             status: "unloaded",
             hasImage: true,
             supportedEfforts: ["max", "high", "medium", "low", "minimal", "none"],
-            raw: { id: "Inkling 2 Mini" },
+            raw: makeBasaltModel({ id: "Inkling 2 Mini" }),
             config: {
               id: "Inkling 2 Mini", name: "Inkling", reasoning: true,
               input: ["text", "image"],
@@ -1175,7 +1179,7 @@ describe("narrow terminal layout", () => {
             hasVideo: true,
             supportedEfforts: ["xhigh", "high", "low", "none"],
             parent: "Qwen4",
-            raw: { id: "Qwen4-pi" },
+            raw: makeBasaltModel({ id: "Qwen4-pi" }),
             config: {
               id: "Qwen4-pi", name: "Qwen4-pi", reasoning: true,
               input: ["text", "image"],
@@ -1187,7 +1191,7 @@ describe("narrow terminal layout", () => {
             status: "unloaded",
             hasImage: true,
             supportedEfforts: ["xhigh", "high", "medium", "low"],
-            raw: { id: "Muse Glimmer 1.5 30B Uncensored NVFP4" },
+            raw: makeBasaltModel({ id: "Muse Glimmer 1.5 30B Uncensored NVFP4" }),
             config: {
               id: "Muse Glimmer 1.5 30B Uncensored NVFP4", name: "Muse", reasoning: true,
               input: ["text", "image"],
@@ -1278,9 +1282,9 @@ describe("narrow terminal layout", () => {
         ok: true,
         latencyMs: 3,
         models: [
-          makeModel({ raw: { id: "模型模型模型模型" } }),
-          makeModel({ raw: { id: "🤖🤖🤖🤖🤖" } }),
-          makeModel({ raw: { id: "ascii-id" } }),
+          makeModel({ raw: makeBasaltModel({ id: "模型模型模型模型" }) }),
+          makeModel({ raw: makeBasaltModel({ id: "🤖🤖🤖🤖🤖" }) }),
+          makeModel({ raw: makeBasaltModel({ id: "ascii-id" }) }),
         ],
         skippedFailed: [],
         hasStarting: false,
@@ -1573,7 +1577,7 @@ describe("formatServerList with metrics extras", () => {
         server: makeServer({ name: "gpu", baseUrl: "http://gpu.local:8080", apiKey: secret }),
         ok: true,
         latencyMs: 7,
-        models: [makeModel({ raw: { id: "m1" } })],
+        models: [makeModel({ raw: makeBasaltModel({ id: "m1" }) })],
         skippedFailed: [],
         hasStarting: false,
         registeredCount: 1,
@@ -1595,9 +1599,9 @@ describe("formatServerList with metrics extras", () => {
         ok: true,
         latencyMs: 7,
         models: [
-          makeModel({ status: "unloaded", raw: { id: "cold-model", parked_mib: 2048 } }),
-          makeModel({ raw: { id: "hot-model", running: 1, queued: 0 } }),
-          makeModel({ raw: { id: "plain-model" } }),
+          makeModel({ status: "unloaded", raw: makeBasaltModel({ id: "cold-model", parkedMib: 2048 }) }),
+          makeModel({ raw: makeBasaltModel({ id: "hot-model", running: 1, queued: 0 }) }),
+          makeModel({ raw: makeBasaltModel({ id: "plain-model" }) }),
         ],
         skippedFailed: [],
         hasStarting: false,
@@ -1619,8 +1623,8 @@ describe("formatServerList with metrics extras", () => {
         ok: true,
         latencyMs: 7,
         models: [
-          makeModel({ raw: { id: "zero-parked", parked_mib: 0 } }),
-          makeModel({ raw: { id: "parked", parked_mib: 512 } }),
+          makeModel({ raw: makeBasaltModel({ id: "zero-parked", parkedMib: 0 }) }),
+          makeModel({ raw: makeBasaltModel({ id: "parked", parkedMib: 512 }) }),
         ],
         skippedFailed: [],
         hasStarting: false,
@@ -1647,7 +1651,7 @@ describe("formatModelCatalog", () => {
             status: "loaded",
             hasImage: true,
             hasVideo: true,
-            raw: { id: "Qwen4" },
+            raw: makeBasaltModel({ id: "Qwen4" }),
             config: {
               id: "Qwen4", name: "Qwen4", reasoning: false, input: ["text", "image"],
               cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -1659,16 +1663,16 @@ describe("formatModelCatalog", () => {
             hasImage: true,
             supportedEfforts: ["max", "high"],
             parent: "Qwen4",
-            raw: { id: "Inkling 2 Mini", running: 1, parked_mib: 512 },
+            raw: makeBasaltModel({ id: "Inkling 2 Mini", running: 1, parkedMib: 512 }),
             config: {
               id: "Inkling 2 Mini", name: "Inkling", reasoning: true, input: ["text", "image"],
               cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
               contextWindow: 1048576, maxTokens: 32768,
             },
           }),
-          makeModel({ status: "unloaded", raw: { id: "cold" } }),
+          makeModel({ status: "unloaded", raw: makeBasaltModel({ id: "cold" }) }),
         ],
-        skippedFailed: [{ id: "broken", status: { value: "failed", error: "OOM" } }],
+        skippedFailed: [makeBasaltModel({ id: "broken", state: "failed", stateRaw: "failed", stateError: "OOM" })],
         hasStarting: true,
         registeredCount: 3,
         syncedAt: Date.now(),
@@ -1695,13 +1699,13 @@ describe("formatModelCatalog", () => {
       ok: true,
       latencyMs: 3,
       models: [
-        makeModel({ status: "unloaded", raw: { id: "cold-1" } }),
-        makeModel({ status: "loaded", asleep: true, raw: { id: "nap" } }),
-        makeModel({ status: "starting", raw: { id: "start" } }),
-        makeModel({ status: "loaded", raw: { id: "hot-1" } }),
-        makeModel({ status: "loading", raw: { id: "load" } }),
-        makeModel({ status: "loaded", raw: { id: "hot-2" } }),
-        makeModel({ status: "unloaded", raw: { id: "cold-2" } }),
+        makeModel({ status: "unloaded", raw: makeBasaltModel({ id: "cold-1" }) }),
+        makeModel({ status: "loaded", asleep: true, raw: makeBasaltModel({ id: "nap" }) }),
+        makeModel({ status: "starting", raw: makeBasaltModel({ id: "start" }) }),
+        makeModel({ status: "loaded", raw: makeBasaltModel({ id: "hot-1" }) }),
+        makeModel({ status: "loading", raw: makeBasaltModel({ id: "load" }) }),
+        makeModel({ status: "loaded", raw: makeBasaltModel({ id: "hot-2" }) }),
+        makeModel({ status: "unloaded", raw: makeBasaltModel({ id: "cold-2" }) }),
       ],
       skippedFailed: [],
       hasStarting: true,
@@ -1749,7 +1753,7 @@ describe("formatModelCatalog", () => {
         server: makeServer({ name: "gpu" }),
         ok: true,
         latencyMs: 3,
-        models: [makeModel({ raw: { id: "solo" } })],
+        models: [makeModel({ raw: makeBasaltModel({ id: "solo" }) })],
         skippedFailed: [],
         hasStarting: false,
         registeredCount: 1,
@@ -1774,7 +1778,7 @@ describe("formatModelCatalog", () => {
       server: makeServer({ name: "gpu" }),
       ok: true,
       latencyMs: 3,
-      models: [makeModel({ status: "loaded", asleep: true, raw: { id: "sleepy" } })],
+      models: [makeModel({ status: "loaded", asleep: true, raw: makeBasaltModel({ id: "sleepy" }) })],
       skippedFailed: [],
       hasStarting: false,
       registeredCount: 1,
@@ -1818,8 +1822,8 @@ describe("formatModelCatalog", () => {
         ok: true,
         latencyMs: 3,
         models: [
-          makeModel({ raw: { id: "模型模型模型" } }),
-          makeModel({ raw: { id: "🤖🤖🤖🤖🤖" } }),
+          makeModel({ raw: makeBasaltModel({ id: "模型模型模型" }) }),
+          makeModel({ raw: makeBasaltModel({ id: "🤖🤖🤖🤖🤖" }) }),
         ],
         skippedFailed: [],
         hasStarting: false,
@@ -1844,7 +1848,7 @@ describe("formatModelCatalog", () => {
         server: makeServer({ name: "gpu" }),
         ok: true,
         latencyMs: 3,
-        models: [makeModel({ raw: { id: "a" } })],
+        models: [makeModel({ raw: makeBasaltModel({ id: "a" }) })],
         skippedFailed: [],
         hasStarting: false,
         registeredCount: 1,
@@ -1890,8 +1894,8 @@ describe("width and sanitization robustness", () => {
     assert.ok(displayWidth(emptyCatalog) <= 12);
     assert.match(emptyCatalog, /…$/);
 
-    const state = stateWith([makeModel({ status: "starting", raw: { id: "m" } })], {
-      skippedFailed: [{ id: "broken", status: { value: "failed", error: "OOM" } }],
+    const state = stateWith([makeModel({ status: "starting", raw: makeBasaltModel({ id: "m" }) })], {
+      skippedFailed: [makeBasaltModel({ id: "broken", state: "failed", stateRaw: "failed", stateError: "OOM" })],
       hasStarting: true,
     });
     for (const width of [10, 16, 19]) {
@@ -1904,21 +1908,21 @@ describe("width and sanitization robustness", () => {
 
   it("collapses C1 controls in rendered ids, status errors and skipped reasons", () => {
     const state = stateWith(
-      [makeModel({ raw: { id: "bad\u009bid" }, statusError: "x\u009by" })],
-      { skippedFailed: [{ id: "f\u009b", status: { value: "failed", error: "oops\u009b" } }] },
+      [makeModel({ raw: makeBasaltModel({ id: "bad\u009bid" }), statusError: "x\u009by" })],
+      { skippedFailed: [makeBasaltModel({ id: "f\u009b", state: "failed", stateRaw: "failed", stateError: "oops\u009b" })] },
     );
     const output = formatServerList(state);
     assert.equal(/[\u0080-\u009f]/.test(output), false);
     const details = formatModelDetails(
       makeServer(),
-      makeModel({ raw: { id: "bad\u009bid" }, status: "failed", statusError: "x\u009by" }),
+      makeModel({ raw: makeBasaltModel({ id: "bad\u009bid" }), status: "failed", statusError: "x\u009by" }),
     );
     assert.equal(/[\u0080-\u009f]/.test(details), false);
     assert.match(details, /failed \(x y\)/);
   });
 
   it("ignores non-finite or non-positive widths and floors fractional ones", () => {
-    const state = stateWith([makeModel({ raw: { id: "model-with-a-fairly-long-name" } })]);
+    const state = stateWith([makeModel({ raw: makeBasaltModel({ id: "model-with-a-fairly-long-name" }) })]);
     const plain = formatServerList(state);
     assert.equal(formatServerList(state, undefined, { width: Number.NaN }), plain);
     assert.equal(formatServerList(state, undefined, { width: 0 }), plain);
@@ -1932,9 +1936,9 @@ describe("width and sanitization robustness", () => {
 
   it("keeps colored output identical to plain at narrow widths, even with empty ids", () => {
     const state = stateWith([
-      makeModel({ raw: { id: "" } }),
-      makeModel({ raw: { id: "🤖🤖🤖🤖" } }),
-      makeModel({ raw: { id: "a-very-long-id-for-narrow-rows" }, parent: "base-parent-with-long-name" }),
+      makeModel({ raw: makeBasaltModel({ id: "" }) }),
+      makeModel({ raw: makeBasaltModel({ id: "🤖🤖🤖🤖" }) }),
+      makeModel({ raw: makeBasaltModel({ id: "a-very-long-id-for-narrow-rows" }), parent: "base-parent-with-long-name" }),
     ]);
     for (const width of [12, 20, 40, 78]) {
       const plain = formatServerList(state, undefined, { width });
@@ -1948,7 +1952,7 @@ describe("width and sanitization robustness", () => {
 
   it("colors the status on a continuation line like the inline status", () => {
     const state = stateWith([
-      makeModel({ status: "unloaded", raw: { id: "m" } }),
+      makeModel({ status: "unloaded", raw: makeBasaltModel({ id: "m" }) }),
     ]);
     // At width 22 the size stays inline and the status moves to line two.
     const output = formatServerList(state, undefined, { width: 22, colors: true });
@@ -1961,7 +1965,7 @@ describe("width and sanitization robustness", () => {
     const sizedModel = makeModel({
       status: "unloaded",
       hasImage: true,
-      raw: { id: "mlong-id" },
+      raw: makeBasaltModel({ id: "mlong-id" }),
       config: {
         id: "mlong-id", name: "m", reasoning: false, input: ["text", "image"],
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -2017,10 +2021,10 @@ describe("width and sanitization robustness", () => {
         ok: true,
         latencyMs: 3,
         models: [
-          makeModel({ raw: { id: "evil\u001b[31mRED\nFAKE LINE" }, parent: "base\nparent" }),
+          makeModel({ raw: makeBasaltModel({ id: "evil\u001b[31mRED\nFAKE LINE" }), parent: "base\nparent" }),
         ],
         skippedFailed: [
-          { id: "bad\nid", status: { value: "failed", error: "boom\u001b[0m\nnext" } },
+          makeBasaltModel({ id: "bad\nid", state: "failed", stateRaw: "failed", stateError: "boom\u001b[0m\nnext" }),
         ],
         hasStarting: false,
         registeredCount: 1,
@@ -2047,7 +2051,7 @@ describe("width and sanitization robustness", () => {
         server: { name: "gpu" } as BasaltServerConfig,
         ok: true,
         latencyMs: 3,
-        models: [makeModel({ raw: { id: "m" } })],
+        models: [makeModel({ raw: makeBasaltModel({ id: "m" }) })],
         skippedFailed: [],
         hasStarting: false,
         registeredCount: 1,
@@ -2068,7 +2072,7 @@ describe("width and sanitization robustness", () => {
         server: badServer,
         ok: true,
         latencyMs: 5,
-        models: [makeModel({ raw: { id: "m" } })],
+        models: [makeModel({ raw: makeBasaltModel({ id: "m" }) })],
         skippedFailed: [],
         hasStarting: false,
         registeredCount: 1,
@@ -2081,19 +2085,19 @@ describe("width and sanitization robustness", () => {
     assert.equal(list.includes("user"), false);
     assert.equal(list.includes("pass"), false);
 
-    const details = formatModelDetails(badServer, makeModel({ raw: { id: "m" } }));
+    const details = formatModelDetails(badServer, makeModel({ raw: makeBasaltModel({ id: "m" }) }));
     assert.match(details, /Provider\s+gpu · \(invalid URL\)/);
     assert.equal(details.includes("user"), false);
     assert.equal(details.includes("pass"), false);
 
     const missingDetails = formatModelDetails(
       { name: "gpu" } as BasaltServerConfig,
-      makeModel({ raw: { id: "m" } }),
+      makeModel({ raw: makeBasaltModel({ id: "m" }) }),
     );
     assert.match(missingDetails, /Provider\s+gpu · \(missing URL\)/);
 
     const queryServer = makeServer({ name: "gpu", baseUrl: "http://host:8080?token=secret" });
-    const queryDetails = formatModelDetails(queryServer, makeModel({ raw: { id: "m" } }));
+    const queryDetails = formatModelDetails(queryServer, makeModel({ raw: makeBasaltModel({ id: "m" }) }));
     assert.match(queryDetails, /Provider\s+gpu · \(invalid URL\)/);
     assert.equal(queryDetails.includes("secret"), false);
   });
@@ -2135,7 +2139,7 @@ describe("width and sanitization robustness", () => {
         server: makeServer({ name: "gp\u001b[31mu\nfake" }),
         ok: true,
         latencyMs: 3,
-        models: [makeModel({ status: "loaded", raw: { id: "m" } })],
+        models: [makeModel({ status: "loaded", raw: makeBasaltModel({ id: "m" }) })],
         skippedFailed: [],
         hasStarting: false,
         registeredCount: 1,
@@ -2230,8 +2234,8 @@ describe("active model marker", () => {
         ok: true,
         latencyMs: 3,
         models: [
-          makeModel({ status: "loaded", raw: { id: "hot" } }),
-          makeModel({ status: "unloaded", raw: { id: "cold" } }),
+          makeModel({ status: "loaded", raw: makeBasaltModel({ id: "hot" }) }),
+          makeModel({ status: "unloaded", raw: makeBasaltModel({ id: "cold" }) }),
         ],
         skippedFailed: [],
         hasStarting: false,
@@ -2242,7 +2246,7 @@ describe("active model marker", () => {
         server: makeServer({ name: "other", baseUrl: "http://other.local:8080" }),
         ok: true,
         latencyMs: 4,
-        models: [makeModel({ status: "loaded", raw: { id: "hot" } })],
+        models: [makeModel({ status: "loaded", raw: makeBasaltModel({ id: "hot" }) })],
         skippedFailed: [],
         hasStarting: false,
         registeredCount: 1,
@@ -2300,7 +2304,7 @@ describe("active model marker", () => {
         models: [
           makeModel({
             status: "loaded",
-            raw: { id: "a-very-long-active-model-id", running: 1 },
+            raw: makeBasaltModel({ id: "a-very-long-active-model-id", running: 1 }),
             parent: "base-parent-with-long-name",
           }),
         ],
@@ -2345,8 +2349,8 @@ describe("active model marker", () => {
         ok: true,
         latencyMs: 3,
         models: [
-          makeModel({ status: "loaded", raw: { id: "Qwen4" } }),
-          makeModel({ status: "unloaded", raw: { id: "cold" } }),
+          makeModel({ status: "loaded", raw: makeBasaltModel({ id: "Qwen4" }) }),
+          makeModel({ status: "unloaded", raw: makeBasaltModel({ id: "cold" }) }),
         ],
         skippedFailed: [],
         hasStarting: false,
@@ -2357,7 +2361,7 @@ describe("active model marker", () => {
         server: makeServer({ name: "other", baseUrl: "http://other.local:8080" }),
         ok: true,
         latencyMs: 4,
-        models: [makeModel({ status: "loaded", raw: { id: "cold" } })],
+        models: [makeModel({ status: "loaded", raw: makeBasaltModel({ id: "cold" }) })],
         skippedFailed: [],
         hasStarting: false,
         registeredCount: 1,

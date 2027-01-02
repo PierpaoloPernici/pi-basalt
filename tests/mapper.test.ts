@@ -13,7 +13,8 @@ import {
   mapBasaltModel,
   mapBasaltModels,
 } from "../src/mapper.ts";
-import type { BasaltModelRow, BasaltServerConfig } from "../src/types.ts";
+import type { BasaltServerConfig } from "../src/types.ts";
+import { makeBasaltModel } from "./helpers/basalt-model.ts";
 
 const baseServer: BasaltServerConfig = {
   name: "basalt-local",
@@ -214,8 +215,8 @@ describe("format helpers", () => {
 
 describe("mapBasaltModel", () => {
   it("maps text-only model with defaults", () => {
-    const row: BasaltModelRow = { id: "qwen-text" };
-    const mapped = mapBasaltModel(row, baseServer);
+    const model = makeBasaltModel({ id: "qwen-text" });
+    const mapped = mapBasaltModel(model, baseServer);
     assert.ok(mapped);
     assert.equal(mapped.status, "loaded");
     assert.equal(mapped.hasImage, false);
@@ -244,19 +245,19 @@ describe("mapBasaltModel", () => {
   });
 
   it("handles vision + video with and without includeVideoModality", () => {
-    const row: BasaltModelRow = {
+    const model = makeBasaltModel({
       id: "vl-model",
-      architecture: { input_modalities: ["TEXT", "Image", "Video"] },
-      context_length: 16384,
-    };
+      inputModalities: ["TEXT", "Image", "Video"],
+      contextLength: 16384,
+    });
 
-    const withoutVideo = mapBasaltModel(row, baseServer);
+    const withoutVideo = mapBasaltModel(model, baseServer);
     assert.ok(withoutVideo);
     assert.equal(withoutVideo.hasImage, true);
     assert.equal(withoutVideo.hasVideo, true);
     assert.deepEqual(withoutVideo.config.input, ["text", "image"]);
 
-    const withVideo = mapBasaltModel(row, {
+    const withVideo = mapBasaltModel(model, {
       ...baseServer,
       includeVideoModality: true,
     });
@@ -267,14 +268,14 @@ describe("mapBasaltModel", () => {
   });
 
   it("handles reasoning multi-tier, none, and null defaultEffort", () => {
-    const multiRow: BasaltModelRow = {
+    const multiModel = makeBasaltModel({
       id: "reasoner",
       reasoning: {
-        supported_efforts: ["xhigh", "high", "medium", "low", "none"],
-        default_effort: "medium",
+        supportedEfforts: ["xhigh", "high", "medium", "low", "none"],
+        defaultEffort: "medium",
       },
-    };
-    const multi = mapBasaltModel(multiRow, baseServer);
+    });
+    const multi = mapBasaltModel(multiModel, baseServer);
     assert.ok(multi);
     assert.equal(multi.config.reasoning, true);
     assert.equal(multi.defaultEffort, "medium");
@@ -288,21 +289,21 @@ describe("mapBasaltModel", () => {
       max: null,
     });
 
-    const noneRow: BasaltModelRow = {
+    const noneModel = makeBasaltModel({
       id: "non-reasoner",
       reasoning: {
-        supported_efforts: ["none"],
-        default_effort: null,
+        supportedEfforts: ["none"],
+        defaultEffort: null,
       },
-    };
-    const nonReasoner = mapBasaltModel(noneRow, baseServer);
+    });
+    const nonReasoner = mapBasaltModel(noneModel, baseServer);
     assert.ok(nonReasoner);
     assert.equal(nonReasoner.config.reasoning, false);
     assert.equal(nonReasoner.defaultEffort, null);
     assert.equal(nonReasoner.config.thinkingLevelMap, undefined);
 
-    const nullRow: BasaltModelRow = { id: "no-reasoning" };
-    const noReasoning = mapBasaltModel(nullRow, baseServer);
+    const nullModel = makeBasaltModel({ id: "no-reasoning" });
+    const noReasoning = mapBasaltModel(nullModel, baseServer);
     assert.ok(noReasoning);
     assert.equal(noReasoning.config.reasoning, false);
     assert.equal(noReasoning.defaultEffort, null);
@@ -310,117 +311,106 @@ describe("mapBasaltModel", () => {
   });
 
   it("skips failed models and toggles unloaded and asleep models", () => {
-    const failedRow: BasaltModelRow = {
+    const failedModel = makeBasaltModel({
       id: "broken",
-      status: { value: "failed", error: "OOM" },
-    };
-    assert.equal(mapBasaltModel(failedRow, baseServer), null);
+      state: "failed",
+      stateRaw: "failed",
+      stateError: "OOM",
+    });
+    assert.equal(mapBasaltModel(failedModel, baseServer), null);
 
-    const unloadedRow: BasaltModelRow = {
+    const unloadedModel = makeBasaltModel({
       id: "parked",
-      status: { value: "unloaded" },
-    };
-    const asleepLoadedRow: BasaltModelRow = {
+      state: "unloaded",
+      stateRaw: "unloaded",
+    });
+    const asleepLoadedModel = makeBasaltModel({
       id: "napping",
-      status: { value: "loaded" },
+      state: "loaded",
+      stateRaw: "loaded",
       asleep: true,
-    };
+    });
 
     // Default (includeUnloaded unset) and includeUnloaded: true include both.
-    assert.ok(mapBasaltModel(unloadedRow, baseServer));
-    const includedAsleep = mapBasaltModel(asleepLoadedRow, baseServer);
+    assert.ok(mapBasaltModel(unloadedModel, baseServer));
+    const includedAsleep = mapBasaltModel(asleepLoadedModel, baseServer);
     assert.ok(includedAsleep);
     assert.equal(includedAsleep.asleep, true);
-    assert.ok(mapBasaltModel(unloadedRow, { ...baseServer, includeUnloaded: true }));
-    assert.ok(mapBasaltModel(asleepLoadedRow, { ...baseServer, includeUnloaded: true }));
+    assert.ok(mapBasaltModel(unloadedModel, { ...baseServer, includeUnloaded: true }));
+    assert.ok(mapBasaltModel(asleepLoadedModel, { ...baseServer, includeUnloaded: true }));
 
     // includeUnloaded: false filters both unloaded and asleep models.
     assert.equal(
-      mapBasaltModel(unloadedRow, { ...baseServer, includeUnloaded: false }),
+      mapBasaltModel(unloadedModel, { ...baseServer, includeUnloaded: false }),
       null,
     );
     assert.equal(
-      mapBasaltModel(asleepLoadedRow, { ...baseServer, includeUnloaded: false }),
+      mapBasaltModel(asleepLoadedModel, { ...baseServer, includeUnloaded: false }),
       null,
     );
   });
 
-  it("preserves kv and basalt metadata with defensive normalization and redaction", () => {
-    const mapped = mapBasaltModel({
+  it("preserves kv and card metadata with secret redaction", () => {
+    const mapped = mapBasaltModel(makeBasaltModel({
       id: "meta-model",
       kv: { supported: ["fp8", "int8"], default: "fp8", experimental: [] },
-      basalt: { gpus: 1, gpu_ids: [0], kv: "int8", slots: 8 },
-    }, baseServer);
+      card: { gpus: 1, gpuIds: [0], kv: "int8", slots: 8, video: false },
+    }), baseServer);
     assert.ok(mapped);
     assert.deepEqual(mapped.raw.kv, {
       supported: ["fp8", "int8"],
       default: "fp8",
       experimental: [],
     });
-    assert.deepEqual(mapped.raw.basalt, {
+    assert.deepEqual(mapped.raw.card, {
       gpus: 1,
-      gpu_ids: [0],
+      gpuIds: [0],
       kv: "int8",
       slots: 8,
+      video: false,
     });
 
-    const redacted = mapBasaltModel({
+    const redacted = mapBasaltModel(makeBasaltModel({
       id: "secret-meta",
       kv: {
-        supported: ["sk-secret", null, { nested: true }],
+        supported: ["sk-secret", "fp8"],
         default: "sk-secret",
+        experimental: ["exp-sk-secret"],
       },
-      basalt: {
+      card: {
         gpus: 1,
-        gpu_ids: [0, "sk-secret", null],
+        gpuIds: [0],
         kv: "sk-secret",
         slots: 8,
-        nested: { token: "sk-secret" },
+        video: true,
       },
-    }, baseServer, ["sk-secret"]);
+    }), baseServer, ["sk-secret"]);
     assert.ok(redacted);
     assert.deepEqual(redacted.raw.kv, {
-      supported: ["[REDACTED]"],
+      supported: ["[REDACTED]", "fp8"],
       default: "[REDACTED]",
+      experimental: ["exp-[REDACTED]"],
     });
-    assert.deepEqual(redacted.raw.basalt, {
+    assert.deepEqual(redacted.raw.card, {
       gpus: 1,
-      gpu_ids: [0, "[REDACTED]"],
+      gpuIds: [0],
       kv: "[REDACTED]",
       slots: 8,
-      nested: { token: "[REDACTED]" },
+      video: true,
     });
+    assert.equal(redacted.hasVideo, true);
     assert.equal(JSON.stringify(redacted).includes("sk-secret"), false);
-
-    const junk = mapBasaltModel({ id: "junk-meta", kv: "nope", basalt: [1, 2] }, baseServer);
-    assert.ok(junk);
-    assert.equal(junk.raw.kv, undefined);
-    assert.equal(junk.raw.basalt, undefined);
-
-    // Pathologically nested metadata is truncated at a bounded depth.
-    let deep: Record<string, unknown> = { leaf: "end" };
-    for (let i = 0; i < 50; i++) deep = { level: i, next: deep };
-    const capped = mapBasaltModel({ id: "deep-meta", kv: { custom: deep } }, baseServer);
-    assert.ok(capped);
-    let node: unknown = capped.raw.kv;
-    let depth = 0;
-    while (node && typeof node === "object") {
-      depth += 1;
-      const record = node as Record<string, unknown>;
-      node = record.next ?? record.custom;
-    }
-    assert.ok(depth <= 9, `expected bounded metadata depth, got ${depth}`);
   });
 
-  it("preserves parent adapter and applies modelOverrides and meta.n_ctx fallback", () => {
-    const row: BasaltModelRow = {
+  it("preserves parent adapter and applies modelOverrides", () => {
+    const model = makeBasaltModel({
       id: "lora-adapter",
       parent: "base-model",
-      meta: { n_ctx: 65536 },
-      reasoning: { supported_efforts: ["high"] },
-    };
+      contextLength: 65536,
+      reasoning: { supportedEfforts: ["high"], defaultEffort: null },
+    });
 
-    const mapped = mapBasaltModel(row, {
+    const mapped = mapBasaltModel(model, {
       ...baseServer,
       api: "openai-responses",
       modelOverrides: {
@@ -441,23 +431,23 @@ describe("mapBasaltModel", () => {
     assert.equal(mapped.config.thinkingLevelMap, undefined);
     assert.equal(mapped.config.compat, undefined);
 
-    const fromMeta = mapBasaltModel(row, baseServer);
-    assert.ok(fromMeta);
-    assert.equal(fromMeta.config.contextWindow, 65536);
+    const fromContextLength = mapBasaltModel(model, baseServer);
+    assert.ok(fromContextLength);
+    assert.equal(fromContextLength.config.contextWindow, 65536);
   });
 });
 
 describe("mapBasaltModels", () => {
   it("separates failed models, filters unloaded and asleep models, and detects starting status", () => {
-    const rows: BasaltModelRow[] = [
-      { id: "ready", status: { value: "loaded" } },
-      { id: "booting", status: { value: "starting" } },
-      { id: "dead", status: { value: "failed", error: "bad weights" } },
-      { id: "cold", status: { value: "unloaded" } },
-      { id: "napping", status: { value: "loaded" }, asleep: true },
+    const models = [
+      makeBasaltModel({ id: "ready", state: "loaded", stateRaw: "loaded" }),
+      makeBasaltModel({ id: "booting", state: "starting", stateRaw: "starting" }),
+      makeBasaltModel({ id: "dead", state: "failed", stateRaw: "failed", stateError: "bad weights" }),
+      makeBasaltModel({ id: "cold", state: "unloaded", stateRaw: "unloaded" }),
+      makeBasaltModel({ id: "napping", state: "loaded", stateRaw: "loaded", asleep: true }),
     ];
 
-    const res = mapBasaltModels(rows, { ...baseServer, includeUnloaded: false });
+    const res = mapBasaltModels(models, { ...baseServer, includeUnloaded: false });
     assert.deepEqual(
       res.mapped.map((m) => m.config.id),
       ["ready", "booting"],
@@ -468,45 +458,46 @@ describe("mapBasaltModels", () => {
     );
     assert.equal(res.hasStarting, true);
 
-    const includedDefault = mapBasaltModels(rows, baseServer);
+    const includedDefault = mapBasaltModels(models, baseServer);
     assert.deepEqual(
       includedDefault.mapped.map((m) => m.config.id),
       ["ready", "booting", "cold", "napping"],
     );
-    const includedExplicit = mapBasaltModels(rows, { ...baseServer, includeUnloaded: true });
+    const includedExplicit = mapBasaltModels(models, { ...baseServer, includeUnloaded: true });
     assert.deepEqual(
       includedExplicit.mapped.map((m) => m.config.id),
       ["ready", "booting", "cold", "napping"],
     );
 
-    const noStart = mapBasaltModels([{ id: "ok" }], baseServer);
+    const noStart = mapBasaltModels([makeBasaltModel({ id: "ok" })], baseServer);
     assert.equal(noStart.hasStarting, false);
   });
 
   it("redacts configured and resolved secrets echoed in status errors", () => {
-    const rows = [
-      { id: "ready", status: { value: "loaded" } },
-      {
+    const models = [
+      makeBasaltModel({ id: "ready", state: "loaded", stateRaw: "loaded" }),
+      makeBasaltModel({
         id: "dead",
-        status: {
-          value: "failed",
-          error: "auth failed for sk-literal-123 and hdr-secret-value",
-        },
-      },
-      {
+        state: "failed",
+        stateRaw: "failed",
+        stateError: "auth failed for sk-literal-123 and hdr-secret-value",
+      }),
+      makeBasaltModel({
         id: "warned",
-        status: { value: "loaded", error: "degraded with hdr-secret-value" },
-      },
+        state: "loaded",
+        stateRaw: "loaded",
+        stateError: "degraded with hdr-secret-value",
+      }),
     ];
 
     // Without secrets the errors pass through untouched (existing callers).
-    const plain = mapBasaltModels(rows, baseServer);
+    const plain = mapBasaltModels(models, baseServer);
     assert.equal(
-      plain.skippedFailed[0]?.status?.error,
+      plain.skippedFailed[0]?.stateError,
       "auth failed for sk-literal-123 and hdr-secret-value",
     );
 
-    const res = mapBasaltModels(rows, baseServer, [
+    const res = mapBasaltModels(models, baseServer, [
       "sk-literal-123",
       "hdr-secret-value",
     ]);
@@ -516,14 +507,14 @@ describe("mapBasaltModels", () => {
       ["dead"],
     );
     assert.equal(
-      res.skippedFailed[0]?.status?.error,
+      res.skippedFailed[0]?.stateError,
       "auth failed for [REDACTED] and [REDACTED]",
     );
     // Mapped rows carrying a status error are redacted too, raw included.
     const warned = res.mapped.find((m) => m.config.id === "warned");
     assert.ok(warned);
     assert.equal(warned.statusError, "degraded with [REDACTED]");
-    assert.equal(warned.raw.status?.error, "degraded with [REDACTED]");
+    assert.equal(warned.raw.stateError, "degraded with [REDACTED]");
     // The secret never survives anywhere in the mapped output.
     const serialized = JSON.stringify(res);
     assert.equal(serialized.includes("sk-literal-123"), false);
@@ -531,24 +522,29 @@ describe("mapBasaltModels", () => {
   });
 
   it("redacts secrets in single-row mapping via the optional argument", () => {
-    const row = { id: "warned", status: { value: "loaded", error: "key sk-one leaked" } };
-    const mapped = mapBasaltModel(row, baseServer, ["sk-one"]);
+    const model = makeBasaltModel({
+      id: "warned",
+      state: "loaded",
+      stateRaw: "loaded",
+      stateError: "key sk-one leaked",
+    });
+    const mapped = mapBasaltModel(model, baseServer, ["sk-one"]);
     assert.ok(mapped);
     assert.equal(mapped.statusError, "key [REDACTED] leaked");
     // Without secrets the behavior is unchanged.
-    const plain = mapBasaltModel(row, baseServer);
+    const plain = mapBasaltModel(model, baseServer);
     assert.ok(plain);
     assert.equal(plain.statusError, "key sk-one leaked");
   });
 
   it("drops rows whose id or parent contains a secret, including failed rows", () => {
     const secrets = ["sk-secret-abc"];
-    const secretId = { id: "model-sk-secret-abc", status: { value: "loaded" } };
-    const secretParent = { id: "adapter", parent: "base-sk-secret-abc", status: { value: "loaded" } };
-    const failedSecretId = { id: "broken-sk-secret-abc", status: { value: "failed", error: "boom" } };
-    const failedSecretParent = { id: "broken-adapter", parent: "sk-secret-abc", status: { value: "failed", error: "boom" } };
-    const clean = { id: "clean", status: { value: "loaded" } };
-    const cleanFailed = { id: "clean-failed", status: { value: "failed", error: "OOM" } };
+    const secretId = makeBasaltModel({ id: "model-sk-secret-abc", state: "loaded", stateRaw: "loaded" });
+    const secretParent = makeBasaltModel({ id: "adapter", parent: "base-sk-secret-abc", state: "loaded", stateRaw: "loaded" });
+    const failedSecretId = makeBasaltModel({ id: "broken-sk-secret-abc", state: "failed", stateRaw: "failed", stateError: "boom" });
+    const failedSecretParent = makeBasaltModel({ id: "broken-adapter", parent: "sk-secret-abc", state: "failed", stateRaw: "failed", stateError: "boom" });
+    const clean = makeBasaltModel({ id: "clean", state: "loaded", stateRaw: "loaded" });
+    const cleanFailed = makeBasaltModel({ id: "clean-failed", state: "failed", stateRaw: "failed", stateError: "OOM" });
 
     assert.equal(mapBasaltModel(secretId, baseServer, secrets), null);
     assert.equal(mapBasaltModel(secretParent, baseServer, secrets), null);
@@ -571,30 +567,32 @@ describe("mapBasaltModels", () => {
     assert.equal(JSON.stringify(res).includes("sk-secret-abc"), false);
   });
 
-  it("redacts secrets in status.value, status.error, supported_efforts, and default_effort", () => {
+  it("redacts secrets in stateRaw, stateError, supportedEfforts, and defaultEffort", () => {
     const secrets = ["sk-secret-xyz"];
-    const row = {
+    const model = makeBasaltModel({
       id: "leaky-fields",
-      status: { value: "weird-sk-secret-xyz", error: "failed sk-secret-xyz" },
+      state: "unknown",
+      stateRaw: "weird-sk-secret-xyz",
+      stateError: "failed sk-secret-xyz",
       reasoning: {
-        supported_efforts: ["high", "effort-sk-secret-xyz"],
-        default_effort: "sk-secret-xyz",
+        supportedEfforts: ["high", "effort-sk-secret-xyz"],
+        defaultEffort: "sk-secret-xyz",
       },
-    };
+    });
 
-    const single = mapBasaltModel(structuredClone(row), baseServer, secrets);
+    const single = mapBasaltModel(structuredClone(model), baseServer, secrets);
     assert.ok(single);
     assert.equal(single.status, "weird-[REDACTED]");
     assert.equal(single.statusError, "failed [REDACTED]");
     assert.deepEqual(single.supportedEfforts, ["high", "effort-[REDACTED]"]);
     assert.equal(single.defaultEffort, "[REDACTED]");
-    assert.equal(single.raw.status?.value, "weird-[REDACTED]");
-    assert.equal(single.raw.status?.error, "failed [REDACTED]");
-    assert.deepEqual(single.raw.reasoning?.supported_efforts, ["high", "effort-[REDACTED]"]);
-    assert.equal(single.raw.reasoning?.default_effort, "[REDACTED]");
+    assert.equal(single.raw.stateRaw, "weird-[REDACTED]");
+    assert.equal(single.raw.stateError, "failed [REDACTED]");
+    assert.deepEqual(single.raw.reasoning?.supportedEfforts, ["high", "effort-[REDACTED]"]);
+    assert.equal(single.raw.reasoning?.defaultEffort, "[REDACTED]");
     assert.equal(JSON.stringify(single).includes("sk-secret-xyz"), false);
 
-    const multi = mapBasaltModels([structuredClone(row)], baseServer, secrets);
+    const multi = mapBasaltModels([structuredClone(model)], baseServer, secrets);
     assert.equal(multi.mapped.length, 1);
     assert.equal(multi.mapped[0].status, "weird-[REDACTED]");
     assert.equal(multi.mapped[0].statusError, "failed [REDACTED]");
@@ -618,52 +616,13 @@ describe("defensive model row mapping", () => {
     assert.equal(mapBasaltModel({ id: { name: "qwen" } }, baseServer), null);
   });
 
-  it("never throws on malformed field types and falls back to defaults", () => {
+  it("falls back to loaded when state is unknown with blank stateRaw", () => {
     const mapped = mapBasaltModel(
-      {
-        id: "junky",
-        status: { value: 5, error: { message: "oops" } },
-        asleep: "yes",
-        parent: 12,
-        context_length: "16384",
-        meta: { n_ctx: "65536" },
-        architecture: { input_modalities: ["IMAGE", 3, null, "video"] },
-        reasoning: { supported_efforts: "high", default_effort: 2 },
-        running: "3",
-        queued: Number.NaN,
-        parked_mib: "512",
-      },
-      baseServer,
-    );
-    assert.ok(mapped);
-    assert.equal(mapped.status, "loaded");
-    assert.equal(mapped.statusError, undefined);
-    assert.equal(mapped.asleep, false);
-    assert.equal(mapped.parent, undefined);
-    assert.equal(mapped.config.id, "junky");
-    assert.equal(mapped.config.contextWindow, DEFAULT_CONTEXT_WINDOW);
-    assert.equal(mapped.config.maxTokens, computeMaxTokens(DEFAULT_CONTEXT_WINDOW));
-    assert.deepEqual(mapped.supportedEfforts, []);
-    assert.equal(mapped.defaultEffort, null);
-    assert.equal(mapped.config.reasoning, false);
-    // Non-string modality entries are dropped; the string ones still count.
-    assert.equal(mapped.hasImage, true);
-    assert.equal(mapped.hasVideo, true);
-    assert.deepEqual(mapped.config.input, ["text", "image"]);
-    // Wrongly typed numbers never reach the raw row.
-    assert.equal(mapped.raw.running, undefined);
-    assert.equal(mapped.raw.queued, undefined);
-    assert.equal(mapped.raw.parked_mib, undefined);
-    assert.equal(mapped.raw.context_length, undefined);
-  });
-
-  it("normalises non-iterable reasoning and status fields without throwing", () => {
-    const mapped = mapBasaltModel(
-      {
-        id: "odd-reasoning",
-        status: { value: "  ", error: 9 },
-        reasoning: { supported_efforts: 123, default_effort: null },
-      },
+      makeBasaltModel({
+        id: "odd-status",
+        state: "unknown",
+        stateRaw: "  ",
+      }),
       baseServer,
     );
     assert.ok(mapped);
@@ -671,30 +630,21 @@ describe("defensive model row mapping", () => {
     assert.equal(mapped.statusError, undefined);
     assert.deepEqual(mapped.supportedEfforts, []);
     assert.equal(mapped.defaultEffort, null);
-
-    const iterated = mapBasaltModel(
-      { id: "mixed", reasoning: { supported_efforts: ["high", 4, null, "low"] } },
-      baseServer,
-    );
-    assert.ok(iterated);
-    assert.deepEqual(iterated.supportedEfforts, ["high", "low"]);
-    assert.equal(iterated.config.reasoning, true);
   });
 
-  it("keeps valid nested values: finite numbers, asleep, parent, modalities", () => {
+  it("keeps valid normalized values: running, queued, parkedMib, asleep, parent, modalities", () => {
     const mapped = mapBasaltModel(
-      {
+      makeBasaltModel({
         id: "valid",
         parent: "base-model",
         asleep: true,
-        context_length: 8192,
-        meta: { n_ctx: 4096 },
-        architecture: { input_modalities: ["Text", "IMAGE"] },
-        reasoning: { supported_efforts: ["none"], default_effort: "none" },
+        contextLength: 8192,
+        inputModalities: ["Text", "IMAGE"],
+        reasoning: { supportedEfforts: ["none"], defaultEffort: "none" },
         running: 2,
         queued: 0,
-        parked_mib: 1536,
-      },
+        parkedMib: 1536,
+      }),
       baseServer,
     );
     assert.ok(mapped);
@@ -702,24 +652,25 @@ describe("defensive model row mapping", () => {
     assert.equal(mapped.asleep, true);
     assert.equal(mapped.config.contextWindow, 8192);
     assert.equal(mapped.defaultEffort, "none");
+    assert.equal(mapped.hasImage, true);
+    assert.equal(mapped.hasVideo, false);
+    assert.deepEqual(mapped.config.input, ["text", "image"]);
     assert.equal(mapped.raw.running, 2);
     assert.equal(mapped.raw.queued, 0);
-    assert.equal(mapped.raw.parked_mib, 1536);
-    assert.equal(mapped.raw.meta?.n_ctx, 4096);
-    assert.deepEqual(mapped.raw.architecture?.input_modalities, ["text", "image"]);
+    assert.equal(mapped.raw.parkedMib, 1536);
   });
 
   it("mapBasaltModels drops malformed rows and keeps skippedFailed to valid ids only", () => {
     const res = mapBasaltModels(
       [
-        { id: "ok" },
+        makeBasaltModel({ id: "ok" }),
         "garbage",
         null,
         42,
-        { id: "bad", status: { value: "failed", error: "boom" } },
-        { status: { value: "failed" } },
-        { id: "", status: { value: "failed" } },
-        { id: "parked", status: { value: "unloaded" } },
+        makeBasaltModel({ id: "bad", state: "failed", stateRaw: "failed", stateError: "boom" }),
+        { state: "failed" },
+        { id: "", state: "failed" },
+        makeBasaltModel({ id: "parked", state: "unloaded", stateRaw: "unloaded" }),
       ],
       { ...baseServer, includeUnloaded: false },
     );
@@ -739,15 +690,15 @@ describe("defensive model row mapping", () => {
     const server = { ...baseServer, includeUnloaded: false };
 
     assert.equal(
-      mapBasaltModel({ id: "m1", status: { value: "failed" } }, server, secrets),
+      mapBasaltModel(makeBasaltModel({ id: "m1", state: "failed", stateRaw: "failed" }), server, secrets),
       null,
     );
     assert.equal(
-      mapBasaltModel({ id: "m2", status: { value: "unloaded" } }, server, secrets),
+      mapBasaltModel(makeBasaltModel({ id: "m2", state: "unloaded", stateRaw: "unloaded" }), server, secrets),
       null,
     );
     const starting = mapBasaltModel(
-      { id: "m3", status: { value: "starting" } },
+      makeBasaltModel({ id: "m3", state: "starting", stateRaw: "starting" }),
       server,
       secrets,
     );
@@ -755,7 +706,7 @@ describe("defensive model row mapping", () => {
     assert.equal(starting.status, "starting");
 
     const custom = mapBasaltModel(
-      { id: "m4", status: { value: "custom-sk-secret-123" } },
+      makeBasaltModel({ id: "m4", state: "unknown", stateRaw: "custom-sk-secret-123" }),
       server,
       secrets,
     );
@@ -764,11 +715,11 @@ describe("defensive model row mapping", () => {
 
     const batch = mapBasaltModels(
       [
-        { id: "m0", status: { value: "loaded" } },
-        { id: "m1", status: { value: "failed", error: "oops sk-secret-123" } },
-        { id: "m2", status: { value: "unloaded" } },
-        { id: "m3", status: { value: "starting" } },
-        { id: "m4", status: { value: "custom-sk-secret-123" } },
+        makeBasaltModel({ id: "m0", state: "loaded", stateRaw: "loaded" }),
+        makeBasaltModel({ id: "m1", state: "failed", stateRaw: "failed", stateError: "oops sk-secret-123" }),
+        makeBasaltModel({ id: "m2", state: "unloaded", stateRaw: "unloaded" }),
+        makeBasaltModel({ id: "m3", state: "starting", stateRaw: "starting" }),
+        makeBasaltModel({ id: "m4", state: "unknown", stateRaw: "custom-sk-secret-123" }),
       ],
       server,
       secrets,
@@ -782,7 +733,7 @@ describe("defensive model row mapping", () => {
       ],
     );
     assert.deepEqual(
-      batch.skippedFailed.map((m) => [m.id, m.status?.value, m.status?.error]),
+      batch.skippedFailed.map((m) => [m.id, m.stateRaw, m.stateError]),
       [["m1", "failed", "oops [REDACTED]"]],
     );
     assert.equal(batch.hasStarting, true);
@@ -792,12 +743,12 @@ describe("defensive model row mapping", () => {
 describe("buildProviderConfig", () => {
   it("orders provider models by state while preserving server order within a state", () => {
     const mapped = mapBasaltModels([
-      { id: "cold", status: { value: "unloaded" } },
-      { id: "sleeping", status: { value: "loaded" }, asleep: true },
-      { id: "starting", status: { value: "starting" } },
-      { id: "ready-a", status: { value: "loaded" } },
-      { id: "loading", status: { value: "loading" } },
-      { id: "ready-b", status: { value: "loaded" } },
+      makeBasaltModel({ id: "cold", state: "unloaded", stateRaw: "unloaded" }),
+      makeBasaltModel({ id: "sleeping", state: "loaded", stateRaw: "loaded", asleep: true }),
+      makeBasaltModel({ id: "starting", state: "starting", stateRaw: "starting" }),
+      makeBasaltModel({ id: "ready-a", state: "loaded", stateRaw: "loaded" }),
+      makeBasaltModel({ id: "loading", state: "loading", stateRaw: "loading" }),
+      makeBasaltModel({ id: "ready-b", state: "loaded", stateRaw: "loaded" }),
     ], baseServer).mapped;
     // Mapping itself keeps the server's order for pi-basalt views.
     assert.deepEqual(mapped.map((m) => m.config.id), [
@@ -810,7 +761,7 @@ describe("buildProviderConfig", () => {
   });
 
   it("builds URLs for all 3 API protocols and sets authHeader correctly", () => {
-    const mapped = mapBasaltModels([{ id: "m1" }], baseServer).mapped;
+    const mapped = mapBasaltModels([makeBasaltModel({ id: "m1" })], baseServer).mapped;
 
     const completions = buildProviderConfig(
       { name: "s1", baseUrl: "http://host:8080/v1/", api: "openai-completions" },
@@ -860,7 +811,7 @@ describe("buildProviderConfig", () => {
   });
 
   it("keeps an explicit x-session-conversations header override case-insensitively", () => {
-    const mapped = mapBasaltModels([{ id: "m1" }], baseServer).mapped;
+    const mapped = mapBasaltModels([makeBasaltModel({ id: "m1" })], baseServer).mapped;
     const config = buildProviderConfig(
       {
         name: "s1",
@@ -876,9 +827,12 @@ describe("buildProviderConfig", () => {
   });
 
   it("maps per-level reasoning budgets to samplingParamsByThinkingLevel for OpenAI-compatible APIs", () => {
-    const row = { id: "m1", reasoning: { supported_efforts: ["high", "low"] } };
+    const model = makeBasaltModel({
+      id: "m1",
+      reasoning: { supportedEfforts: ["high", "low"], defaultEffort: null },
+    });
     const byApi = (api?: BasaltServerConfig["api"]) =>
-      mapBasaltModel(row, {
+      mapBasaltModel(model, {
         ...baseServer,
         ...(api ? { api } : {}),
         modelOverrides: {
@@ -899,7 +853,7 @@ describe("buildProviderConfig", () => {
     // anthropic-messages already receives Pi's thinking.budget_tokens.
     assert.equal(byApi("anthropic-messages")?.samplingParamsByThinkingLevel, undefined);
 
-    const nonReasoning = mapBasaltModel(row, {
+    const nonReasoning = mapBasaltModel(model, {
       ...baseServer,
       modelOverrides: {
         m1: { reasoning: false, reasoningBudget: { low: 512, high: 8192 } },
@@ -911,7 +865,10 @@ describe("buildProviderConfig", () => {
 
   it("ignores invalid reasoning budget entries defensively", () => {
     const mapped = mapBasaltModel(
-      { id: "m1", reasoning: { supported_efforts: ["high", "low"] } },
+      makeBasaltModel({
+        id: "m1",
+        reasoning: { supportedEfforts: ["high", "low"], defaultEffort: null },
+      }),
       {
         ...baseServer,
         modelOverrides: {
@@ -941,7 +898,7 @@ describe("buildProviderConfig", () => {
         baseUrl: "http://host:8080",
         ...(api ? { api } : {}),
       };
-      const mapped = mapBasaltModels([{ id: "m1" }], server).mapped;
+      const mapped = mapBasaltModels([makeBasaltModel({ id: "m1" })], server).mapped;
       return buildProviderConfig(server, mapped).models?.[0]?.compat;
     };
 

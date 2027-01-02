@@ -3,6 +3,7 @@ import { createServer, type Server, type ServerResponse } from "node:http";
 import { after, describe, it } from "node:test";
 import { BasaltClientError, fetchHealth, fetchMetrics, fetchModels } from "../src/client.ts";
 import type { BasaltServerConfig } from "../src/types.ts";
+import { makeBasaltModel } from "./helpers/basalt-model.ts";
 
 /**
  * Integration tests against local node:http servers on 127.0.0.1 only.
@@ -353,7 +354,9 @@ describe("integration: happy path", () => {
       },
       { env: {}, fetchImpl: globalThis.fetch },
     );
-    assert.deepEqual(models, [{ id: "local-model" }]);
+    assert.deepEqual(models, [
+      makeBasaltModel({ id: "local-model", state: "unknown", stateRaw: null, asleep: null }),
+    ]);
     assert.equal(seenAuth, "Bearer integration-key");
   });
 });

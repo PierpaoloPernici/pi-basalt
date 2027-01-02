@@ -69,12 +69,11 @@ export default async function basaltExtension(
       if (!rows?.length) continue;
       // Keep provisional models out of live status and lifecycle decisions.
       const { mapped } = mapBasaltModels(
-        rows.map(row => ({
-          ...row, status: { value: "cached" },
-        })),
+        rows,
         server,
         [],
         host,
+        { cached: true },
       );
       if (!mapped.length) continue;
       for (const model of mapped) {
