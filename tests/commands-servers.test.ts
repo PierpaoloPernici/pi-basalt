@@ -1206,9 +1206,24 @@ describe("PI_CODING_AGENT_DIR propagation in add, edit, and remove", () => {
       assert.equal(saved.servers.length, 1);
       assert.equal(saved.servers[0].name, "gpu");
       assert.equal(saved.servers[0].baseUrl, "https://first.example.com");
+      await new Promise<void>((resolve) => {
+        const deadline = Date.now() + 2000;
+        const poll = () => {
+          if (fs.existsSync(customCacheDir) && fs.readdirSync(customCacheDir).length === 1) {
+            resolve();
+            return;
+          }
+          if (Date.now() > deadline) {
+            resolve();
+            return;
+          }
+          setTimeout(poll, 10);
+        };
+        poll();
+      });
       assert.ok(fs.existsSync(customCacheDir));
       assert.equal(fs.readdirSync(customCacheDir).length, 1);
-      assert.ok(readModelCache(saved.servers[0], injectedEnv));
+      assert.ok(await readModelCache(saved.servers[0], injectedEnv));
 
       const dupCtx = createMockCtx({
         mode: "tui",
@@ -1241,6 +1256,17 @@ describe("PI_CODING_AGENT_DIR propagation in add, edit, and remove", () => {
       await mock.commandHandler("remove gpu", removeCtx.ctx);
       saved = JSON.parse(fs.readFileSync(customGlobalPath, "utf8"));
       assert.deepEqual(saved.servers, []);
+      await new Promise<void>((resolve) => {
+        const deadline = Date.now() + 2000;
+        const poll = () => {
+          if (fs.readdirSync(customCacheDir).length === 0 || Date.now() > deadline) {
+            resolve();
+            return;
+          }
+          setTimeout(poll, 10);
+        };
+        poll();
+      });
       assert.equal(fs.readdirSync(customCacheDir).length, 0);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });

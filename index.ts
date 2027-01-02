@@ -59,68 +59,91 @@ export default async function basaltExtension(
 
   const registerCachedProviders = (
     config: BasaltConfigFile,
+    generation: number,
     pending?: Set<string>,
+    onCacheReady?: (name: string) => void,
     skipCached = false,
-  ) => {
+  ): Promise<void>[] => {
+    const reads: Promise<void>[] = [];
     for (const server of config.servers) {
       if (server.enabled === false || skipCached) continue;
       pending?.add(server.name);
-      const rows = readModelCache(server, process.env, host);
-      if (!rows?.length) continue;
-      // Keep provisional models out of live status and lifecycle decisions.
-      const { mapped } = mapBasaltModels(
-        rows,
-        server,
-        [],
-        host,
-        { cached: true },
-      );
-      if (!mapped.length) continue;
-      for (const model of mapped) {
-        // oh-my-pi keeps the model name it registered, so a provisional marker
-        // would stay on screen after discovery; Pi refreshes it on re-register.
-        if (host === "pi" && server.modelOverrides?.[model.config.id]?.name) {
-          model.config.name = `? cached · ${model.config.name}`;
-        }
-      }
-      const id = formatProviderId(server.name);
-      // A cwd change can encounter the same cached server again. The live
-      // sync owns that provider from here; do not register it provisionally twice.
-      if (state.registeredProviders.has(id)) {
-        pending?.delete(server.name);
-        continue;
-      }
-      try {
-        pi.registerProvider(id, buildProviderConfig(server, mapped, host));
-        state.registeredProviders.add(id);
-        pending?.delete(server.name);
-      } catch {
-        // Retry with fresh metadata during discovery.
-      }
+      const read = readModelCache(server, process.env, host)
+        .then((snapshot) => {
+          // Never overwrite live discovery results or a newer config generation.
+          if (shutdown.signal.aborted || configGeneration !== generation) return;
+          if (state.results.has(server.name)) return;
+          const id = formatProviderId(server.name);
+          if (state.registeredProviders.has(id)) return;
+          if (!snapshot?.models.length) return;
+          // Keep provisional models out of live status and lifecycle decisions.
+          const { mapped } = mapBasaltModels(
+            snapshot.models,
+            server,
+            [],
+            host,
+            { cached: true },
+          );
+          if (!mapped.length) return;
+          for (const model of mapped) {
+            // oh-my-pi keeps the model name it registered, so a provisional marker
+            // would stay on screen after discovery; Pi refreshes it on re-register.
+            if (host === "pi" && server.modelOverrides?.[model.config.id]?.name) {
+              model.config.name = `? cached · ${model.config.name}`;
+            }
+          }
+          // Re-check guards right before registering in case live sync settled synchronously.
+          if (
+            shutdown.signal.aborted ||
+            configGeneration !== generation ||
+            state.results.has(server.name) ||
+            state.registeredProviders.has(id)
+          ) {
+            return;
+          }
+          try {
+            pi.registerProvider(id, buildProviderConfig(server, mapped, host));
+            state.registeredProviders.add(id);
+            onCacheReady?.(server.name);
+          } catch {
+            // Retry with fresh metadata during discovery.
+          }
+        })
+        .catch(() => {
+          // Cache errors are always non-fatal; live discovery owns registration.
+        });
+      reads.push(read);
     }
+    return reads;
   };
 
   const pending = new Set<string>();
   let budgetMs: number | null | undefined;
-  let coldServersDone: Promise<void> | undefined;
+  let startupReady: Promise<void> | undefined;
   let initialDiscovery: Promise<unknown> = Promise.resolve();
   if (initialConfig) {
     budgetMs = resolveStartupBudgetMs(process.env.PI_BASALT_STARTUP_MS, initialConfig.startupBudgetMs);
-    registerCachedProviders(initialConfig, pending, budgetMs === null);
-
-    // Give uncached servers the first available discovery slots.
-    initialConfig.servers.sort((a, b) => Number(pending.has(b.name)) - Number(pending.has(a.name)));
     let ready!: () => void;
-    coldServersDone = new Promise<void>((resolve) => { ready = resolve; });
+    startupReady = new Promise<void>((resolve) => { ready = resolve; });
     const generation = configGeneration;
+    const markSettled = (name: string) => {
+      if (configGeneration === generation && pending.delete(name) && !pending.size) ready();
+    };
+    registerCachedProviders(
+      initialConfig,
+      generation,
+      pending,
+      markSettled,
+      budgetMs === null,
+    );
+    if (!pending.size) ready();
+
     initialDiscovery = syncAllServers(pi, state, {
       config: initialConfig,
       host,
       cwd: startupCwd,
       signal: discoverySignal(),
-      onSettled(name) {
-        if (configGeneration === generation && pending.delete(name) && !pending.size) ready();
-      },
+      onSettled: markSettled,
     }).catch((err) => {
       if (configGeneration === generation && !shutdown.signal.aborted) {
         startupError = err instanceof Error ? err.message : String(err);
@@ -189,7 +212,7 @@ export default async function basaltExtension(
 
     // Restore only providers that are not already registered; the fresh sync
     // below remains responsible for replacing stale metadata.
-    registerCachedProviders(nextConfig);
+    registerCachedProviders(nextConfig, generation);
     const nextDiscovery = syncAllServers(pi, state, {
       config: nextConfig,
       host,
@@ -209,14 +232,14 @@ export default async function basaltExtension(
   if (budgetMs === null) {
     await initialDiscovery;
   } else if (
-    initialConfig && pending.size && typeof budgetMs === "number" && budgetMs > 0 && coldServersDone
+    initialConfig && pending.size && typeof budgetMs === "number" && budgetMs > 0 && startupReady
   ) {
     let timer: NodeJS.Timeout | undefined;
     const deadline = new Promise<void>((resolve) => {
       timer = setTimeout(resolve, budgetMs);
     });
     try {
-      await Promise.race([initialDiscovery, coldServersDone, deadline]);
+      await Promise.race([initialDiscovery, startupReady, deadline]);
     } finally {
       clearTimeout(timer);
     }

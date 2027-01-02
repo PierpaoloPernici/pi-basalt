@@ -4,7 +4,51 @@ import os, { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { test } from "node:test";
+import type {
+  BasaltDiscoverySnapshot,
+  BasaltHealth,
+  BasaltModel,
+} from "basalt-typescript-sdk";
+import { writeModelCache } from "../src/cache.ts";
+import { makeBasaltModel } from "./helpers/basalt-model.ts";
 import type { PiCommandContext, PiExtensionAPI } from "../src/types.ts";
+
+function makeSnapshot(models: BasaltModel[]): BasaltDiscoverySnapshot {
+  const health: BasaltHealth = {
+    status: "ok",
+    httpStatus: 200,
+    service: "basalt",
+    apiKey: null,
+    model: null,
+    maxContext: null,
+    images: null,
+    loaded: null,
+    loading: null,
+    percent: null,
+    progress: null,
+    message: null,
+    contextLimited: false,
+    swap: null,
+    startup: null,
+    loadedModels: null,
+    queueLimits: null,
+    paused: false,
+  };
+  return {
+    health,
+    models,
+    complete: true,
+    issues: [],
+    observedAt: new Date().toISOString(),
+  };
+}
+
+async function waitForCondition(check: () => boolean, timeoutMs = 1000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!check() && Date.now() < deadline) {
+    await new Promise<void>((resolve) => setTimeout(resolve, 5));
+  }
+}
 
 test("startup discovery", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "pi-basalt-start-"));
@@ -146,15 +190,15 @@ test("startup discovery", async (t) => {
         : Response.json({ data: [{ id: "original" }] });
     });
     await extension(pi);
+    await waitForCondition(() => existsSync(".pi/agent/basalt-cache") && readdirSync(".pi/agent/basalt-cache").length === 1);
     delete process.env.PI_BASALT_STARTUP_MS;
     let ready = false;
     const startup = extension(pi).then(() => { ready = true; });
-    await setImmediate();
+    await startup;
     assert.equal(ready, true);
     assert.match(seen[1]!, /^original .*cached/);
     respond(Response.json({ data: [{ id: "updated" }] }));
-    await startup;
-    await setImmediate();
+    await waitForCondition(() => seen.length >= 3);
     assert.match(seen[2]!, /^updated ●/);
   });
 
@@ -176,18 +220,19 @@ test("startup discovery", async (t) => {
       return providers.length && String(url).includes(":9000") ? slow : catalog();
     });
     await extension(pi);
+    await waitForCondition(() => existsSync(".pi/agent/basalt-cache") && readdirSync(".pi/agent/basalt-cache").length === 1);
     writeFileSync(configPath, JSON.stringify({ servers: [
       { name: "test", baseUrl: "http://localhost:9000" },
       { name: "other", baseUrl: "http://localhost:9001" },
     ] }));
     let ready = false;
     const startup = extension(pi).then(() => { ready = true; });
-    await setImmediate();
-    assert.equal(ready, true);
-    assert.deepEqual(providers, ["test", "test", "other"]);
-    respond(catalog());
     await startup;
-    await setImmediate();
+    assert.equal(ready, true);
+    assert.equal(providers[0], "test");
+    assert.deepEqual([...providers.slice(1)].sort(), ["other", "test"]);
+    respond(catalog());
+    await waitForCondition(() => providers.length >= 4);
     assert.equal(providers.length, 4);
   });
 
@@ -201,15 +246,20 @@ test("startup discovery", async (t) => {
       registerCommand() {},
       on() {},
     };
-    sub.mock.method(globalThis, "fetch", async (url: string) => {
-      if (String(url).endsWith("/health")) return healthResponse();
-      if (events.length) throw new Error("offline");
-      return Response.json({ data: [{ id: "demo" }] });
+    let rejectOffline!: (err: Error) => void;
+    const offline = new Promise<Response>((_resolve, reject) => { rejectOffline = reject; });
+    sub.mock.method(globalThis, "fetch", (url: string) => {
+      if (String(url).endsWith("/health")) return Promise.resolve(healthResponse());
+      if (events.length) return offline;
+      return Promise.resolve(Response.json({ data: [{ id: "demo" }] }));
     });
     await extension(pi);
+    await waitForCondition(() => existsSync(".pi/agent/basalt-cache") && readdirSync(".pi/agent/basalt-cache").length === 1);
     delete process.env.PI_BASALT_STARTUP_MS;
     await extension(pi);
-    await setImmediate();
+    assert.deepEqual(events, ["test", "test"]);
+    rejectOffline(new Error("offline"));
+    await waitForCondition(() => events.length >= 3);
     assert.deepEqual(events, ["test", "test", "-test"]);
   });
 
@@ -268,6 +318,7 @@ test("startup discovery", async (t) => {
       on() {},
     });
     assert.deepEqual(providers, ["override"]);
+    await waitForCondition(() => existsSync(customCacheDir) && readdirSync(customCacheDir).length === 1);
     assert.equal(existsSync(customCacheDir), true);
     assert.equal(readdirSync(customCacheDir).length, 1);
   });
@@ -335,13 +386,13 @@ test("startup discovery", async (t) => {
       on() {},
     };
     await extension(pi);
+    await waitForCondition(() => existsSync(".pi/agent/basalt-cache") && readdirSync(".pi/agent/basalt-cache").length === 1);
     delete process.env.PI_BASALT_STARTUP_MS;
     const startup = extension(pi);
-    await setImmediate();
+    await startup;
     assert.equal(registeredNames[1], "? cached · Custom Demo");
     resolvePending(Response.json({ data: [{ id: "demo" }] }));
-    await startup;
-    await setImmediate();
+    await waitForCondition(() => registeredNames.length >= 3);
   });
 
   await t.test("provisional cache registration failure does not abort startup", async (sub) => {
@@ -364,6 +415,7 @@ test("startup discovery", async (t) => {
       registerCommand() {},
       on() {},
     });
+    await waitForCondition(() => existsSync(".pi/agent/basalt-cache") && readdirSync(".pi/agent/basalt-cache").length === 1);
     delete process.env.PI_BASALT_STARTUP_MS;
     let attempts = 0;
     const providers: string[] = [];
@@ -377,12 +429,11 @@ test("startup discovery", async (t) => {
       registerCommand() {},
       on() {},
     });
-    await setImmediate();
+    await startup;
     assert.equal(attempts, 1);
     assert.deepEqual(providers, []);
     resolvePending(Response.json({ data: [{ id: "demo" }] }));
-    await startup;
-    await setImmediate();
+    await waitForCondition(() => providers.length >= 1);
     assert.deepEqual(providers, ["test"]);
   });
 
@@ -460,5 +511,38 @@ test("startup discovery", async (t) => {
       await setImmediate();
       assert.deepEqual(notifications, []);
     });
+  });
+
+  await t.test("fast live discovery is never overwritten by a stale cached read", async (sub) => {
+    writeConfig({ startupBudgetMs: 0 });
+    delete process.env.PI_BASALT_STARTUP_MS;
+    const server = { name: "test", baseUrl: "http://localhost:9000" };
+    await writeModelCache(server, makeSnapshot([makeBasaltModel({ id: "cached-model" })]), []);
+    sub.mock.method(globalThis, "fetch", async (url: string) =>
+      String(url).endsWith("/health")
+        ? healthResponse()
+        : Response.json({ data: [{ id: "live-model" }] }),
+    );
+    const registrations: string[] = [];
+    const pi: PiExtensionAPI = {
+      registerProvider(_name, config) {
+        registrations.push(config.models?.[0]?.id ?? "");
+      },
+      unregisterProvider() {},
+      registerCommand() {},
+      on() {},
+    };
+    await extension(pi);
+    await waitForCondition(() => registrations.includes("live-model"));
+    // Give any in-flight async cache read ample time to settle and confirm it never overwrites.
+    await new Promise<void>((resolve) => setTimeout(resolve, 30));
+    const liveIndex = registrations.indexOf("live-model");
+    assert.ok(liveIndex >= 0, "expected live-model to be registered");
+    assert.equal(registrations.at(-1), "live-model");
+    assert.equal(
+      registrations.slice(liveIndex + 1).includes("cached-model"),
+      false,
+      "stale cached-model must never overwrite live-model",
+    );
   });
 });

@@ -36,6 +36,11 @@ import {
   syncServer,
 } from "../src/sync.ts";
 import type {
+  BasaltDiscoverySnapshot,
+  BasaltHealth,
+  BasaltModel,
+} from "basalt-typescript-sdk";
+import type {
   BasaltRuntimeState,
   BasaltServerConfig,
   HostKind,
@@ -55,6 +60,36 @@ import { makeBasaltModel } from "./helpers/basalt-model.ts";
 
 function healthResponse(): Response {
   return Response.json({ service: "basalt", status: "ok" });
+}
+
+function makeSnapshot(models: BasaltModel[]): BasaltDiscoverySnapshot {
+  const health: BasaltHealth = {
+    status: "ok",
+    httpStatus: 200,
+    service: "basalt",
+    apiKey: null,
+    model: null,
+    maxContext: null,
+    images: null,
+    loaded: null,
+    loading: null,
+    percent: null,
+    progress: null,
+    message: null,
+    contextLimited: false,
+    swap: null,
+    startup: null,
+    loadedModels: null,
+    queueLimits: null,
+    paused: false,
+  };
+  return {
+    health,
+    models,
+    complete: true,
+    issues: [],
+    observedAt: new Date().toISOString(),
+  };
 }
 
 function discoveryResponse(input: string | URL | Request, body: unknown): Response {
@@ -197,6 +232,13 @@ async function flushStartup(): Promise<void> {
   await new Promise<void>((resolve) => setImmediate(resolve));
 }
 
+async function waitForCondition(check: () => boolean, timeoutMs = 1000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!check() && Date.now() < deadline) {
+    await new Promise<void>((resolve) => setTimeout(resolve, 5));
+  }
+}
+
 async function emitSessionStart(
   handlers: ReturnType<typeof startupApi>["handlers"],
   ctx: PiCommandContext,
@@ -306,20 +348,20 @@ describe("OMP host detection and paths", () => {
     assert.deepEqual(config.servers.map((server) => server.name), ["global-a", "project-a"]);
   });
 
-  it("writes and reads the cache under the OMP agent root", () => {
+  it("writes and reads the cache under the OMP agent root", async () => {
     const server: BasaltServerConfig = { name: "server-a", baseUrl: "http://localhost:9000" };
     const mapped = mapBasaltModel(makeBasaltModel({ id: "model-a" }), server, [], "omp");
     assert.ok(mapped);
-    writeModelCache(server, [mapped], [], {}, "omp");
+    await writeModelCache(server, makeSnapshot([mapped.raw]), [], {}, "omp");
     const ompCache = path.join(home, ".omp", "agent", "basalt-cache");
     assert.equal(readdirSync(ompCache).length, 1);
-    assert.equal(readModelCache(server, {}, "omp")?.[0]?.id, "model-a");
-    assert.equal(readModelCache(server, {}, "pi"), undefined);
+    assert.equal((await readModelCache(server, {}, "omp"))?.models[0]?.id, "model-a");
+    assert.equal(await readModelCache(server, {}, "pi"), undefined);
 
-    writeModelCache(server, [mapped], [], {}, "pi");
+    await writeModelCache(server, makeSnapshot([mapped.raw]), [], {}, "pi");
     const piCache = path.join(home, ".pi", "agent", "basalt-cache");
     assert.equal(readdirSync(piCache).length, 1);
-    assert.equal(readModelCache(server, {}, "pi")?.[0]?.id, "model-a");
+    assert.equal((await readModelCache(server, {}, "pi"))?.models[0]?.id, "model-a");
   });
 });
 
@@ -549,7 +591,7 @@ describe("review regressions", () => {
     writeFileSync(path.join(agentDir, "basalt.json"), JSON.stringify({ servers: [server] }));
     const mapped = mapBasaltModel(makeBasaltModel({ id: "model-a" }), server, [], "omp");
     assert.ok(mapped);
-    writeModelCache(server, [mapped], [], {}, "omp");
+    await writeModelCache(server, makeSnapshot([mapped.raw]), [], {}, "omp");
     process.env.PI_BASALT_STARTUP_MS = "0";
     let resolveFetch!: (response: Response) => void;
     const pending = new Promise<Response>((resolve) => { resolveFetch = resolve; });
@@ -557,6 +599,7 @@ describe("review regressions", () => {
     const { pi, providers } = startupApi();
     const { default: extension } = await import("../index.ts");
     await extension(pi);
+    await waitForCondition(() => providers.length === 1);
     assert.equal(providers.length, 1);
     const model = providers[0]!.models![0]!;
     assert.equal(model.name, "? cached \u00b7 model-a");
@@ -761,7 +804,7 @@ describe("OMP session cwd startup", () => {
     writeFileSync(path.join(cwdB, ".omp", "basalt.json"), "{not valid json");
     const cached = mapBasaltModel(makeBasaltModel({ id: "cached-model" }), cachedServerA, [], "omp");
     assert.ok(cached);
-    writeModelCache(cachedServerA, [cached], [], {}, "omp");
+    await writeModelCache(cachedServerA, makeSnapshot([cached.raw]), [], {}, "omp");
     process.chdir(cwdA);
     process.env.PI_BASALT_STARTUP_MS = "0";
 
@@ -773,9 +816,10 @@ describe("OMP session cwd startup", () => {
       }
       return discoveryResponse(input, { data: [{ id: "model-a" }] });
     });
-    const { pi, handlers, unregistered, commands } = startupApi();
+    const { pi, handlers, providers, unregistered, commands } = startupApi();
     const { default: extension } = await import("../index.ts");
     await extension(pi);
+    await waitForCondition(() => commands.length === 1 && providers.length === 2);
     await flushStartup();
     assert.equal(commands.length, 1);
 
@@ -816,7 +860,7 @@ describe("OMP session cwd startup", () => {
     writeOmpProject(cwdB, [serverB]);
     const cached = mapBasaltModel(makeBasaltModel({ id: "cached-a" }), serverA, [], "omp");
     assert.ok(cached);
-    writeModelCache(serverA, [cached], [], {}, "omp");
+    await writeModelCache(serverA, makeSnapshot([cached.raw]), [], {}, "omp");
     process.chdir(cwdA);
     process.env.PI_BASALT_STARTUP_MS = "0";
 
@@ -832,6 +876,7 @@ describe("OMP session cwd startup", () => {
     const { pi, handlers, providers, unregistered, commands } = startupApi();
     const { default: extension } = await import("../index.ts");
     await extension(pi);
+    await waitForCondition(() => providers.length === 1 && Boolean(discoverySignal));
     await flushStartup();
     assert.equal(providers.length, 1);
     assert.ok(discoverySignal);
@@ -871,7 +916,7 @@ describe("OMP session cwd startup", () => {
     const cachedA = mapBasaltModel(makeBasaltModel({ id: "cached-a" }), serverA, [], "omp");
     const cachedB = mapBasaltModel(makeBasaltModel({ id: "cached-b" }), serverB, [], "omp");
     assert.ok(cachedA && cachedB);
-    writeModelCache(serverA, [cachedA], [], {}, "omp");
+    await writeModelCache(serverA, makeSnapshot([cachedA.raw]), [], {}, "omp");
     process.chdir(cwdA);
     process.env.PI_BASALT_STARTUP_MS = "0";
 
@@ -883,12 +928,13 @@ describe("OMP session cwd startup", () => {
     const { pi, handlers, providers } = startupApi();
     const { default: extension } = await import("../index.ts");
     await extension(pi);
+    await waitForCondition(() => providers.length === 1);
     await flushStartup();
     assert.equal(providers.length, 1);
 
     // Replace the name-keyed cache with B's entry after A has registered its
     // provisional provider, then verify the cwd change does not register again.
-    writeModelCache(serverB, [cachedB], [], {}, "omp");
+    await writeModelCache(serverB, makeSnapshot([cachedB.raw]), [], {}, "omp");
     const ctx = createMockCtx({ mode: "print" }).ctx;
     ctx.cwd = cwdB;
     for (const handler of handlers.get("session_start") ?? []) {

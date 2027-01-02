@@ -173,7 +173,13 @@ function applyDiscoverySnapshot(
     snapshot,
   };
   state.results.set(server.name, result);
-  state.saveModels?.(server, mapped, secrets, env, state.host);
+  const cacheSnapshot: BasaltDiscoverySnapshot = {
+    ...snapshot,
+    models: mapped.map((m) => m.raw),
+  };
+  void Promise.resolve(
+    state.saveModels?.(server, cacheSnapshot, secrets, env, state.host),
+  ).catch(() => {});
   return result;
 }
 
@@ -605,7 +611,9 @@ export function removeAndUnregisterServer(
   host: HostKind = state.host ?? "pi",
 ): boolean {
   const { removed } = removeServer(name, globalPath, env, host);
-  if (removed) state.removeModels?.(name, env, host);
+  if (removed) {
+    void Promise.resolve(state.removeModels?.(name, env, host)).catch(() => {});
+  }
   forgetServerState(pi, state, name);
   return removed;
 }

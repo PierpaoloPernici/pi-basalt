@@ -265,8 +265,18 @@ export interface BasaltRuntimeState {
   host?: HostKind;
   /** Latest session cwd, used when no handler context is available. */
   cwd?: string;
-  removeModels?: (name: string, env?: NodeJS.ProcessEnv, host?: HostKind) => void;
-  saveModels?: (server: BasaltServerConfig, models: MappedBasaltModel[], secrets: string[], env?: NodeJS.ProcessEnv, host?: HostKind) => void;
+  removeModels?: (
+    name: string,
+    env?: NodeJS.ProcessEnv,
+    host?: HostKind,
+  ) => Promise<boolean> | boolean | void;
+  saveModels?: (
+    server: BasaltServerConfig,
+    snapshot: BasaltDiscoverySnapshot,
+    secrets: string[],
+    env?: NodeJS.ProcessEnv,
+    host?: HostKind,
+  ) => Promise<boolean> | boolean | void;
   syncTokens?: Map<string, symbol>;
   /** Base URL each pending sync token belongs to; an entry missing here means stale/unowned. */
   syncTokenBaseUrls?: Map<string, string>;
