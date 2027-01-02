@@ -66,6 +66,10 @@ function healthOk() {
   return Response.json({ service: "basalt", status: "ok" });
 }
 
+function loadOk() {
+  return Response.json({ service: "basalt", status: "loaded", loaded: true });
+}
+
 function models(value: string) {
   return Response.json({ data: [
     { id: "base", status: { value } },
@@ -76,23 +80,28 @@ function models(value: string) {
 
 describe("model lifecycle", () => {
   it("shares one load across adapters and refreshes the whole server on completion", async () => {
-    const methods: string[] = [];
+    const requests: string[] = [];
     const { lifecycle, state, server, ctx, notices } = await setup(async (url, init) => {
-      methods.push(init!.method!);
+      const path = new URL(String(url)).pathname;
+      requests.push(`${init?.method ?? "GET"} ${path}`);
       if (init?.method !== "POST") {
-        return String(url).includes("/health") ? healthOk() : models("loaded");
+        return path.includes("/health") ? healthOk() : models("loaded");
       }
       await delay(15);
       assert.equal(init.signal?.aborted, false);
-      return Response.json({ status: "loaded" });
+      return loadOk();
     });
     const first = lifecycle.load(server, "adapter", ctx);
     assert.match(notices[0], /Loading/);
     assert.equal(first, lifecycle.load(server, "base", ctx));
     lifecycle.watch(server, "adapter", ctx);
     await first;
-    // POST /load, then syncServer GET /health + GET /v1/models
-    assert.deepEqual(methods, ["POST", "GET", "GET"]);
+    // Exactly one POST /v1/load (SDK may also fire a concurrent GET /health progress probe),
+    // followed by syncServer refreshing /health and /v1/models.
+    assert.equal(requests.filter((r) => r.startsWith("POST ")).length, 1);
+    assert.equal(requests[0], "POST /v1/load");
+    assert.equal(requests.filter((r) => r === "GET /v1/models").length, 1);
+    assert.ok(requests.includes("GET /health"));
     assert.equal(state.results.get(server.name)?.models[1].status, "loaded");
     assert.equal(notices.length, 2);
     assert.match(notices[1], /Ready in \d+\.\ds/);
@@ -116,10 +125,14 @@ describe("model lifecycle", () => {
   it("aborts pending work on shutdown and suppresses stale callbacks", async () => {
     let signal: AbortSignal | undefined;
     const { lifecycle, server, ctx, notices } = await setup(async (_, init) => {
-      signal = init?.signal ?? undefined;
-      return Response.json({});
+      if (init?.method === "POST") {
+        signal = init?.signal ?? undefined;
+        await delay(5000, undefined, { signal: init.signal ?? undefined });
+      }
+      return loadOk();
     });
     const pending = lifecycle.load(server, "base", ctx);
+    for (let i = 0; i < 100 && !signal; i++) await delay(5);
     lifecycle.stop();
     await pending;
     assert.ok(signal?.aborted);
@@ -139,7 +152,7 @@ describe("model lifecycle", () => {
   it("reports the failed model's server-side error as the load cause", async () => {
     const { lifecycle, server, ctx, notices, statusUpdates } = await setup(
       async (url, init) => {
-        if (init?.method === "POST") return Response.json({ status: "loading" });
+        if (init?.method === "POST") return loadOk();
         if (String(url).includes("/health")) return healthOk();
         return Response.json({ data: [
           { id: "base", status: { value: "failed", error: "OOM" } },
@@ -170,7 +183,7 @@ describe("model lifecycle", () => {
     let polls = 0;
     const { lifecycle, server, ctx, notices, statusUpdates } = await setup(
       async (url, init) => {
-        if (init?.method === "POST") return Response.json({ status: "loading" });
+        if (init?.method === "POST") return loadOk();
         if (String(url).includes("/health")) {
           if (polls === 0 || polls >= 6) return healthOk();
           const percent = percents[Math.min(healthCalls, percents.length - 1)];
@@ -208,7 +221,7 @@ describe("model lifecycle", () => {
       async (url, init) => {
         const host = String(url);
         if (host.includes("new-host")) {
-          if (init?.method === "POST") return Response.json({ status: "loading" });
+          if (init?.method === "POST") return loadOk();
           if (host.includes("/health")) {
             newProgressSeen = true;
             return Response.json({ service: "basalt", status: "loading", loading: true, percent: 40 }, { status: 503 });
@@ -218,7 +231,7 @@ describe("model lifecycle", () => {
         }
         // The old host answers slowly so the stale job is still in flight
         // when the URL change and the new load begin.
-        if (init?.method === "POST") return Response.json({ status: "loading" });
+        if (init?.method === "POST") return loadOk();
         if (host.includes("/health")) return Response.json({ service: "basalt", status: "loading", percent: 10 }, { status: 503 });
         oldFetchInFlight = true;
         await delay(60);
@@ -271,7 +284,7 @@ describe("model lifecycle", () => {
     const { lifecycle, server, ctx, notices, statusUpdates } = await setup(
       async (url, init) => {
         if (init?.signal) signals.push(init.signal);
-        if (init?.method === "POST") return Response.json({ status: "loading" });
+        if (init?.method === "POST") return loadOk();
         if (String(url).includes("/health")) {
           if (statusUpdates.length > 0) {
             await delay(5000, undefined, { signal: init?.signal ?? undefined });
@@ -309,7 +322,7 @@ describe("model lifecycle", () => {
         if (init?.method === "POST") {
           if (init.signal) signals.set(host, init.signal);
           await delay(5000, undefined, { signal: init.signal ?? undefined });
-          return Response.json({ status: "loading" });
+          return loadOk();
         }
         return models("unloaded");
       },
@@ -353,7 +366,7 @@ describe("model lifecycle", () => {
         if (init?.method === "POST") {
           if (init.signal) signals.set(host, init.signal);
           await delay(5000, undefined, { signal: init.signal ?? undefined });
-          return Response.json({ status: "loading" });
+          return loadOk();
         }
         return models("unloaded");
       },
@@ -388,7 +401,7 @@ describe("model lifecycle", () => {
           // The first load hangs until the cancel aborts it.
           await delay(5000, undefined, { signal: init.signal ?? undefined });
         }
-        return Response.json({ status: "loaded" });
+        return loadOk();
       }
       return String(url).includes("/health") ? healthOk() : models("loaded");
     });
@@ -418,14 +431,14 @@ describe("model lifecycle", () => {
     );
     await lifecycle.load(server, "base", ctx);
     assert.equal(notices.length, 2);
-    assert.match(notices[1], /Could not confirm readiness .* \(timeout\)/);
+    assert.match(notices[1], /Could not confirm readiness .* \(timeout/);
   });
 
   it("backs off readiness polls adaptively and keeps them increasing", async () => {
     const pollTimes: number[] = [];
     const { lifecycle, server, ctx, notices } = await setup(
       async (url, init) => {
-        if (init?.method === "POST") return Response.json({ status: "loaded" });
+        if (init?.method === "POST") return loadOk();
         // Health probes carry no progress here and must not disturb the
         // recorded readiness poll timings.
         if (String(url).includes("/health")) return Response.json({ service: "basalt", status: "ok" });
@@ -453,8 +466,9 @@ describe("model lifecycle", () => {
     let polls = 0;
     const { lifecycle, server, ctx, notices } = await setup(
       async (url, init) => {
-        if (init?.method === "POST") return Response.json({ status: "loading" });
+        if (init?.method === "POST") return loadOk();
         if (String(url).includes("/health")) {
+          if (polls === 0) return healthOk();
           const percent = percents[Math.min(healthCalls, percents.length - 1)];
           healthCalls += 1;
           return Response.json({ service: "basalt", status: "loading", loading: true, loaded: false, percent }, { status: 503 });
@@ -481,7 +495,7 @@ describe("model lifecycle", () => {
     let polls = 0;
     const { lifecycle, server, ctx, notices, statusUpdates } = await setup(
       async (url, init) => {
-        if (init?.method === "POST") return Response.json({ status: "loading" });
+        if (init?.method === "POST") return loadOk();
         if (String(url).includes("/health")) {
           return Response.json({
             service: "basalt",
@@ -511,7 +525,7 @@ describe("model lifecycle", () => {
     let polls = 0;
     const { lifecycle, server, ctx, notices } = await setup(
       async (url, init) => {
-        if (init?.method === "POST") return Response.json({ status: "loading" });
+        if (init?.method === "POST") return loadOk();
         if (String(url).includes("/health")) {
           if (polls === 0) return healthOk();
           healthCalls += 1;
@@ -540,8 +554,9 @@ describe("model lifecycle", () => {
     let polls = 0;
     const { lifecycle, server, ctx, notices } = await setup(
       async (url, init) => {
-        if (init?.method === "POST") return Response.json({ status: "loading" });
+        if (init?.method === "POST") return loadOk();
         if (String(url).includes("/health")) {
+          if (polls === 0) return healthOk();
           const percent = percents[Math.min(healthCalls, percents.length - 1)];
           healthCalls += 1;
           return Response.json({ service: "basalt", status: "loading", loading: true, loaded: false, percent }, { status: 503 });
@@ -564,7 +579,7 @@ describe("model lifecycle", () => {
     let healthCalls = 0;
     const { lifecycle, server, ctx, notices } = await setup(
       async (url, init) => {
-        if (init?.method === "POST") return Response.json({ status: "loading" });
+        if (init?.method === "POST") return loadOk();
         if (String(url).includes("/health")) {
           if (polls === 0 || polls >= 3) return healthOk();
           healthCalls += 1;
@@ -626,7 +641,7 @@ describe("model lifecycle", () => {
     let polls = 0;
     let healthCalls = 0;
     const { lifecycle, server, ctx, notices } = await setup(async (url, init) => {
-      if (init?.method === "POST") return Response.json({ status: "loading" });
+      if (init?.method === "POST") return loadOk();
       if (String(url).includes("/health")) {
         if (polls === 0 || polls >= 3) return healthOk();
         healthCalls += 1;
@@ -645,7 +660,7 @@ describe("model lifecycle", () => {
   it("never reports progress after the load is already ready", async () => {
     let polls = 0;
     const { lifecycle, server, ctx, notices } = await setup(async (url, init) => {
-      if (init?.method === "POST") return Response.json({ status: "loading" });
+      if (init?.method === "POST") return loadOk();
       if (String(url).includes("/health")) {
         // The probe resolves only after the readiness poll has already
         // confirmed the model: its late result must stay silent.
@@ -731,7 +746,7 @@ describe("model lifecycle", () => {
   it("keeps polling explicit loads past the passive idle limit until the deadline", async () => {
     let polls = 0;
     const { lifecycle, server, ctx, notices } = await setup(async (url, init) => {
-      if (init?.method === "POST") return Response.json({ status: "loaded" });
+      if (init?.method === "POST") return loadOk();
       if (String(url).includes("/health")) return healthOk();
       polls += 1;
       return models("unloaded");
@@ -745,16 +760,16 @@ describe("model lifecycle", () => {
   });
 
   it("lets a slow load POST fail on its own timeout without consuming the readiness budget", async () => {
-    let gets = 0;
-    const { lifecycle, server, ctx, notices } = await setup(async (_, init) => {
+    let modelGets = 0;
+    const { lifecycle, server, ctx, notices } = await setup(async (url, init) => {
       if (init?.method === "POST") {
         // Hang well past both the client request timeout and the observed
         // window; only the abort signal can end it.
         await delay(5000, undefined, { signal: init.signal ?? undefined });
-        return models("loaded");
+        return loadOk();
       }
-      gets += 1;
-      return models("unloaded");
+      if (String(url).includes("/v1/models")) modelGets += 1;
+      return String(url).includes("/health") ? healthOk() : models("unloaded");
     }, { server: { timeoutMs: 30, loadTimeoutMs: 3000 } });
     const started = performance.now();
     await lifecycle.load(server, "base", ctx);
@@ -762,16 +777,16 @@ describe("model lifecycle", () => {
     // The POST must fail on the client timeout (~30ms), not the 3000ms
     // readiness budget, and never reach the readiness polling phase.
     assert.ok(elapsedMs < 1000, `expected fast failure, took ${elapsedMs.toFixed(0)}ms`);
-    assert.equal(gets, 0);
+    assert.equal(modelGets, 0);
     assert.equal(notices.length, 2);
-    assert.match(notices[1], /Could not confirm readiness .* \(timeout\)/);
+    assert.match(notices[1], /Could not confirm readiness .* \(timeout/);
   });
 
   it("never issues two /v1/models GETs in one poll iteration", async () => {
     const getModelStarts: number[] = [];
     const { lifecycle, server, ctx, notices } = await setup(
       async (url, init) => {
-        if (init?.method === "POST") return Response.json({ status: "loaded" });
+        if (init?.method === "POST") return loadOk();
         if (String(url).includes("/health")) return Response.json({ service: "basalt", status: "ok" });
         if (String(url).includes("/v1/models")) getModelStarts.push(performance.now());
         return models("unloaded");
@@ -800,12 +815,12 @@ describe("model lifecycle", () => {
   it("keeps cancel and stop working when the host setStatus throws", async () => {
     const signals: Array<AbortSignal | undefined> = [];
     const { lifecycle, server, ctx } = await setup(
-      async (_, init) => {
-        signals.push(init?.signal ?? undefined);
+      async (url, init) => {
         if (init?.method === "POST") {
+          signals.push(init?.signal ?? undefined);
           await delay(5000, undefined, { signal: init.signal ?? undefined });
         }
-        return models("unloaded");
+        return String(url).includes("/health") ? healthOk() : models("unloaded");
       },
       { pollIntervalMs: 10 },
     );
@@ -837,7 +852,7 @@ describe("model lifecycle", () => {
     let ready = false;
     const { lifecycle, server, ctx, notices, statusUpdates } = await setup(
       async (url, init) => {
-        if (init?.method === "POST") return Response.json({ status: "loading" });
+        if (init?.method === "POST") return loadOk();
         if (String(url).includes("/health")) return Response.json({ service: "basalt", status: "loading", percent: 25 }, { status: 503 });
         return models(ready ? "loaded" : "unloaded");
       },
@@ -876,12 +891,107 @@ describe("model lifecycle", () => {
     );
     assert.equal(statusUpdates[statusUpdates.length - 1]?.text, undefined);
   });
+
+  it("never retries a timed-out or HTTP 502 POST /v1/load and reports outcome unknown", async () => {
+    // Case 1: timeout on POST /v1/load
+    let timeoutPosts = 0;
+    const timeoutRun = await setup(
+      async (url, init) => {
+        if (init?.method === "POST") {
+          timeoutPosts += 1;
+          await delay(5000, undefined, { signal: init.signal ?? undefined });
+          return loadOk();
+        }
+        return String(url).includes("/health") ? healthOk() : models("unloaded");
+      },
+      { server: { timeoutMs: 25, loadTimeoutMs: 2000 } },
+    );
+    await timeoutRun.lifecycle.load(timeoutRun.server, "base", timeoutRun.ctx);
+    assert.equal(timeoutPosts, 1);
+    assert.equal(timeoutRun.notices.length, 2);
+    assert.match(timeoutRun.notices[1], /outcome unknown/);
+
+    // Case 2: HTTP 502 on POST /v1/load
+    let badGatewayPosts = 0;
+    const badGatewayRun = await setup(async (url, init) => {
+      if (init?.method === "POST") {
+        badGatewayPosts += 1;
+        return new Response("bad gateway", { status: 502 });
+      }
+      return String(url).includes("/health") ? healthOk() : models("unloaded");
+    });
+    await badGatewayRun.lifecycle.load(badGatewayRun.server, "base", badGatewayRun.ctx);
+    assert.equal(badGatewayPosts, 1);
+    assert.equal(badGatewayRun.notices.length, 2);
+    assert.match(badGatewayRun.notices[1], /outcome unknown/);
+  });
+
+  it("reports sanitized progress message from /health during POST /v1/load when health.model matches", async () => {
+    const { lifecycle, server, ctx, statusUpdates } = await setup(
+      async (url, init) => {
+        if (init?.method === "POST") {
+          // Give the SDK progress observer time to probe /health before POST resolves.
+          await delay(40);
+          return loadOk();
+        }
+        if (String(url).includes("/health")) {
+          return Response.json({
+            service: "basalt",
+            status: "loading",
+            loading: true,
+            model: "base",
+            percent: 33,
+            message: "loading\nweights\u0007now",
+          }, { status: 503 });
+        }
+        return models("loaded");
+      },
+      { withStatus: true },
+    );
+    await lifecycle.load(server, "base", ctx);
+    assert.ok(
+      statusUpdates.some((u) => u.text === 'Loading "local/base"… 33% — loading weights now'),
+      `expected sanitized progress message in ${JSON.stringify(statusUpdates)}`,
+    );
+  });
+
+  it("falls back from waitForModel to /v1/models list polling when GET /v1/models/:base returns 404", async () => {
+    const seenPaths: string[] = [];
+    let listPolls = 0;
+    const { lifecycle, state, server, ctx, notices } = await setup(async (url, init) => {
+      const path = new URL(String(url)).pathname;
+      seenPaths.push(`${init?.method ?? "GET"} ${path}`);
+      if (init?.method === "POST") return loadOk();
+      if (path === "/health") return healthOk();
+      if (path === "/v1/models/base") {
+        return Response.json({ error: { message: "not found" } }, { status: 404 });
+      }
+      listPolls += 1;
+      // 1st list GET is the initial refresh sync (still unloading);
+      // 2nd list GET is the fallback poll (now loaded);
+      // 3rd list GET is the completion refresh sync.
+      return models(listPolls >= 2 ? "loaded" : "unloaded");
+    });
+    // Omit pollIntervalMs so lifecycle attempts waitForModel on the parent "base".
+    await lifecycle.load(server, "adapter", ctx);
+    assert.ok(
+      seenPaths.includes("GET /v1/models/base"),
+      `expected waitForModel to probe GET /v1/models/base, saw ${JSON.stringify(seenPaths)}`,
+    );
+    assert.ok(
+      listPolls >= 2,
+      `expected fallback list polling on /v1/models, got ${listPolls} list polls`,
+    );
+    assert.equal(state.results.get(server.name)?.models[1].status, "loaded");
+    assert.equal(notices.length, 2);
+    assert.match(notices[1], /Ready in \d+\.\ds/);
+  });
 });
 
 it("expires during a slow readiness refresh without registering a late result", async () => {
   const { lifecycle, state, server, ctx, notices } = await setup(
     async (_, init) => {
-      if (init?.method === "POST") return Response.json({});
+      if (init?.method === "POST") return loadOk();
       await delay(50);
       return models("loaded");
     },
@@ -918,8 +1028,9 @@ it("stays quiet when the readiness refresh is superseded by a newer sync", async
   let firstModels = true;
 
   const lifecycle = createLifecycle(pi, state, {
-    fetchImpl: async (_, init) => {
-      if (init?.method === "POST") return Response.json({ status: "loaded" });
+    fetchImpl: async (url, init) => {
+      if (init?.method === "POST") return loadOk();
+      if (String(url).includes("/health")) return healthOk();
       if (firstModels) {
         firstModels = false;
         modelsBegun();

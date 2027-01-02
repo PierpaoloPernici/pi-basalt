@@ -504,11 +504,11 @@ async function handleModelControl(
     if (action === "unload") {
       await unloadModel(target.server, target.modelId, requestOptions);
     } else if (action === "sleep") {
-      await sleepModel(target.server, target.modelId, requestOptions);
+      await sleepModel(target.server, { model: target.modelId }, requestOptions);
     } else {
       // Basalt /wake answers only after the model is awake, so a successful
       // response is followed directly by the state refresh below.
-      await wakeModel(target.server, target.modelId, requestOptions);
+      await wakeModel(target.server, { model: target.modelId }, requestOptions);
     }
   } catch (err) {
     notify(
@@ -598,7 +598,7 @@ export async function handleAnswerNow(
       fetchImpl: options.fetchImpl,
       ...(options.signal ? { signal: options.signal } : {}),
     });
-    const rawRequestId = typeof body.request_id === "string" ? body.request_id : "";
+    const rawRequestId = typeof body.requestId === "string" ? body.requestId : "";
     const rawAnswerState = typeof body.state === "string" ? body.state : "";
     const requestId = sanitizeText(
       scrubServerSecrets(rawRequestId, server),

@@ -1,6 +1,8 @@
 import {
   createBasaltClient,
   isBasaltError,
+  type BasaltAnswerNowResult,
+  type BasaltAnswerNowTarget,
   type BasaltAuth,
   type BasaltClient,
   type BasaltDiscoveryIssue,
@@ -12,9 +14,17 @@ import {
   type BasaltErrorState,
   type BasaltHeaders,
   type BasaltHealth,
+  type BasaltLoadResult,
   type BasaltMetrics,
   type BasaltModel,
+  type BasaltModelProgressEvent,
+  type BasaltSleepResult,
+  type BasaltSleepTarget,
   type BasaltStatus,
+  type BasaltUnloadResult,
+  type BasaltWaitForModelResult,
+  type BasaltWakeResult,
+  type BasaltWakeTarget,
 } from "basalt-typescript-sdk";
 import { normalizeBaseUrl, resolveSecretValueAsync } from "./config.ts";
 import { collectSecrets, redactSecrets, sanitizeText } from "./sanitize.ts";
@@ -926,178 +936,186 @@ function controlBaseUrl(server: BasaltServerConfig): string {
   return normalizeBaseUrl(server.webUrl ?? server.baseUrl);
 }
 
+export interface ControlRequestOptions {
+  env?: NodeJS.ProcessEnv;
+  fetchImpl?: typeof fetch;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  onErrorDetail?: BasaltErrorDetailHandler;
+}
+
+export interface LoadModelOptions extends ControlRequestOptions {
+  onProgress?: (event: BasaltModelProgressEvent) => void;
+  includeProgressMessage?: boolean;
+}
+
+export interface WaitForModelRequestOptions extends LoadModelOptions {
+  missingAsleep?: "wait" | "acceptLoaded";
+}
+
 export async function loadModel(
   server: BasaltServerConfig,
-  modelId?: string,
-  options?: {
-    env?: NodeJS.ProcessEnv;
-    fetchImpl?: typeof fetch;
-    signal?: AbortSignal;
-  },
-): Promise<Record<string, unknown>> {
-  const apiKey = await resolveSecretValueAsync(server.apiKey, options?.env);
-  const url = `${controlBaseUrl(server)}/v1/load`;
-  const resolvedHeaders = await resolveHeaderValues(server.headers, options?.env);
-  const headers = buildJsonPostHeaders(apiKey, resolvedHeaders);
-  const timeoutMs = server.timeoutMs ?? 30000;
-  const fetchImpl = options?.fetchImpl ?? globalThis.fetch;
-  const payload = modelId ? { model: modelId } : {};
-
-  const { body } = await performJsonRequest(
-    url,
-    {
-      method: "POST",
-      headers,
-      body: JSON.stringify(payload),
-    },
+  modelId: string,
+  options?: LoadModelOptions,
+): Promise<BasaltLoadResult> {
+  const timeoutMs = options?.timeoutMs ?? server.timeoutMs ?? 30_000;
+  const capture = createErrorDetailCapture(options?.onErrorDetail);
+  const { client, secrets } = await createServerBasaltClient(server, {
+    env: options?.env,
+    fetchImpl: options?.fetchImpl,
     timeoutMs,
-    fetchImpl,
-    collectSecrets(apiKey, resolvedHeaders),
-    options?.signal,
-  );
+  });
 
-  return body;
+  try {
+    return await client.load(
+      { model: modelId },
+      {
+        timeoutMs,
+        onErrorDetail: capture.handler,
+        ...(options?.signal ? { signal: options.signal } : {}),
+        ...(options?.onProgress ? { onProgress: options.onProgress } : {}),
+        ...(options?.includeProgressMessage !== undefined
+          ? { includeProgressMessage: options.includeProgressMessage }
+          : {}),
+      },
+    );
+  } catch (err) {
+    throw adaptBasaltError(err, secrets, capture.getDetail(), timeoutMs);
+  }
 }
 
 export async function unloadModel(
   server: BasaltServerConfig,
-  modelId?: string,
-  options?: {
-    env?: NodeJS.ProcessEnv;
-    fetchImpl?: typeof fetch;
-    signal?: AbortSignal;
-  },
-): Promise<Record<string, unknown>> {
-  const apiKey = await resolveSecretValueAsync(server.apiKey, options?.env);
-  const url = `${controlBaseUrl(server)}/v1/unload`;
-  const resolvedHeaders = await resolveHeaderValues(server.headers, options?.env);
-  const headers = buildJsonPostHeaders(apiKey, resolvedHeaders);
-  const timeoutMs = server.timeoutMs ?? 15000;
-  const fetchImpl = options?.fetchImpl ?? globalThis.fetch;
-  const payload = modelId ? { model: modelId } : {};
-
-  const { body } = await performJsonRequest(
-    url,
-    {
-      method: "POST",
-      headers,
-      body: JSON.stringify(payload),
-    },
+  modelId: string,
+  options?: ControlRequestOptions,
+): Promise<BasaltUnloadResult> {
+  const timeoutMs = options?.timeoutMs ?? server.timeoutMs ?? 15_000;
+  const capture = createErrorDetailCapture(options?.onErrorDetail);
+  const { client, secrets } = await createServerBasaltClient(server, {
+    env: options?.env,
+    fetchImpl: options?.fetchImpl,
     timeoutMs,
-    fetchImpl,
-    collectSecrets(apiKey, resolvedHeaders),
-    options?.signal,
-  );
+  });
 
-  return body;
+  try {
+    return await client.unload(
+      { model: modelId },
+      {
+        timeoutMs,
+        onErrorDetail: capture.handler,
+        ...(options?.signal ? { signal: options.signal } : {}),
+      },
+    );
+  } catch (err) {
+    throw adaptBasaltError(err, secrets, capture.getDetail(), timeoutMs);
+  }
 }
 
 export async function sleepModel(
   server: BasaltServerConfig,
-  modelId?: string,
-  options?: {
-    env?: NodeJS.ProcessEnv;
-    fetchImpl?: typeof fetch;
-    signal?: AbortSignal;
-  },
-): Promise<Record<string, unknown>> {
-  const apiKey = await resolveSecretValueAsync(server.apiKey, options?.env);
-  const url = `${controlBaseUrl(server)}/sleep`;
-  const resolvedHeaders = await resolveHeaderValues(server.headers, options?.env);
-  const headers = buildJsonPostHeaders(apiKey, resolvedHeaders);
-  const timeoutMs = server.timeoutMs ?? 30000;
-  const fetchImpl = options?.fetchImpl ?? globalThis.fetch;
-  const payload = modelId ? { model: modelId } : {};
-
-  const { body } = await performJsonRequest(
-    url,
-    {
-      method: "POST",
-      headers,
-      body: JSON.stringify(payload),
-    },
+  target: BasaltSleepTarget,
+  options?: ControlRequestOptions,
+): Promise<BasaltSleepResult<"sleep">> {
+  const timeoutMs = options?.timeoutMs ?? server.timeoutMs ?? 30_000;
+  const capture = createErrorDetailCapture(options?.onErrorDetail);
+  const { client, secrets } = await createServerBasaltClient(server, {
+    env: options?.env,
+    fetchImpl: options?.fetchImpl,
     timeoutMs,
-    fetchImpl,
-    collectSecrets(apiKey, resolvedHeaders),
-    options?.signal,
-  );
+  });
 
-  return body;
+  try {
+    return await client.sleep(target, {
+      timeoutMs,
+      onErrorDetail: capture.handler,
+      ...(options?.signal ? { signal: options.signal } : {}),
+    });
+  } catch (err) {
+    throw adaptBasaltError(err, secrets, capture.getDetail(), timeoutMs);
+  }
 }
 
 export async function wakeModel(
   server: BasaltServerConfig,
-  modelId?: string,
-  options?: {
-    env?: NodeJS.ProcessEnv;
-    fetchImpl?: typeof fetch;
-    signal?: AbortSignal;
-  },
-): Promise<Record<string, unknown>> {
-  const apiKey = await resolveSecretValueAsync(server.apiKey, options?.env);
-  const url = `${controlBaseUrl(server)}/wake`;
-  const resolvedHeaders = await resolveHeaderValues(server.headers, options?.env);
-  const headers = buildJsonPostHeaders(apiKey, resolvedHeaders);
-  const timeoutMs = server.timeoutMs ?? 30000;
-  const fetchImpl = options?.fetchImpl ?? globalThis.fetch;
-  const payload = modelId ? { model: modelId } : {};
-
-  const { body } = await performJsonRequest(
-    url,
-    {
-      method: "POST",
-      headers,
-      body: JSON.stringify(payload),
-    },
+  target: BasaltWakeTarget,
+  options?: ControlRequestOptions,
+): Promise<BasaltWakeResult> {
+  const timeoutMs = options?.timeoutMs ?? server.timeoutMs ?? 30_000;
+  const capture = createErrorDetailCapture(options?.onErrorDetail);
+  const { client, secrets } = await createServerBasaltClient(server, {
+    env: options?.env,
+    fetchImpl: options?.fetchImpl,
     timeoutMs,
-    fetchImpl,
-    collectSecrets(apiKey, resolvedHeaders),
-    options?.signal,
-  );
+  });
 
-  return body;
+  try {
+    return await client.wake(target, {
+      timeoutMs,
+      onErrorDetail: capture.handler,
+      ...(options?.signal ? { signal: options.signal } : {}),
+    });
+  } catch (err) {
+    throw adaptBasaltError(err, secrets, capture.getDetail(), timeoutMs);
+  }
 }
 
 /**
  * Ends a running reply's thinking so it answers now. Unlike the interactive
  * model controls (`/v1/load`, `/v1/unload`), `/v1/answer_now` is served on the
  * API listener (`baseUrl`) alongside inference. The request targets either a
- * request id or the current session id.
+ * request id or a session id exclusively.
  */
 export async function answerNow(
   server: BasaltServerConfig,
-  target: { sessionId?: string; requestId?: string },
-  options?: {
-    env?: NodeJS.ProcessEnv;
-    fetchImpl?: typeof fetch;
-    signal?: AbortSignal;
-  },
-): Promise<Record<string, unknown>> {
-  const requestId = target.requestId?.trim();
-  const sessionId = target.sessionId?.trim();
-  if (!requestId && !sessionId) {
-    throw new Error("answerNow requires a request_id or session_id");
-  }
-  const apiKey = await resolveSecretValueAsync(server.apiKey, options?.env);
-  const url = `${normalizeBaseUrl(server.baseUrl)}/v1/answer_now`;
-  const resolvedHeaders = await resolveHeaderValues(server.headers, options?.env);
-  const headers = buildJsonPostHeaders(apiKey, resolvedHeaders);
-  const timeoutMs = server.timeoutMs ?? 15000;
-  const fetchImpl = options?.fetchImpl ?? globalThis.fetch;
-  const payload = requestId ? { request_id: requestId } : { session_id: sessionId };
-
-  const { body } = await performJsonRequest(
-    url,
-    {
-      method: "POST",
-      headers,
-      body: JSON.stringify(payload),
-    },
+  target: BasaltAnswerNowTarget,
+  options?: ControlRequestOptions,
+): Promise<BasaltAnswerNowResult> {
+  const timeoutMs = options?.timeoutMs ?? server.timeoutMs ?? 15_000;
+  const capture = createErrorDetailCapture(options?.onErrorDetail);
+  const { client, secrets } = await createServerBasaltClient(server, {
+    env: options?.env,
+    fetchImpl: options?.fetchImpl,
     timeoutMs,
-    fetchImpl,
-    collectSecrets(apiKey, resolvedHeaders),
-    options?.signal,
-  );
+    includeWeb: false,
+  });
 
-  return body;
+  try {
+    return await client.answerNow(target, {
+      timeoutMs,
+      onErrorDetail: capture.handler,
+      ...(options?.signal ? { signal: options.signal } : {}),
+    });
+  } catch (err) {
+    throw adaptBasaltError(err, secrets, capture.getDetail(), timeoutMs);
+  }
+}
+
+export async function waitForModel(
+  server: BasaltServerConfig,
+  modelId: string,
+  options?: WaitForModelRequestOptions,
+): Promise<BasaltWaitForModelResult> {
+  const timeoutMs = options?.timeoutMs ?? server.loadTimeoutMs ?? 300_000;
+  const capture = createErrorDetailCapture(options?.onErrorDetail);
+  const { client, secrets } = await createServerBasaltClient(server, {
+    env: options?.env,
+    fetchImpl: options?.fetchImpl,
+    timeoutMs,
+    includeWeb: false,
+  });
+
+  try {
+    return await client.waitForModel(modelId, {
+      timeoutMs,
+      onErrorDetail: capture.handler,
+      ...(options?.signal ? { signal: options.signal } : {}),
+      ...(options?.onProgress ? { onProgress: options.onProgress } : {}),
+      ...(options?.includeProgressMessage !== undefined
+        ? { includeProgressMessage: options.includeProgressMessage }
+        : {}),
+      ...(options?.missingAsleep ? { missingAsleep: options.missingAsleep } : {}),
+    });
+  } catch (err) {
+    throw adaptBasaltError(err, secrets, capture.getDetail(), timeoutMs);
+  }
 }

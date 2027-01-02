@@ -358,32 +358,34 @@ describe("signal option", () => {
       apiKey: "$KEY",
     };
     const env = { KEY: "tok-1" };
-    const seenSignals: (AbortSignal | undefined)[] = [];
-    const fetchImpl: typeof fetch = async (_input, init) => {
-      seenSignals.push(init?.signal ?? undefined);
-      return jsonResponse({ status: "ok", service: "basalt", data: [], loaded: true, unloaded: true });
-    };
 
-    // fetchHealth and fetchModels use the SDK transport, which detaches its
-    // internal signal listener in `finally` once the request completes; verify
-    // abort propagation while each request is in flight, and verify the
-    // remaining helpers still share the caller signal directly.
     for (const runInFlight of [
       (signal: AbortSignal, fn: typeof fetch) =>
         fetchHealth("http://localhost:8080", { signal, fetchImpl: fn }),
       (signal: AbortSignal, fn: typeof fetch) =>
         fetchModels(server, { env, signal, fetchImpl: fn }),
+      (signal: AbortSignal, fn: typeof fetch) =>
+        loadModel(server, "m", { env, signal, fetchImpl: fn }),
+      (signal: AbortSignal, fn: typeof fetch) =>
+        unloadModel(server, "m", { env, signal, fetchImpl: fn }),
     ]) {
       const inFlightController = new AbortController();
       let inFlightAborted = false;
       await assert.rejects(
         () =>
-          runInFlight(inFlightController.signal, async (_input, init) => {
+          runInFlight(inFlightController.signal, async (input, init) => {
             const inFlightSignal = init?.signal ?? undefined;
             assert.ok(inFlightSignal);
             assert.equal(inFlightSignal.aborted, false);
             inFlightController.abort();
             inFlightAborted = inFlightSignal.aborted;
+            const url = String(input);
+            if (url.endsWith("/load")) {
+              return jsonResponse({ service: "basalt", status: "loaded", loaded: true });
+            }
+            if (url.endsWith("/unload")) {
+              return jsonResponse({ service: "basalt", status: "unloaded", loaded: false });
+            }
             return jsonResponse({ status: "ok", service: "basalt", data: [] });
           }),
         (err: unknown) => {
@@ -396,20 +398,26 @@ describe("signal option", () => {
       assert.equal(inFlightAborted, true);
     }
 
+    const seenUrls: string[] = [];
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input);
+      seenUrls.push(url);
+      assert.ok(init?.signal);
+      if (url.endsWith("/load")) {
+        return jsonResponse({ service: "basalt", status: "loaded", loaded: true });
+      }
+      if (url.endsWith("/unload")) {
+        return jsonResponse({ service: "basalt", status: "unloaded", loaded: false });
+      }
+      return jsonResponse({ status: "ok", service: "basalt", data: [] });
+    };
+
     await loadModel(server, "m", { env, fetchImpl, signal: controller.signal });
     await unloadModel(server, "m", { env, fetchImpl, signal: controller.signal });
-
-    assert.equal(seenSignals.length, 2);
-    // The caller signal is combined with the timeout signal, so the request
-    // signal aborts when the caller signal does.
-    for (const signal of seenSignals) {
-      assert.ok(signal);
-      assert.equal(signal?.aborted, false);
-    }
-    controller.abort();
-    for (const signal of seenSignals) {
-      assert.equal(signal?.aborted, true);
-    }
+    assert.deepEqual(seenUrls, [
+      "http://localhost:8080/v1/load",
+      "http://localhost:8080/v1/unload",
+    ]);
   });
 
   it("classifies an aborted request as timeout while signal.aborted distinguishes it", async () => {
@@ -1033,7 +1041,7 @@ describe("answerNow", () => {
         apiKey: "key-1",
         headers: { "X-Trace": "t1" },
       },
-      { sessionId: "  sess-1  " },
+      { sessionId: "sess-1" },
       {
         fetchImpl: async (input, init) => {
           calledUrl = String(input);
@@ -1057,8 +1065,10 @@ describe("answerNow", () => {
     assert.deepEqual(JSON.parse(seenBody), { session_id: "sess-1" });
     assert.deepEqual(result, {
       object: "answer_now",
-      request_id: "chatcmpl-1",
+      requestId: "chatcmpl-1",
       state: "thinking",
+      stateRaw: "thinking",
+      httpStatus: 200,
     });
   });
 
@@ -1067,7 +1077,7 @@ describe("answerNow", () => {
     await assert.rejects(
       () => answerNow(
         { name: "gpu", baseUrl: "http://gpu.example:8080" },
-        {},
+        {} as never,
         {
           fetchImpl: async () => {
             fetchCalls += 1;
@@ -1075,7 +1085,12 @@ describe("answerNow", () => {
           },
         },
       ),
-      /request_id or session_id/,
+      (err: unknown) => {
+        assert.ok(err instanceof BasaltClientError);
+        assert.equal(err.code, "invalid_response");
+        assert.equal(err.sdkKind, "input");
+        return true;
+      },
     );
     assert.equal(fetchCalls, 0);
   });
@@ -1084,7 +1099,7 @@ describe("answerNow", () => {
     let seenBody = "";
     const refused = await answerNow(
       { name: "gpu", baseUrl: "http://gpu.example:8080", apiKey: "sk-secret-key" },
-      { requestId: " chatcmpl-9 " },
+      { requestId: "chatcmpl-9" },
       {
         fetchImpl: async (_input, init) => {
           seenBody = typeof init?.body === "string" ? init.body : "";
@@ -1128,7 +1143,7 @@ describe("loadModel and unloadModel", () => {
         seenMethod = init?.method ?? "";
         seenHeaders = new Headers(init?.headers);
         seenBody = String(init?.body ?? "");
-        return jsonResponse({ loaded: true, model: "qwen-3" });
+        return jsonResponse({ service: "basalt", status: "loaded", loaded: true, model: "qwen-3" });
       },
     });
 
@@ -1137,7 +1152,11 @@ describe("loadModel and unloadModel", () => {
     assert.equal(seenHeaders.get("authorization"), "Bearer tok-1");
     assert.equal(seenHeaders.get("content-type"), "application/json");
     assert.deepEqual(JSON.parse(seenBody), { model: "qwen-3" });
-    assert.deepEqual(res, { loaded: true, model: "qwen-3" });
+    assert.equal(res.operation, "load");
+    assert.equal(res.model, "qwen-3");
+    assert.equal(res.status, "loaded");
+    assert.equal(res.httpStatus, 200);
+    assert.equal(res.serverStatus.loaded, true);
   });
 
   it("routes load and unload controls to webUrl when configured", async () => {
@@ -1147,8 +1166,12 @@ describe("loadModel and unloadModel", () => {
       webUrl: "http://localhost:8081/v1/",
     };
     const fetchImpl: typeof fetch = async (input) => {
-      seenUrls.push(String(input));
-      return jsonResponse({});
+      const url = String(input);
+      seenUrls.push(url);
+      if (url.endsWith("/load")) {
+        return jsonResponse({ service: "basalt", status: "loaded", loaded: true });
+      }
+      return jsonResponse({ service: "basalt", status: "unloaded", loaded: false });
     };
     await loadModel(serverWithWeb, "qwen-3", { env: { KEY: "tok-1" }, fetchImpl });
     await unloadModel(serverWithWeb, "qwen-3", { env: { KEY: "tok-1" }, fetchImpl });
@@ -1170,17 +1193,21 @@ describe("loadModel and unloadModel", () => {
       webUrl: "http://localhost:8081/v1/",
     };
     const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input);
       seen.push({
-        url: String(input),
+        url,
         method: init?.method ?? "",
         headers: new Headers(init?.headers),
         body: JSON.parse(String(init?.body ?? "{}")),
       });
-      return jsonResponse({});
+      if (url.endsWith("/sleep")) {
+        return jsonResponse({ status: "asleep" });
+      }
+      return jsonResponse({ status: "awake" });
     };
 
-    await sleepModel(serverWithWeb, "qwen-3", { env: { KEY: "tok-1" }, fetchImpl });
-    await wakeModel(serverWithWeb, undefined, { env: { KEY: "tok-1" }, fetchImpl });
+    await sleepModel(serverWithWeb, { model: "qwen-3" }, { env: { KEY: "tok-1" }, fetchImpl });
+    await wakeModel(serverWithWeb, { all: true }, { env: { KEY: "tok-1" }, fetchImpl });
 
     assert.deepEqual(seen.map((r) => `${r.method} ${r.url}`), [
       "POST http://localhost:8081/sleep",
@@ -1196,7 +1223,7 @@ describe("loadModel and unloadModel", () => {
   it("surfaces the server reason when sleep or wake is refused", async () => {
     await assert.rejects(
       () =>
-        sleepModel(server, "qwen-3", {
+        sleepModel(server, { model: "qwen-3" }, {
           env: { KEY: "tok-1" },
           fetchImpl: async () =>
             jsonResponse({ status: "busy", reason: "a request is running or queued" }, 409),
@@ -1211,7 +1238,7 @@ describe("loadModel and unloadModel", () => {
     );
     await assert.rejects(
       () =>
-        wakeModel(server, "qwen-3", {
+        wakeModel(server, { model: "qwen-3" }, {
           env: { KEY: "tok-1" },
           fetchImpl: async () => jsonResponse({ status: "not loaded" }, 503),
         }),
@@ -1224,22 +1251,25 @@ describe("loadModel and unloadModel", () => {
     );
   });
 
-  it("POSTs empty object to /v1/unload when modelId is omitted", async () => {
-    let seenUrl = "";
-    let seenBody = "";
+  it("rejects empty or whitespace modelId on unloadModel before any fetch", async () => {
+    let fetchCalls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      fetchCalls += 1;
+      return jsonResponse({ service: "basalt", status: "unloaded", loaded: false });
+    };
 
-    const res = await unloadModel(server, undefined, {
-      env: { KEY: "tok-2" },
-      fetchImpl: async (input, init) => {
-        seenUrl = String(input);
-        seenBody = String(init?.body ?? "");
-        return jsonResponse({ unloaded: true });
-      },
-    });
-
-    assert.equal(seenUrl, "http://localhost:8080/v1/unload");
-    assert.deepEqual(JSON.parse(seenBody), {});
-    assert.deepEqual(res, { unloaded: true });
+    for (const invalidModel of ["", "   "]) {
+      await assert.rejects(
+        () => unloadModel(server, invalidModel, { env: { KEY: "tok-2" }, fetchImpl }),
+        (err: unknown) => {
+          assert.ok(err instanceof BasaltClientError);
+          assert.equal(err.code, "invalid_response");
+          assert.equal(err.sdkKind, "input");
+          return true;
+        },
+      );
+    }
+    assert.equal(fetchCalls, 0);
   });
 
   it("resolves header secret references on load and unload requests", async () => {
@@ -1256,20 +1286,115 @@ describe("loadModel and unloadModel", () => {
       env: { KEY: "tok-1", HDR_TOKEN: "hdr-secret" },
       fetchImpl: async (_input, init) => {
         seenLoadHeaders = new Headers(init?.headers);
-        return jsonResponse({ loaded: true });
+        return jsonResponse({ service: "basalt", status: "loaded", loaded: true });
       },
     });
     await unloadModel(serverWithHeaders, "qwen-3", {
       env: { KEY: "tok-1", HDR_TOKEN: "hdr-secret" },
       fetchImpl: async (_input, init) => {
         seenUnloadHeaders = new Headers(init?.headers);
-        return jsonResponse({ unloaded: true });
+        return jsonResponse({ service: "basalt", status: "unloaded", loaded: false });
       },
     });
 
     assert.equal(seenLoadHeaders.get("x-token"), "hdr-secret");
     assert.equal(seenLoadHeaders.get("authorization"), "Bearer tok-1");
     assert.equal(seenUnloadHeaders.get("x-token"), "hdr-secret");
+  });
+
+  it("does not retry mutating POSTs on timeout or HTTP 502/504 and marks outcome unknown", async () => {
+    for (const status of [502, 504]) {
+      let calls = 0;
+      await assert.rejects(
+        () =>
+          loadModel(server, "qwen-3", {
+            env: { KEY: "tok-1" },
+            fetchImpl: async () => {
+              calls += 1;
+              return jsonResponse({ error: "gateway error" }, status);
+            },
+          }),
+        (err: unknown) => {
+          assert.ok(err instanceof BasaltClientError);
+          assert.equal(err.code, "http");
+          assert.equal(err.status, status);
+          assert.equal(err.outcome, "unknown");
+          return true;
+        },
+      );
+      assert.equal(calls, 1);
+    }
+
+    let timeoutCalls = 0;
+    await assert.rejects(
+      () =>
+        unloadModel(server, "qwen-3", {
+          env: { KEY: "tok-1" },
+          timeoutMs: 25,
+          fetchImpl: async (_input, init) => {
+            timeoutCalls += 1;
+            await new Promise<void>((resolve, reject) => {
+              const timer = setTimeout(resolve, 5_000);
+              init?.signal?.addEventListener("abort", () => {
+                clearTimeout(timer);
+                reject(init.signal?.reason);
+              }, { once: true });
+            });
+            return jsonResponse({ service: "basalt", status: "unloaded", loaded: false });
+          },
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof BasaltClientError);
+        assert.equal(err.code, "timeout");
+        assert.equal(err.outcome, "unknown");
+        return true;
+      },
+    );
+    assert.equal(timeoutCalls, 1);
+  });
+
+  it("emits sanitized progress events with message when includeProgressMessage is true", async () => {
+    const events: Array<{ model: string; percent: number; progress: number | null; message?: string | null }> = [];
+    let releaseLoad!: () => void;
+    const loadGate = new Promise<void>((resolve) => { releaseLoad = resolve; });
+    let sawProgress!: () => void;
+    const progressReceived = new Promise<void>((resolve) => { sawProgress = resolve; });
+
+    const loading = loadModel(server, "qwen-3", {
+      env: { KEY: "tok-1" },
+      includeProgressMessage: true,
+      onProgress: (event) => {
+        events.push(event);
+        sawProgress();
+      },
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url.endsWith("/health")) {
+          return jsonResponse({
+            service: "basalt",
+            status: "loading",
+            model: "qwen-3",
+            percent: 42,
+            message: "loading weights\nfor tok-1",
+          }, 503);
+        }
+        await loadGate;
+        return jsonResponse({ service: "basalt", status: "loaded", loaded: true });
+      },
+    });
+
+    await progressReceived;
+    releaseLoad();
+    const res = await loading;
+
+    assert.equal(res.status, "loaded");
+    assert.ok(events.length >= 1);
+    assert.equal(events[0]?.model, "qwen-3");
+    assert.equal(events[0]?.percent, 42);
+    assert.equal(typeof events[0]?.message, "string");
+    assert.equal((events[0]?.message ?? "").includes("tok-1"), false);
+    assert.equal((events[0]?.message ?? "").includes("\n"), false);
+    assert.match(events[0]?.message ?? "", /loading weights/);
   });
 });
 

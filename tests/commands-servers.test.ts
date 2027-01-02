@@ -628,7 +628,7 @@ describe("/basalt remove and unload guards", () => {
       }
       events.push(`${method} ${parsed.pathname}`);
       if (parsed.pathname === "/v1/unload") {
-        return jsonResponse({ status: "unloaded" });
+        return jsonResponse({ service: "basalt", status: "unloaded", loaded: false });
       }
       return jsonResponse({
         object: "list",
@@ -710,7 +710,7 @@ describe("/basalt remove and unload guards", () => {
       if (parsed.pathname === "/v1/unload" && method === "POST") {
         // The configuration changes while the unload POST is in flight.
         rewriteDuringUnload();
-        return jsonResponse({ status: "unloaded" });
+        return jsonResponse({ service: "basalt", status: "unloaded", loaded: false });
       }
       return jsonResponse({
         object: "list",
@@ -866,7 +866,7 @@ describe("/basalt remove and unload guards", () => {
         });
         assert.ok(refreshed.ok);
         newToken = state.syncTokens?.get("demo");
-        return jsonResponse({ status: "unloaded" });
+        return jsonResponse({ service: "basalt", status: "unloaded", loaded: false });
       }
       return jsonResponse({ data: [{ id: "one", status: { value: "unloaded" } }] });
     };
@@ -946,7 +946,7 @@ describe("/basalt remove and unload guards", () => {
             return jsonResponse({ data: [{ id: "one", status: { value: "unloaded" } }] });
           },
         });
-        return jsonResponse({ status: "unloaded" });
+        return jsonResponse({ service: "basalt", status: "unloaded", loaded: false });
       }
       return jsonResponse({ data: [{ id: "one", status: { value: "unloaded" } }] });
     };

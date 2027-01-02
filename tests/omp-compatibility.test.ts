@@ -1075,7 +1075,9 @@ describe("OMP live model state", () => {
         monitor?.refreshModelName();
       },
       fetchImpl: async (url, init) =>
-        init?.method === "POST" ? Response.json({ status: "loaded" }) : rows(url, "loaded"),
+        init?.method === "POST"
+          ? Response.json({ service: "basalt", status: "loaded", loaded: true })
+          : rows(url, "loaded"),
     });
     monitor = createStatus(pi, state, lifecycle);
     monitor.install();
@@ -1256,7 +1258,9 @@ describe("OMP live model state", () => {
     const lifecycle = createLifecycle(pi, state, {
       pollIntervalMs: 5,
       fetchImpl: async (url, init) =>
-        init?.method === "POST" ? Response.json({ status: "loaded" }) : rows(url, "failed"),
+        init?.method === "POST"
+          ? Response.json({ service: "basalt", status: "loaded", loaded: true })
+          : rows(url, "failed"),
       onStateChange: () => monitor?.refreshModelName(),
     });
     monitor = createStatus(pi, state, lifecycle);
@@ -1286,7 +1290,9 @@ describe("OMP live model state", () => {
     let callbacks = 0;
     const lifecycle = createLifecycle(emptyApi(), state, {
       fetchImpl: async (url, init) =>
-        init?.method === "POST" ? Response.json({ status: "loaded" }) : rows(url),
+        init?.method === "POST"
+          ? Response.json({ service: "basalt", status: "loaded", loaded: true })
+          : rows(url),
       onStateChange: () => {
         callbacks += 1;
         throw new Error("host callback failed");

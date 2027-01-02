@@ -165,7 +165,7 @@ describe("/basalt answer-now", () => {
       fetchImpl: async () => jsonResponse({
         object: "answer_now",
         request_id: "chatcmpl-sk-success-secret",
-        state: "thinking sk-success-secret",
+        state: "thinking",
       }),
     });
     assert.ok(mock.commandHandler);

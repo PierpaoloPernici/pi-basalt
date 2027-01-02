@@ -1,6 +1,12 @@
 import { notify } from "./ui.ts";
 import { setTimeout as delay } from "node:timers/promises";
-import { BasaltClientError, fetchHealth, fetchModels, loadModel } from "./client.ts";
+import {
+  BasaltClientError,
+  fetchHealth,
+  fetchModels,
+  loadModel,
+  waitForModel,
+} from "./client.ts";
 import { sanitizeText } from "./sanitize.ts";
 import { syncServer } from "./sync.ts";
 import type {
@@ -246,8 +252,13 @@ export function createLifecycle(
       if (explicit) {
         // The POST uses the client's normal request timeout (server.timeoutMs
         // ?? 30s); loadTimeoutMs remains the overall readiness deadline and
-        // bounds the request through requestSignal instead.
-        await loadModel(server, id, request);
+        // bounds the request through requestSignal instead. Opt into
+        // sanitized progress messages so /health updates appear in place.
+        await loadModel(server, id, {
+          ...request,
+          includeProgressMessage: true,
+          onProgress: (event) => reportProgress(event.percent, event.message),
+        });
       }
 
       // Never re-register the provider on every poll. Refresh only at transitions.
@@ -287,8 +298,36 @@ export function createLifecycle(
             }
             return;
           }
-          // Still loading: the next pass polls /v1/models directly instead of
-          // repeating the full refresh; a transition re-arms the refresh.
+          // Still loading: for explicit loads without a test pollIntervalMs
+          // override, try SDK waitForModel first (single-model GET with backoff
+          // and progress events), falling back to /v1/models list polling if
+          // the target is unavailable as a direct resource (e.g. adapter alias).
+          if (explicit && options.pollIntervalMs === undefined) {
+            const remaining = Math.max(1, Math.floor(timeoutMs - elapsed()));
+            try {
+              await waitForModel(server, base, {
+                ...request,
+                timeoutMs: remaining,
+                missingAsleep: "acceptLoaded",
+                includeProgressMessage: true,
+                onProgress: (event) => reportProgress(event.percent, event.message),
+              });
+              refresh = true;
+              continue;
+            } catch (err) {
+              if (!active() || expired()) break;
+              if (err instanceof BasaltClientError && err.sdkKind === "modelFailed") {
+                refresh = true;
+                continue;
+              }
+              if (!(err instanceof BasaltClientError && (
+                err.sdkKind === "modelMissing" || err.sdkKind === "notFound"
+              ))) {
+                throw err;
+              }
+              // Direct model lookup not available: fall back to list polling.
+            }
+          }
           // Continue immediately so one iteration never issues both the
           // refresh GET and a poll GET back-to-back.
           refresh = false;
@@ -369,18 +408,23 @@ export function createLifecycle(
     job.done = run().catch((err) => {
       if (!active()) return;
       stopProgress();
-      const failed = !expired() && explicit && err instanceof BasaltClientError &&
+      const isUnknownOutcome = err instanceof BasaltClientError && err.outcome === "unknown";
+      const failed = !expired() && explicit && !isUnknownOutcome &&
+        err instanceof BasaltClientError &&
         (err.code === "auth" || err.code === "http");
       const seconds = (elapsed() / 1000).toFixed(1);
       const reason = err instanceof BasaltClientError ? err.code : "request error";
       // A structured JSON failure may carry a sanitized server reason; keep
       // the plain `(code)` shape whenever nothing safe is available.
-      const detail = failed && err instanceof BasaltClientError
+      const detail = (failed || isUnknownOutcome) && err instanceof BasaltClientError
         ? sanitizeCause(err.detail)
         : undefined;
+      const outcomeNote = isUnknownOutcome
+        ? "; outcome unknown — the server may have applied the request"
+        : "";
       const message = failed ? "Failed to load" : "Could not confirm readiness of";
       notify(ctx,
-        `${message} ${target} after ${seconds}s (${detail ? `${reason}: ${detail}` : reason}). Run /basalt refresh.`,
+        `${message} ${target} after ${seconds}s (${detail ? `${reason}: ${detail}` : reason}${outcomeNote}). Run /basalt refresh.`,
         failed ? "error" : "warning");
     }).finally(() => {
       stopProgress();

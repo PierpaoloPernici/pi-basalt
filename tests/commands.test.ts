@@ -351,7 +351,7 @@ describe("registerBasaltCommand", () => {
       }
       if (parsed.pathname === "/v1/load" && init?.method === "POST") {
         modelStatus = "loaded";
-        return jsonResponse({ status: "loaded" });
+        return jsonResponse({ service: "basalt", status: "loaded", loaded: true });
       }
       if (parsed.pathname === "/v1/models") {
         return jsonResponse({
@@ -1389,11 +1389,11 @@ describe("registerBasaltCommand", () => {
       if (parsed.pathname === "/v1/load" && method === "POST") {
         await pending;
         modelStatus = "loaded";
-        return jsonResponse({ status: "loaded" });
+        return jsonResponse({ service: "basalt", status: "loaded", loaded: true });
       }
       if (parsed.pathname === "/v1/unload" && method === "POST") {
         modelStatus = "unloaded";
-        return jsonResponse({ status: "unloaded" });
+        return jsonResponse({ service: "basalt", status: "unloaded", loaded: false });
       }
       if (parsed.pathname === "/v1/models") {
         return jsonResponse({
@@ -1438,20 +1438,23 @@ describe("registerBasaltCommand", () => {
     assert.ok(mockPi.commandHandler);
 
     const loadCtx = createMockCtx();
-    await mockPi.commandHandler("load local/qwen3-8b", loadCtx.ctx);
-    assert.equal(requests[0]?.method, "POST");
-    assert.equal(requests[0]?.path, "/v1/load");
-    assert.deepEqual(JSON.parse(requests[0]?.body ?? "{}"), {
-      model: "qwen3-8b",
-    });
-    assert.equal(requests.length, 1);
-    assert.match(loadCtx.notifications[0]?.msg ?? "", /Loading/);
-    finishLoad();
+    try {
+      await mockPi.commandHandler("load local/qwen3-8b", loadCtx.ctx);
+      assert.equal(requests[0]?.method, "POST");
+      assert.equal(requests[0]?.path, "/v1/load");
+      assert.deepEqual(JSON.parse(requests[0]?.body ?? "{}"), {
+        model: "qwen3-8b",
+      });
+      // The SDK progress observer may poll /health while the load POST is in flight.
+      assert.equal(requests.filter((r) => r.method === "POST").length, 1);
+      assert.match(loadCtx.notifications[0]?.msg ?? "", /Loading/);
+    } finally {
+      finishLoad();
+    }
     await new Promise<void>((resolve) => setImmediate(resolve));
-    assert.equal(requests[1]?.method, "GET");
-    assert.equal(requests[1]?.path, "/health");
-    assert.equal(requests[2]?.method, "GET");
-    assert.equal(requests[2]?.path, "/v1/models");
+    const afterLoad = requests.slice(1);
+    assert.ok(afterLoad.some((r) => r.method === "GET" && r.path === "/health"));
+    assert.ok(afterLoad.some((r) => r.method === "GET" && r.path === "/v1/models"));
     assert.equal(state.results.get("local")?.models[0]?.status, "loaded");
     assert.match(loadCtx.notifications.at(-1)?.msg ?? "", /Loaded "local\/qwen3-8b"/);
 
@@ -2375,7 +2378,7 @@ describe("registerBasaltCommand", () => {
         const url = typeof input === "string" ? input : input.toString();
         if (url.endsWith("/health")) return jsonResponse({ service: "basalt", status: "ok" });
         if (url.endsWith("/v1/unload") && init?.method === "POST") {
-          return jsonResponse({ status: "unloaded" });
+          return jsonResponse({ service: "basalt", status: "unloaded", loaded: false });
         }
         if (url.endsWith("/v1/models") && blockModels) {
           blockModels = false;
