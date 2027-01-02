@@ -45,8 +45,8 @@
     ]
   },
   "peerDependencies": {
-    "@earendil-works/pi-coding-agent": "*",
-    "@earendil-works/pi-ai": "*"
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*"
   },
   "peerDependenciesMeta": {
     "@earendil-works/pi-coding-agent": {
@@ -68,5 +68,8 @@
     "test:coverage": "node --test --experimental-test-coverage tests/*.test.ts",
     "typecheck": "tsc --noEmit",
     "pack:check": "node scripts/check-pack.mjs"
+  },
+  "dependencies": {
+    "basalt-typescript-sdk": "file:../basalt-typescript-sdk/.work/basalt-typescript-sdk-0.1.0.tgz"
   }
 }
