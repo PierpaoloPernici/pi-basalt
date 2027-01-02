@@ -2,9 +2,14 @@
 
 ## [Unreleased]
 
+## [0.10.0] - 2027-01-02
+
+_Basalt SDK, Faster Discovery & Safer Caching_
+
 ### Changed
 
 - **Adopted `basalt-typescript-sdk` for protocol transport, discovery, controls and snapshot caching**: replaced the internal HTTP transport, response decoders, and disk cache serializer with `basalt-typescript-sdk` while preserving Pi and oh-my-pi configuration schemas, secret references (`$ENV_VAR`, `!command`), slash commands, TUI layout, footer behavior, and startup budgets.
+- **Faster multi-server startup discovery**: credentials are resolved in parallel so a slow `!command` secret does not block other servers, and uncached servers claim initial discovery slots ahead of cached ones.
 - **Stricter canonical protocol handling**: health checks, metrics, status (including VRAM reserve and GPU readings from `/v1/status`), normalized model metadata, and control requests (`load`/`unload`, `sleep`/`wake`, `answer-now`) follow the SDK's validated shapes and explicit target contracts. Explicit `Authorization` headers continue to take precedence over `apiKey`, and cross-origin `webUrl` listeners receive explicit `webAuth`/`webHeaders` instead of implicit credential inheritance.
 - **Safer error and mutation handling**: errors map from the SDK taxonomy with opt-in sanitized/redacted `onErrorDetail` diagnostics; mutating requests that lose confirmation surface `outcome: "unknown"` with no automatic retries; incomplete discovery snapshots preserve unconfirmed previously known models while complete empty lists clear them.
 - **Async snapshot cache with stale-write protection**: disk caching uses the SDK's snapshot cache over an atomic private (`0700`/`0600`) filesystem store with an opaque hashed namespace. Provisional cache reads run asynchronously within `startupBudgetMs` and never overwrite fresher live discovery results.
@@ -254,7 +259,8 @@ _Faster Startup & Background Model Discovery_
 - Pi discovers Basalt models automatically and shows their capabilities in `/model`.
 - Use `/basalt` to manage servers, browse models, switch models, and load or unload them.
 
-[Unreleased]: https://github.com/PierpaoloPernici/pi-basalt/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/PierpaoloPernici/pi-basalt/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/PierpaoloPernici/pi-basalt/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/PierpaoloPernici/pi-basalt/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/PierpaoloPernici/pi-basalt/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/PierpaoloPernici/pi-basalt/compare/v0.6.1...v0.7.0

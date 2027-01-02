@@ -22,7 +22,8 @@ Connect [Pi](https://pi.dev) or [oh-my-pi (OMP)](https://omp.sh) to local or rem
 
 ## Installation
 
-You need [Pi](https://pi.dev) with Node.js **22.18 or later**, or [oh-my-pi (OMP)](https://omp.sh) with Bun **1.4.4 or later**, and a running Basalt server. The extension has no external runtime dependencies.
+You need [Pi](https://pi.dev) with Node.js **22.18 or later**, or [oh-my-pi (OMP)](https://omp.sh) with Bun **1.4.4 or later**, and a running Basalt server. The only runtime dependency is `basalt-typescript-sdk`
+(zero-dependency ESM); everything else uses Node.js built-ins.
 
 Install the [npm package](https://www.npmjs.com/package/pi-basalt) from your terminal. You can also find it in the [Pi package directory](https://pi.dev/packages/pi-basalt) and the [omp packages catalog](https://omppackages.com/packages/pi-basalt).
 
@@ -155,7 +156,7 @@ pi remove git:github.com/PierpaoloPernici/pi-basalt
 | What to update | Command |
 | --- | --- |
 | Only pi-basalt installed from npm | `omp plugin upgrade pi-basalt` |
-| A specific version | `omp plugin install pi-basalt@0.9.0` |
+| A specific version | `omp plugin install pi-basalt@0.10.0` |
 | Marketplace plugins | `omp update --plugins` (`--check` lists what would change) |
 
 OMP loads extension code at startup, so restart `omp` after upgrading. `/plugins` shows the installed version, and `omp plugin list` prints the same list from your shell.

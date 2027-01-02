@@ -37,7 +37,7 @@ Run `/reload` in Pi after local edits. To update a local clone, run `git pull` i
 
 ## Project Conventions
 
-- **Zero external runtime dependencies**: use only Node.js built-ins. Keep `@earendil-works/pi-coding-agent` and `@earendil-works/pi-ai` in `peerDependencies`.
+- **Minimal runtime dependencies**: depend only on `basalt-typescript-sdk` (zero-dependency ESM) and Node.js built-ins. Keep `@earendil-works/pi-coding-agent` and `@earendil-works/pi-ai` in `peerDependencies`.
 - **Node native TypeScript + Pi `jiti` compatibility**:
   - Always include `.ts` extensions in relative imports (e.g., `import { foo } from "./types.ts"`).
   - Always use `import type` / `export type` for type-only imports and exports.

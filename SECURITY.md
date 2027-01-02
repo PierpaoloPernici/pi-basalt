@@ -6,8 +6,8 @@ Security fixes are applied to the latest released version of `pi-basalt`.
 
 | Version | Supported |
 | --- | --- |
-| 0.9.x | Yes |
-| < 0.9 | No |
+| 0.10.x | Yes |
+| < 0.10 | No |
 
 ## Reporting a vulnerability
 
@@ -22,8 +22,8 @@ to publish a fix and advisory once a patch is available.
 ## Security model
 
 `pi-basalt` is an extension for Pi and oh-my-pi (OMP) that reads Basalt server configuration and
-registers models with the running host. It ships with **zero runtime dependencies** (Node.js
-built-ins only).
+registers models with the running host. Its only runtime dependency is `basalt-typescript-sdk`
+(itself zero-dependency ESM); everything else uses Node.js built-ins.
 
 ### Credentials
 
@@ -57,10 +57,12 @@ built-ins only).
   `includeUnloaded`, `includeVideoModality` and `modelOverrides`. Unknown top-level keys are
   preserved and unknown server fields are kept.
 - Model cache files in the host's agent cache directory (`~/.pi/agent/basalt-cache/`, or
-  `$PI_CODING_AGENT_DIR/basalt-cache/` when set, on Pi; the OMP agent directory on OMP) use mode
-  `0600` and contain model metadata
-  and a configuration digest. Entries older than 24 hours are ignored. Credential references
-  are compared by their configured text, without resolving them during cache lookup.
+  `$PI_CODING_AGENT_DIR/basalt-cache/` when set, on Pi; the OMP agent directory on OMP) live in a
+  private directory (`0700`) written atomically with mode `0600`. Files hold sanitized model
+  metadata under an opaque hashed namespace keyed by the server configuration digest, so any
+  credential or configuration change misses immediately, and secret values resolved for the
+  request are stripped before writing. Entries older than 24 hours are ignored. Credential
+  references are compared by their configured text, without resolving them during cache lookup.
 - Registered-provider signatures in runtime state store only a salted scrypt digest of the last
   registered provider configuration, so no extra copy of resolved credentials is kept there.
   Discovered server results still hold the configured server entry (including any configured
